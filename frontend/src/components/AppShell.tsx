@@ -328,7 +328,7 @@ export function AppShell({
           </div>
 
           <div className="ml-auto flex items-center gap-1.5">
-            {(historyRuns.length > 0 || activeRoute === "run" || activeRunId !== "current") && (
+            {activeRoute !== "upload" && activeRoute !== "eval" && (
               <div className="flex items-center gap-0.5 overflow-x-auto rounded-xl border border-border/70 bg-muted/40 p-1 shadow-inner">
                 {subTabs.map(({ href, key, label, icon: Icon }) => {
                   const active = activeRoute === key;
