@@ -860,6 +860,8 @@
                   <span>${esc(cit.source_file)} · ${esc(cit.location)}</span>
                 </button>
               `).join("");
+              const summaryText = firstSentence(c.rationale);
+              const fullText = String(c.rationale || t("no_data")).trim();
               return `
                 <div class="claim-card ${STATE.focusedClaim === idx ? "focused" : ""}" id="claim-${idx}" data-idx="${idx}">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -867,7 +869,7 @@
                     ${badgeHtml(c.verdict)}
                   </div>
                   <p style="margin:6px 0;">${esc(c.claim_text)}</p>
-                  <p style="margin:4px 0;font-size:0.86rem;color:var(--muted);">${esc(firstSentence(c.rationale))}</p>
+                  <p style="margin:4px 0;font-size:0.86rem;color:var(--muted);">${esc(isOpen ? fullText : summaryText)}</p>
                   ${c.verdict === "Cannot be assessed" ? `<div class="notice" style="margin-top:8px;">ⓘ ${esc(t("cannot_explain"))}</div>` : ""}
                   <div class="no-print" style="margin-top:8px;">
                     <button class="btn btn-sm btn-exp" data-cnum="${c.claim_number}" type="button">
@@ -875,8 +877,7 @@
                     </button>
                   </div>
                   <div style="display:${isOpen ? "block" : "none"};margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:0.86rem;">
-                    <div>${esc(c.rationale)}</div>
-                    <div style="margin-top:6px;">${cits || `<span style="color:var(--muted);">${esc(t("no_data"))}</span>`}</div>
+                    <div>${cits || `<span style="color:var(--muted);">${esc(t("no_data"))}</span>`}</div>
                   </div>
                 </div>
               `;
@@ -895,7 +896,13 @@
             <div class="two-col">
               <div class="col-problem">
                 <strong>${esc(t("problems_found"))}</strong>
-                <ul>${(rg.documented_problems || []).map((x) => `<li>${esc(x)}</li>`).join("") || `<li>${esc(t("no_data"))}</li>`}</ul>
+                <ul>${(rg.documented_problems || []).map((x) => {
+                  const s = String(x || "");
+                  const isCrit = /^\[critic\]\s*/i.test(s);
+                  const clean = isCrit ? s.replace(/^\[critic\]\s*/i, "") : s;
+                  const tag = isCrit ? `<span class="pill" style="margin-right:6px;">${STATE.lang === "es" ? "Revisión crítica" : "Critical check"}</span>` : "";
+                  return `<li>${tag}${esc(clean)}</li>`;
+                }).join("") || `<li>${esc(t("no_data"))}</li>`}</ul>
               </div>
               <div class="col-missing">
                 <strong>${esc(t("missing_info"))}</strong>
