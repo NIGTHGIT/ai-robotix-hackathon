@@ -26,8 +26,9 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_DIR / "web"
 UPLOADS_DIR = PROJECT_DIR / "uploads"
 
-MAX_FILE_BYTES = 35 * 1024 * 1024  # 35 MB per file (supports ~24-30 MB Excel supplements)
-MAX_ZIP_BYTES = 250 * 1024 * 1024  # 250 MB uncompressed limit
+MAX_FILE_BYTES = 35 * 1024 * 1024  # 35 MB per individual file (supports ~24-30 MB Excel supplements)
+MAX_ZIP_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB for full collection .zip archives
+MAX_ZIP_BYTES = 500 * 1024 * 1024  # 500 MB uncompressed limit
 SESSION_TTL_SECONDS = 24 * 3600
 
 ALLOWED_EXTS = {
@@ -674,9 +675,11 @@ def make_handler(out_dir: Path):
         def do_POST(self) -> None:
             req_path = unquote(self.path.split("?", 1)[0])
             length = int(self.headers.get("Content-Length", "0") or "0")
-            if length > MAX_FILE_BYTES + 2 * 1024 * 1024:
+            max_req_bytes = (MAX_ZIP_UPLOAD_BYTES if req_path == "/api/upload-zip" else MAX_FILE_BYTES) + 2 * 1024 * 1024
+            if length > max_req_bytes:
+                limit_mb = max_req_bytes // (1024 * 1024)
                 self._send_json(
-                    {"error": "Archivo demasiado grande (máximo 35 MB por petición)."},
+                    {"error": f"Archivo demasiado grande (máximo {limit_mb} MB por petición)."},
                     status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 )
                 return
@@ -721,8 +724,8 @@ def make_handler(out_dir: Path):
                     return
                 session_id = _sanitize_segment(fields.get("session_id", ""), fallback="zip_session")
                 _, _, payload = files[0]
-                if len(payload) > MAX_FILE_BYTES:
-                    self._send_json({"error": "El ZIP excede el límite de 35 MB."}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                if len(payload) > MAX_ZIP_UPLOAD_BYTES:
+                    self._send_json({"error": "El ZIP excede el límite de 200 MB."}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                     return
                 session_dir = (UPLOADS_DIR / session_id).resolve()
                 try:
