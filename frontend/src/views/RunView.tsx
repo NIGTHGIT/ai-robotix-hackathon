@@ -117,18 +117,22 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
     });
   }
 
+  const resolvedMode =
+    metrics.mode ||
+    (effectiveDash?.active_provider ? `${effectiveDash.active_provider}:${effectiveDash.active_model || ""}`.replace(/:$/, "") : "");
+
   const statusView: RunStatus | null = historical
     ? {
         running: false,
         source: "",
-        mode: metrics.mode || "",
+        mode: resolvedMode,
         stage: "done",
         status_message: t("run_historical_note"),
         current_paper: null,
         completed_papers: metrics.papers_completed ?? paperCount,
         total_papers: paperCount,
         progress_pct: 100,
-        elapsed_seconds: metrics.elapsed_seconds ?? 0,
+        elapsed_seconds: metrics.elapsed_seconds ?? metrics.wall_time_seconds ?? 0,
         paper_statuses: historicalPaperStatuses,
         last_error: null,
       }
@@ -159,8 +163,13 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
               </h1>
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <Badge variant="secondary" className="font-mono text-[11px] font-normal">
-                  {historical ? t("run_historical_badge") : statusView?.mode || "idle"}
+                  {statusView?.mode || (historical ? t("run_historical_badge") : "idle")}
                 </Badge>
+                {historical && statusView?.mode && (
+                  <Badge variant="outline" className="text-[11px] font-normal">
+                    {t("run_historical_badge")}
+                  </Badge>
+                )}
                 {running && <Badge variant="outline" className="gap-1.5 rounded-full border-emerald-500/30 bg-emerald-500/10 font-normal text-emerald-700 dark:text-emerald-300"><span className="size-1.5 rounded-full bg-emerald-500 animate-pulse-soft" aria-hidden="true" /> Live</Badge>}
                 {finished && !running && <Badge variant="outline" className="rounded-full border-emerald-500/30 bg-emerald-500/10 font-normal text-emerald-700 dark:text-emerald-300">{t("run_finished")}</Badge>}
               </div>

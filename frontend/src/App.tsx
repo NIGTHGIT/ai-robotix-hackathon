@@ -192,10 +192,10 @@ export function App() {
     }
     setActiveRunId(rid);
     const parsed = parseHash(hash);
-    if (targetDash && targetDash.papers.length === 1) {
-      location.hash = withRun(`#/paper/${encodeURIComponent(targetDash.papers[0].paper_id)}`, rid);
-    } else if (["collection", "summary", "metrics"].includes(parsed.route)) {
+    if (["collection", "summary", "metrics", "run"].includes(parsed.route)) {
       location.hash = withRun(`#/${parsed.route}`, rid);
+    } else if (targetDash && targetDash.papers.length === 1) {
+      location.hash = withRun(`#/paper/${encodeURIComponent(targetDash.papers[0].paper_id)}`, rid);
     } else {
       location.hash = withRun("#/collection", rid);
     }
@@ -262,7 +262,31 @@ export function App() {
       return <EvaluationCenterView lang={lang} onToast={showToast} />;
     }
     if (activeRoute === "run") {
-      return <RunView t={t} onOpenPaper={openPaper} onFinished={async () => { await refreshDashboard(true, "current"); await fetchHistory(); }} runId={activeRunId} dashboard={data} />;
+      return (
+        <RunView
+          t={t}
+          onOpenPaper={openPaper}
+          onFinished={async () => {
+            await refreshDashboard(true, "current");
+            await fetchHistory();
+            try {
+              const res = await fetch("/api/history");
+              if (res.ok) {
+                const j = await res.json();
+                const latestId = j.runs?.[0]?.run_id;
+                if (latestId && parseHash(location.hash).route === "run") {
+                  setActiveRunId(latestId);
+                  location.hash = `#/run?run=${encodeURIComponent(latestId)}`;
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }}
+          runId={activeRunId}
+          dashboard={data}
+        />
+      );
     }
     if (activeRoute === "upload") {
       return <UploadView hasApiKey={data ? data.has_api_key : true} t={t} onStartRun={startRun} onToast={showToast} />;

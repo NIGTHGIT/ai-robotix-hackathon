@@ -62,10 +62,11 @@ export function AppShell({
 }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
 
+  const effectiveRunId = activeRunId !== "current" ? activeRunId : (historyRuns[0]?.run_id || "current");
   const withRun = (path: string) =>
-    activeRunId && activeRunId !== "current" ? `${path}?run=${encodeURIComponent(activeRunId)}` : path;
+    effectiveRunId && effectiveRunId !== "current" ? `${path}?run=${encodeURIComponent(effectiveRunId)}` : path;
 
-  const activeRun = historyRuns.find((run) => run.run_id === activeRunId) || (activeRunId === "current" ? historyRuns[0] : undefined);
+  const activeRun = historyRuns.find((run) => run.run_id === effectiveRunId) || historyRuns[0];
   const runTitle = (run: HistoryRun) =>
     lang === "en" ? (run.title || run.source).replace(/^Colección\b/, "Collection") : (run.title || run.source);
 
@@ -74,12 +75,13 @@ export function AppShell({
     { href: "#/summary", key: "summary", label: t("nav_summary"), icon: Layers },
     { href: "#/metrics", key: "metrics", label: t("nav_metrics"), icon: Gauge },
     { href: "#/run", key: "run", label: t("nav_run"), icon: Activity },
+    { href: "#/eval", key: "eval", label: "Evaluation Center", icon: BadgeCheck },
   ];
 
   const sectionLabel = activePaperId
     ? activePaperId
     : activeRoute === "eval"
-      ? t("nav_eval")
+      ? "Evaluation Center"
       : activeRoute === "collection"
         ? t("nav_collection")
         : t(`nav_${activeRoute}`) || t("nav_upload");
@@ -126,7 +128,7 @@ export function AppShell({
         )}>
           <BadgeCheck className="size-3.5" aria-hidden="true" />
         </span>
-        <span className="flex-1">{t("nav_eval")}</span>
+        <span className="flex-1">Evaluation Center</span>
         {activeRoute === "eval" && <ChevronRight className="size-3.5 text-primary" aria-hidden="true" />}
       </a>
 
@@ -317,36 +319,39 @@ export function AppShell({
             {activeRoute !== "upload" && (
               <div className="hidden min-w-0 items-center gap-1.5 text-[10px] text-muted-foreground xl:flex">
                 <span className="font-semibold tracking-[0.12em] uppercase">{lang === "es" ? "Auditoría" : "Audit"}</span>
-                <span className="max-w-[340px] truncate font-medium text-foreground/80" title={activeRunId}>
+                <span className="max-w-[240px] truncate font-medium text-foreground/80">
                   {activeRun ? runTitle(activeRun) : lang === "es" ? "Actual" : "Current"}
                 </span>
+                {activeRunId !== "current" && <span className="truncate font-mono text-[9px] opacity-60">{activeRunId}</span>}
               </div>
             )}
           </div>
 
           <div className="ml-auto flex items-center gap-1.5">
-            <div className="hidden items-center gap-0.5 rounded-xl border border-border/70 bg-muted/40 p-1 shadow-inner md:flex">
-              {subTabs.map(({ href, key, label, icon: Icon }) => {
-                const active = activeRoute === key;
-                return (
-                  <a
-                    key={key}
-                    href={withRun(href)}
-                    aria-current={active ? "page" : undefined}
-                    title={activeRun ? `${label} · ${runTitle(activeRun)}` : label}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all",
-                      active
-                        ? "bg-background text-foreground shadow-sm ring-1 ring-border/60"
-                        : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
-                    )}
-                  >
-                    <Icon className={cn("size-3.5", active && "text-primary")} aria-hidden="true" />
-                    <span>{label}</span>
-                  </a>
-                );
-              })}
-            </div>
+            {(historyRuns.length > 0 || activeRoute === "run" || activeRunId !== "current") && (
+              <div className="flex items-center gap-0.5 overflow-x-auto rounded-xl border border-border/70 bg-muted/40 p-1 shadow-inner">
+                {subTabs.map(({ href, key, label, icon: Icon }) => {
+                  const active = activeRoute === key;
+                  return (
+                    <a
+                      key={key}
+                      href={withRun(href)}
+                      aria-current={active ? "page" : undefined}
+                      title={activeRun ? `${label} · ${runTitle(activeRun)}` : label}
+                      className={cn(
+                        "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition-all sm:px-2.5",
+                        active
+                          ? "bg-background text-foreground shadow-sm ring-1 ring-border/60"
+                          : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+                      )}
+                    >
+                      <Icon className={cn("size-3.5", active && "text-primary")} aria-hidden="true" />
+                      <span className="hidden sm:inline">{label}</span>
+                    </a>
+                  );
+                })}
+              </div>
+            )}
             <Separator orientation="vertical" className="mx-1 hidden h-5 md:block" />
             <Tooltip>
               <TooltipTrigger asChild>
