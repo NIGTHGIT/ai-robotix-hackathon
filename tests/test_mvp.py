@@ -217,3 +217,33 @@ def test_missing_api_key_raises_without_dry_run(tmp_path: Path, monkeypatch: pyt
     with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
         run_pipeline(tmp_path, tmp_path / "out", dry_run=False)
 
+
+def test_synthetic_end_to_end_pdf_csv_code(tmp_path: Path) -> None:
+    import json
+    import pymupdf
+    from main import run_pipeline
+
+    col = tmp_path / "collection"
+    p = col / "Synthetic_ML_Paper"
+    (p / "data").mkdir(parents=True)
+    (p / "code").mkdir(parents=True)
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Abstract\nWe evaluate a classifier on 100 samples with 92.0% accuracy.")
+    doc.save(p / "paper.pdf")
+    doc.close()
+
+    (p / "data" / "results.csv").write_text("split,cases,total\ntest,92,100\ntrain,95,100\n", encoding="utf-8")
+    (p / "code" / "eval.py").write_text("print('acc=0.92')\n", encoding="utf-8")
+
+    out = tmp_path / "outputs"
+    meta = run_pipeline(col, out, dry_run=True)
+    assert meta["papers_count"] == 1
+    assert (out / "Synthetic_ML_Paper" / "report.md").is_file()
+    assert (out / "collection_summary.md").is_file()
+    assert (out / "run_stats.json").is_file()
+    rep = json.loads((out / "Synthetic_ML_Paper" / "report.json").read_text())
+    assert rep["evidence_check"][0]["citations"][0]["verified"] is True
+    assert any("acc=0.92" in x for x in rep["data_and_code_check"]["verified"])
+
