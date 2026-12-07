@@ -19,6 +19,7 @@ from indexer import discover_paper_dirs, index_paper_folder
 from models import ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier
 from reviewer import (
     build_collection_summary,
+    classify_api_error,
     render_dossier_markdown,
     review_paper_dry_run,
     review_paper_gemini_with_usage,
@@ -68,13 +69,18 @@ def _clamp_summary_150_words(summary: str) -> str:
     return clipped + "..."
 
 
+def _is_contingency_dossier(dossier: ReviewDossier) -> bool:
+    """Return True if the dossier is a fallback/error placeholder rather than a full review."""
+    return "fallback" in (dossier.recommendation_rationale or "").lower()
+
+
 def _process_single_paper(
     paper_dir: Path,
     out_dir: Path,
     model_name: str,
     use_dry_run: bool,
     use_cache: bool,
-) -> tuple[ReviewDossier, dict[str, float], float, dict[str, int | float]]:
+) -> tuple[ReviewDossier, dict[str, float], float, dict[str, object]]:
     """Index, inspect, review, verify, cache, and export one paper."""
     paper_started = time.perf_counter()
     paper_id = paper_dir.name
@@ -85,9 +91,25 @@ def _process_single_paper(
     if use_cache and cache_file.is_file():
         cached = json.loads(cache_file.read_text(encoding="utf-8"))
         dossier = ReviewDossier.model_validate(cached["dossier"])
-        stats = cached["stats"]
-        elapsed = round(time.perf_counter() - paper_started, 3)
-        return dossier, stats, elapsed, {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "cached": 1}
+        if _is_contingency_dossier(dossier):
+            cache_file.unlink(missing_ok=True)
+        else:
+            stats = cached["stats"]
+            elapsed = round(time.perf_counter() - paper_started, 3)
+            return dossier, stats, elapsed, {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+                "cached": 1,
+                "retries": 0,
+                "retry_wait_seconds": 0.0,
+                "rate_limit_429_count": 0,
+                "error_cause": None,
+                "is_transient_error": False,
+                "is_contingency": False,
+                "repaired_on_retry": False,
+                "omitted_chunks": 0,
+            }
 
     chunks: list[EvidenceChunk] = []
     usage: dict[str, object] = {
@@ -97,6 +119,14 @@ def _process_single_paper(
         "cached": 0,
         "model_used": "dry-run" if use_dry_run else model_name,
         "fallback_used": False,
+        "retries": 0,
+        "retry_wait_seconds": 0.0,
+        "rate_limit_429_count": 0,
+        "error_cause": None,
+        "is_transient_error": False,
+        "is_contingency": False,
+        "repaired_on_retry": False,
+        "omitted_chunks": 0,
     }
     assets: dict[str, list[str]] = {
         "corrections_found": [],
@@ -120,8 +150,28 @@ def _process_single_paper(
             usage["cost_usd"] = round(float(usage["cost_usd"]) + float(g_usage["cost_usd"]), 6)
             usage["model_used"] = g_usage.get("model_used", model_name)
             usage["fallback_used"] = bool(g_usage.get("fallback_used", False))
+            usage["retries"] = int(g_usage.get("retries", 0))
+            usage["retry_wait_seconds"] = float(g_usage.get("retry_wait_seconds", 0.0))
+            usage["rate_limit_429_count"] = int(g_usage.get("rate_limit_429_count", 0))
+            omitted_n = int(g_usage.get("omitted_chunks", 0))
+            usage["omitted_chunks"] = omitted_n
+            if omitted_n > 0:
+                sample = ", ".join(g_usage.get("omitted_files_sample") or [])
+                note = f"Context budget omitted {omitted_n} lower-priority chunks ({sample}) to avoid token overflow."
+                if note not in dossier.reporting_gaps.missing_information:
+                    dossier.reporting_gaps.missing_information.append(note)
     except Exception as exc:
         chunks_by_id = {c.chunk_id: c for c in chunks}
+        cause, is_transient = classify_api_error(exc)
+        tele = getattr(exc, "paper_telemetry", {}) or {}
+        usage["retries"] = int(tele.get("retries", 0))
+        usage["retry_wait_seconds"] = float(tele.get("retry_wait_seconds", 0.0))
+        usage["rate_limit_429_count"] = int(tele.get("rate_limit_429_count", 0))
+        usage["error_cause"] = cause
+        usage["is_transient_error"] = is_transient
+        usage["is_contingency"] = True
+        if cause == "daily_quota_exhausted":
+            raise
         dossier = ReviewDossier(
             paper_id=paper_id,
             summary="Audit failed before evidence review; conclusions cannot be assessed.",
@@ -131,16 +181,16 @@ def _process_single_paper(
                     claim_number=1,
                     claim_text="Paper processing status",
                     verdict="Cannot be assessed",
-                    rationale=f"Processing error: {type(exc).__name__}: {exc}",
+                    rationale=f"Processing error ({cause}, retries={usage['retries']}): {type(exc).__name__}: {exc}",
                     citations=[],
                 )
             ],
-            data_and_code_check=DataCodeCheck(could_not_run=[f"Paper processing error: {type(exc).__name__}: {exc}"]),
-            reporting_gaps=ReportingGaps(missing_information=["Paper processing failed; inspect run metrics and source files."]),
+            data_and_code_check=DataCodeCheck(could_not_run=[f"Paper processing error ({cause}): {type(exc).__name__}: {exc}"]),
+            reporting_gaps=ReportingGaps(missing_information=[f"Paper processing failed ({cause}); inspect run_stats.json and source files."]),
             questions_for_authors=["Please provide readable source files and confirm the paper folder is complete."],
             recommendation="Major revision",
             confidence="Low",
-            recommendation_rationale="Low-confidence fallback because ingestion/review failed.",
+            recommendation_rationale=f"Low-confidence fallback because ingestion/review failed ({cause}; retries={usage['retries']}).",
         )
 
     candidate = copy.deepcopy(dossier)
@@ -176,7 +226,7 @@ def _process_single_paper(
     (paper_out / "report.md").write_text(markdown, encoding="utf-8")
     (paper_out / "report.json").write_text(dossier_json, encoding="utf-8")
 
-    if use_cache:
+    if use_cache and not _is_contingency_dossier(dossier) and not usage.get("error_cause"):
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(
             json.dumps({"dossier": dossier.model_dump(), "stats": stats}, indent=2),
@@ -228,6 +278,32 @@ def run_pipeline(
         _run_all_papers_async(paper_dirs, out_dir, model_name, use_dry_run, use_cache, max_concurrency=conc)
     )
 
+    # Retry transient contingency papers once sequentially at the end (effective concurrency = 1)
+    if not use_dry_run:
+        for idx, (dossier, stats, p_sec, usage) in enumerate(results):
+            if usage.get("is_contingency") and usage.get("is_transient_error"):
+                time.sleep(5.0)
+                r_dossier, r_stats, r_sec, r_usage = _process_single_paper(
+                    paper_dirs[idx], out_dir, model_name, use_dry_run, use_cache=False
+                )
+                r_usage["retries"] = int(usage.get("retries", 0)) + int(r_usage.get("retries", 0)) + 1
+                r_usage["retry_wait_seconds"] = round(
+                    float(usage.get("retry_wait_seconds", 0.0)) + float(r_usage.get("retry_wait_seconds", 0.0)) + 5.0,
+                    3,
+                )
+                r_usage["rate_limit_429_count"] = int(usage.get("rate_limit_429_count", 0)) + int(r_usage.get("rate_limit_429_count", 0))
+                if not r_usage.get("is_contingency"):
+                    r_usage["repaired_on_retry"] = True
+                    if use_cache:
+                        cache_dir = out_dir / ".cache"
+                        cache_dir.mkdir(parents=True, exist_ok=True)
+                        ck = _hash_paper_dir(paper_dirs[idx], model_name, use_dry_run)
+                        (cache_dir / f"{paper_dirs[idx].name}_{ck}.json").write_text(
+                            json.dumps({"dossier": r_dossier.model_dump(), "stats": r_stats}, indent=2),
+                            encoding="utf-8",
+                        )
+                results[idx] = (r_dossier, r_stats, round(p_sec + r_sec, 3), r_usage)
+
     dossiers: list[ReviewDossier] = []
     grounding_stats: dict[str, dict[str, float]] = {}
     per_paper_seconds: dict[str, float] = {}
@@ -238,6 +314,10 @@ def run_pipeline(
     cache_hits = 0
     fallback_any = False
 
+    total_retries = 0
+    total_retry_wait = 0.0
+    total_429 = 0
+
     for dossier, stats, p_sec, usage in results:
         dossiers.append(dossier)
         grounding_stats[dossier.paper_id] = stats
@@ -246,14 +326,28 @@ def run_pipeline(
         p_out = int(usage["output_tokens"])
         p_cost = float(usage["cost_usd"])
         p_fb = bool(usage.get("fallback_used", False))
+        p_retries = int(usage.get("retries", 0))
+        p_wait = float(usage.get("retry_wait_seconds", 0.0))
+        p_429 = int(usage.get("rate_limit_429_count", 0))
+        total_retries += p_retries
+        total_retry_wait += p_wait
+        total_429 += p_429
         fallback_any = fallback_any or p_fb
         per_paper[dossier.paper_id] = {
             "elapsed_seconds": p_sec,
+            "wall_time_seconds": p_sec,
+            "retry_wait_seconds": round(p_wait, 3),
+            "retries": p_retries,
+            "rate_limit_429_count": p_429,
             "input_tokens": p_in,
             "output_tokens": p_out,
             "cost_usd": p_cost,
             "model": usage.get("model_used", model_name),
             "fallback_used": p_fb,
+            "status": "contingency" if usage.get("is_contingency") else "ok",
+            "error_cause": usage.get("error_cause"),
+            "repaired_on_retry": bool(usage.get("repaired_on_retry", False)),
+            "omitted_chunks": int(usage.get("omitted_chunks", 0)),
             "verified_citations": int(stats.get("verified_citations", 0)),
             "total_citations": int(stats.get("total_citations", 0)),
             "grounding_rate": stats.get("grounding_rate", 1.0),
@@ -282,10 +376,15 @@ def run_pipeline(
         "mode": "dry-run" if use_dry_run else f"gemini:{model_name}",
         "provider": "Google Gemini" if not use_dry_run else None,
         "model": model_name if not use_dry_run else None,
+        "concurrency": conc,
         "fallback_used": fallback_any,
         "papers_count": len(dossiers),
         "cache_hits": cache_hits,
         "elapsed_seconds": elapsed,
+        "wall_time_seconds": elapsed,
+        "retry_wait_seconds": round(total_retry_wait, 3),
+        "total_retries": total_retries,
+        "rate_limit_429_count": total_429,
         "sum_paper_seconds": round(sum(per_paper_seconds.values()), 3),
         "per_paper_seconds": per_paper_seconds,
         "per_paper": per_paper,

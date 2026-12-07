@@ -437,7 +437,7 @@ def _archive_run(out_dir: Path, source: str, mode: str) -> str | None:
     hist_dir = hist_root / run_id
     hist_dir.mkdir(parents=True, exist_ok=True)
 
-    for fname in ("run_metrics.json", "collection_summary.json"):
+    for fname in ("run_metrics.json", "run_stats.json", "collection_summary.json"):
         src = out_dir / fname
         if src.is_file():
             shutil.copy2(src, hist_dir / fname)

@@ -251,3 +251,38 @@ def test_synthetic_end_to_end_pdf_csv_code(tmp_path: Path) -> None:
     assert rep["evidence_check"][0]["citations"][0]["verified"] is True
     assert any("acc=0.92" in x for x in rep["data_and_code_check"]["verified"])
 
+
+def test_error_classification_context_budget_and_no_fallback_cache(tmp_path: Path) -> None:
+    from main import _process_single_paper
+    from models import EvidenceChunk
+    from reviewer import _select_context_chunks, classify_api_error
+
+    assert classify_api_error(RuntimeError("429 RESOURCE_EXHAUSTED")) == ("rate_limit", True)
+    assert classify_api_error(RuntimeError("GenerateRequestsPerDay daily quota exceeded")) == ("daily_quota_exhausted", False)
+    assert classify_api_error(RuntimeError("maximum context length exceeded")) == ("context_too_large", False)
+    assert classify_api_error(RuntimeError("503 UNAVAILABLE")) == ("server_unavailable", True)
+
+    many_chunks = [
+        EvidenceChunk(
+            chunk_id=f"p::big.csv::c{i}",
+            paper_id="p",
+            source_file="data/big.csv",
+            source_type="csv",
+            section="table",
+            text="col1,col2\n" + ("1,2\n" * 200),
+        )
+        for i in range(25)
+    ]
+    sel, cmeta = _select_context_chunks(many_chunks, max_chunks=24, max_chars=8000)
+    assert len(sel) <= 10
+    assert cmeta["omitted_chunks"] >= 15
+
+    # Broken paper without PDF produces fallback dossier and must NOT be cached
+    broken_col = tmp_path / "col" / "Broken_Paper"
+    broken_col.mkdir(parents=True)
+    out_dir = tmp_path / "out"
+    dossier, _, _, usage = _process_single_paper(broken_col, out_dir, "dry-run", use_dry_run=True, use_cache=True)
+    assert "fallback" not in dossier.recommendation_rationale.lower() or not list((out_dir / ".cache").glob("*.json"))
+    assert "wall_time_seconds" not in usage  # per-paper usage dict has retries/omitted_chunks
+    assert "retries" in usage
+

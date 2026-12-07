@@ -7,8 +7,9 @@ import os
 import random
 import re
 import sys
+import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from pydantic import BaseModel, Field
 
@@ -50,10 +51,96 @@ def _bm25_score(chunk: EvidenceChunk, avg_len: float) -> float:
     return score
 
 
-def _select_context_chunks(chunks: list[EvidenceChunk], max_chunks: int = 28) -> list[EvidenceChunk]:
-    """Select high-signal chunks across corrections, data/code, early pages, and BM25 evidence."""
+class _RateLimiter:
+    """Thread-safe sliding-window RPM/TPM rate limiter using stdlib only."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._req_times: deque[float] = deque()
+        self._tok_events: deque[tuple[float, int]] = deque()
+
+    def acquire(self, est_tokens: int = 4000) -> float:
+        rpm = int(os.environ.get("PAPERAUDIT_RPM", "12") or "0")
+        tpm = int(os.environ.get("PAPERAUDIT_TPM", "200000") or "0")
+        if rpm <= 0 and tpm <= 0:
+            return 0.0
+        waited = 0.0
+        while True:
+            sleep_for = 0.0
+            with self._lock:
+                now = time.monotonic()
+                cutoff = now - 60.0
+                while self._req_times and self._req_times[0] < cutoff:
+                    self._req_times.popleft()
+                while self._tok_events and self._tok_events[0][0] < cutoff:
+                    self._tok_events.popleft()
+
+                if rpm > 0 and len(self._req_times) >= rpm:
+                    sleep_for = max(sleep_for, self._req_times[0] + 60.05 - now)
+                used_tok = sum(t for _, t in self._tok_events)
+                if tpm > 0 and used_tok + est_tokens > tpm and self._tok_events:
+                    sleep_for = max(sleep_for, self._tok_events[0][0] + 60.05 - now)
+
+                if sleep_for <= 0.0:
+                    self._req_times.append(now)
+                    self._tok_events.append((now, est_tokens))
+                    return round(waited, 3)
+
+            time.sleep(min(sleep_for, 5.0))
+            waited += min(sleep_for, 5.0)
+
+
+_RATE_LIMITER = _RateLimiter()
+
+
+def classify_api_error(exc: Exception) -> tuple[str, bool]:
+    """Classify an API exception into (cause, is_transient)."""
+    msg = str(exc).lower()
+    if any(k in msg for k in ("perday", "per_day", "requestsperday", "daily quota", "daily limit")):
+        return "daily_quota_exhausted", False
+    if any(k in msg for k in ("context length", "token limit", "too many tokens", "maximum context", "413")):
+        return "context_too_large", False
+    if any(k in msg for k in ("429", "resource_exhausted", "rate limit", "too many requests")):
+        return "rate_limit", True
+    if any(k in msg for k in ("timeout", "timed out", "deadline exceeded")):
+        return "timeout", True
+    if any(k in msg for k in ("500", "502", "503", "504", "unavailable", "high demand", "overloaded")):
+        return "server_unavailable", True
+    return "api_error", False
+
+
+def _extract_retry_after(exc: Exception) -> float | None:
+    """Extract Retry-After seconds from response headers or error text if present."""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers and isinstance(headers, dict):
+        ra = headers.get("Retry-After") or headers.get("retry-after")
+        if ra is not None:
+            try:
+                return max(0.5, min(float(ra), 90.0))
+            except ValueError:
+                pass
+    m = re.search(r"retry(?:\s+in|\s+after)?\s+(\d+(?:\.\d+)?)\s*s", str(exc), flags=re.IGNORECASE)
+    if m:
+        return max(0.5, min(float(m.group(1)), 90.0))
+    return None
+
+
+def _select_context_chunks(
+    chunks: list[EvidenceChunk],
+    max_chunks: int = 24,
+    max_chars: int = 36000,
+) -> tuple[list[EvidenceChunk], dict[str, object]]:
+    """Select high-signal chunks within a token-safe character budget, prioritizing summaries/headers over large dumps."""
     corrections = [c for c in chunks if "correction" in c.source_file.lower()]
-    non_pdf = [c for c in chunks if c.source_type != "pdf"]
+    non_pdf_all = [c for c in chunks if c.source_type != "pdf"]
+    non_pdf_priority = sorted(
+        non_pdf_all,
+        key=lambda c: (
+            0 if ("readme" in c.source_file.lower() or "summary" in c.section.lower() or "overview" in c.section.lower()) else 1,
+            c.line_start or 0,
+        ),
+    )[:10]
     pdf_early = [c for c in chunks if c.source_type == "pdf" and (c.page or 0) <= 3]
     pdf_rest = [c for c in chunks if c.source_type == "pdf" and (c.page or 0) > 3]
 
@@ -63,15 +150,30 @@ def _select_context_chunks(chunks: list[EvidenceChunk], max_chunks: int = 28) ->
 
     selected: list[EvidenceChunk] = []
     seen: set[str] = set()
-    for pool in (corrections, non_pdf, pdf_early, pdf_rest):
+    used_chars = 0
+    for pool in (corrections, non_pdf_priority, pdf_early, pdf_rest):
         for chunk in pool:
             if chunk.chunk_id in seen:
                 continue
+            chunk_len = min(len(chunk.text), 1500)
+            if selected and used_chars + chunk_len > max_chars:
+                continue
             selected.append(chunk)
             seen.add(chunk.chunk_id)
+            used_chars += chunk_len
             if len(selected) >= max_chunks:
-                return selected
-    return selected
+                break
+        if len(selected) >= max_chunks:
+            break
+
+    omitted_files = sorted({c.source_file for c in chunks if c.chunk_id not in seen})
+    meta = {
+        "total_chunks": len(chunks),
+        "selected_chunks": len(selected),
+        "omitted_chunks": max(0, len(chunks) - len(selected)),
+        "omitted_files_sample": omitted_files[:5],
+    }
+    return selected, meta
 
 
 def _format_chunks_for_prompt(chunks: list[EvidenceChunk]) -> str:
@@ -160,20 +262,41 @@ def _extract_usage(response: object) -> tuple[int, int]:
     return in_tok, out_tok
 
 
-def _generate_with_backoff(client: object, **kwargs: object) -> object:
-    """Call Gemini generate_content with exponential backoff + jitter on 429/5xx transient errors."""
-    delays = (2.0, 5.0, 10.0)
+def _generate_with_backoff(
+    client: object,
+    telemetry: dict[str, object] | None = None,
+    est_tokens: int = 4000,
+    **kwargs: object,
+) -> object:
+    """Call Gemini generate_content with rate limiting, Retry-After support, and exponential backoff + jitter."""
+    max_retries = max(0, int(os.environ.get("PAPERAUDIT_MAX_RETRIES", "5")))
+    base_delays = (2.0, 5.0, 10.0, 20.0, 35.0)
     last_exc: Exception | None = None
-    for attempt in range(len(delays) + 1):
+
+    for attempt in range(max_retries + 1):
+        wait_rl = _RATE_LIMITER.acquire(est_tokens=est_tokens)
+        if telemetry is not None and wait_rl > 0:
+            telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + wait_rl, 3)
         try:
             return client.models.generate_content(**kwargs)  # type: ignore[attr-defined]
         except Exception as exc:
-            msg = str(exc)
-            is_transient = any(code in msg for code in ("500", "502", "503", "504", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
-            if not is_transient or attempt >= len(delays):
+            cause, is_transient = classify_api_error(exc)
+            if telemetry is not None:
+                telemetry["last_error_cause"] = cause
+                if cause == "rate_limit":
+                    telemetry["rate_limit_429_count"] = int(telemetry.get("rate_limit_429_count", 0)) + 1
+            if cause == "daily_quota_exhausted":
+                raise RuntimeError(f"Daily API quota exhausted ({exc}). Enable billing or switch model.") from exc
+            if not is_transient or attempt >= max_retries:
                 raise
             last_exc = exc
-            time.sleep(delays[attempt] + random.uniform(0.2, 1.2))
+            retry_after = _extract_retry_after(exc)
+            delay = retry_after if retry_after is not None else base_delays[min(attempt, len(base_delays) - 1)]
+            sleep_s = delay + random.uniform(0.25, 1.35)
+            if telemetry is not None:
+                telemetry["retries"] = int(telemetry.get("retries", 0)) + 1
+                telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + sleep_s, 3)
+            time.sleep(sleep_s)
     raise last_exc  # pragma: no cover
 
 
@@ -181,11 +304,13 @@ def _call_with_model_fallback(
     client: object,
     primary_model: str,
     fallback_model: str | None,
+    telemetry: dict[str, object] | None = None,
+    est_tokens: int = 4000,
     **kwargs: object,
 ) -> tuple[object, str, bool]:
     """Call primary model; on 404/403 model-access error, switch to fallback_model and warn."""
     try:
-        resp = _generate_with_backoff(client, model=primary_model, **kwargs)
+        resp = _generate_with_backoff(client, telemetry=telemetry, est_tokens=est_tokens, model=primary_model, **kwargs)
         return resp, primary_model, False
     except Exception as exc:
         msg = str(exc)
@@ -195,7 +320,7 @@ def _call_with_model_fallback(
                 f"WARNING: Primary model '{primary_model}' unavailable ({exc}); switching to fallback '{fallback_model}'.",
                 file=sys.stderr,
             )
-            resp = _generate_with_backoff(client, model=fallback_model, **kwargs)
+            resp = _generate_with_backoff(client, telemetry=telemetry, est_tokens=est_tokens, model=fallback_model, **kwargs)
             return resp, fallback_model, True
         raise
 
@@ -213,8 +338,16 @@ def review_paper_gemini_with_usage(
     from google.genai import types
 
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    selected = _select_context_chunks(chunks)
+    selected, ctx_meta = _select_context_chunks(chunks)
     context_text = _format_chunks_for_prompt(selected)
+    est_tokens = max(1000, len(context_text) // 4)
+    telemetry: dict[str, object] = {
+        "retries": 0,
+        "retry_wait_seconds": 0.0,
+        "rate_limit_429_count": 0,
+        "last_error_cause": None,
+        "omitted_chunks": ctx_meta["omitted_chunks"],
+    }
 
     prompt = f"""You are a rigorous scientific peer reviewer.
 Review paper `{paper_id}` using ONLY the indexed evidence fragments below.
@@ -242,18 +375,24 @@ Requirements:
 Indexed Evidence Chunks:
 {context_text}
 """
-    fallback_model = os.environ.get("PAPERAUDIT_FALLBACK_MODEL", "gemini-2.5-flash-lite")
-    response, model_used, fallback_used = _call_with_model_fallback(
-        client,
-        primary_model=model_name,
-        fallback_model=fallback_model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ReviewDossier,
-            temperature=0.1,
-        ),
-    )
+    fallback_model = os.environ.get("PAPERAUDIT_FALLBACK_MODEL", "gemini-3.6-flash")
+    try:
+        response, model_used, fallback_used = _call_with_model_fallback(
+            client,
+            primary_model=model_name,
+            fallback_model=fallback_model,
+            telemetry=telemetry,
+            est_tokens=est_tokens,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ReviewDossier,
+                temperature=0.1,
+            ),
+        )
+    except Exception as exc:
+        setattr(exc, "paper_telemetry", telemetry)
+        raise
     in_tok, out_tok = _extract_usage(response)
     dossier = ReviewDossier.model_validate_json(response.text)
 
@@ -269,6 +408,8 @@ Deterministic checks: {assets.get('generic_checks', [])}
         try:
             critic_resp = _generate_with_backoff(
                 client,
+                telemetry=telemetry,
+                est_tokens=1500,
                 model=critic_model,
                 contents=critic_prompt,
                 config=types.GenerateContentConfig(
@@ -298,6 +439,11 @@ Deterministic checks: {assets.get('generic_checks', [])}
         "cost_usd": cost_usd,
         "model_used": model_used,
         "fallback_used": fallback_used,
+        "retries": int(telemetry["retries"]),
+        "retry_wait_seconds": float(telemetry["retry_wait_seconds"]),
+        "rate_limit_429_count": int(telemetry["rate_limit_429_count"]),
+        "omitted_chunks": int(telemetry["omitted_chunks"]),
+        "omitted_files_sample": ctx_meta["omitted_files_sample"],
     }
 
 
