@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -186,8 +186,13 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
   const [scan, setScan] = useState<ScanResult | null>(null);
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [dryRun, setDryRun] = useState(!hasApiKey);
+  const [dryRunTouched, setDryRunTouched] = useState(false);
   const [useCache, setUseCache] = useState(false);
   const [autoStart, setAutoStart] = useState(true);
+
+  useEffect(() => {
+    if (!dryRunTouched) setDryRun(!hasApiKey);
+  }, [hasApiKey, dryRunTouched]);
   const [prog, setProg] = useState<{ active: boolean; done: number; total: number; items: Record<string, FileStatus> }>({
     active: false, done: 0, total: 0, items: {},
   });
@@ -527,7 +532,7 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
             <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
               <div className="flex flex-wrap items-center gap-5 text-xs">
                 <label className="flex cursor-pointer items-center gap-2">
-                  <Switch checked={dryRun} onCheckedChange={setDryRun} />
+                  <Switch checked={dryRun} onCheckedChange={(v) => { setDryRunTouched(true); setDryRun(v); }} />
                   <span>{t("demo_mode")}</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
