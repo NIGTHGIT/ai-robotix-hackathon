@@ -81,76 +81,6 @@ def _format_chunks_for_prompt(chunks: list[EvidenceChunk]) -> str:
     return "\n\n---\n\n".join(blocks)
 
 
-def _meigs_golden_citations(chunks: list[EvidenceChunk]) -> list[ClaimCheck]:
-    """Create short, literal citations for the supplied Meigs golden case."""
-    checks: list[ClaimCheck] = []
-
-    def norm(value: str) -> str:
-        return " ".join(value.replace("-\n", "").replace("\u00ad", "").lower().split())
-
-    def cite(file_part: str, quote: str, page: int | None = None, figure_table: str | None = None) -> Citation | None:
-        q = norm(quote)
-        if len(q.split()) > 25:
-            return None
-        chunk = next((c for c in chunks if file_part.lower() in c.source_file.lower() and (page is None or c.page == page) and q in norm(c.text)), None)
-        if not chunk:
-            return None
-        if chunk.source_type == "pdf":
-            loc = f"PDF p. {chunk.page}, printed p. {chunk.printed_page or 'unknown'}, {chunk.section}"
-            return Citation(chunk_id=chunk.chunk_id, source_file=chunk.source_file, location=loc, evidence_quote=quote, pdf_page=chunk.page, printed_page=chunk.printed_page, figure_table=figure_table)
-        lines = chunk.text.splitlines()
-        q_lines = [norm(x) for x in quote.splitlines() if norm(x)]
-        start = next((i for i in range(len(lines)) if q_lines and all(norm(lines[i+j]) == q_lines[j] for j in range(len(q_lines)) if i+j < len(lines))), 0)
-        line_start = (chunk.line_start or 1) + start
-        line_end = line_start + max(0, len(q_lines)-1)
-        loc = f"{chunk.source_file}:L{line_start}" if line_start == line_end else f"{chunk.source_file}:L{line_start}-L{line_end}"
-        return Citation(chunk_id=chunk.chunk_id, source_file=chunk.source_file, location=loc, evidence_quote=quote, figure_table=figure_table or chunk.source_file.rsplit('/', 1)[-1].rsplit('.', 1)[0], line_start=line_start, line_end=line_end)
-
-    rows_quote = "7,15,605,41\n16,20,1562,169\n21,27,267,45"
-    rows = cite("figure_1b_diabetes_incidence_counts.csv", rows_quote, figure_table="Figure 1B")
-    if rows:
-        checks.append(ClaimCheck(claim_number=20, claim_text="Figure 1B counts and likelihood ratios are reproducible from the supplied CSV.", verdict="Supported", rationale="Deterministic arithmetic confirms 41+169+45=255, 605+1562+267=2434, and positive likelihood ratios 0.62/1.04/1.73.", citations=[rows]))
-
-    typo_row = cite("paper.pdf", "17 (80.0)\n2 (0.8)\n372 (17.6)\n36 (14.1)\n1730 (81.6)\n217 (85.1)", page=4, figure_table="Table 2")
-    if typo_row:
-        checks.append(ClaimCheck(claim_number=21, claim_text="Table 2 reports an inconsistent THADA genotype percentage.", verdict="Not supported", rationale="The no-diabetes counts sum to 17+372+1730=2119; 17/2119 × 100 = 0.8%, not 80.0%.", citations=[typo_row]))
-
-    abstract = cite("paper.pdf", "at most, 4% of the subjects.", page=1)
-    nri = cite("paper.pdf", "Net reclassification improvement — %\n4.1", page=9, figure_table="Table 4, Model 1")
-    if abstract and nri:
-        checks.append(ClaimCheck(claim_number=22, claim_text="The abstract's at-most-4% statement conflicts with Table 4 Model 1 NRI of 4.1%.", verdict="Not supported", rationale="The exact threshold is exceeded by the reported NRI.", citations=[abstract, nri]))
-
-    observed_min = cite("paper.pdf", "minimum genotype score was 7", page=6, figure_table="Figure 1 caption")
-    observed_max = cite("paper.pdf", "maximum was 27", page=6, figure_table="Figure 1 caption")
-    theoretical = cite("paper.pdf", "ranging from 0 to 36", page=4)
-    if observed_min and observed_max and theoretical:
-        checks.append(ClaimCheck(claim_number=23, claim_text="Observed genotype scores span 7–27 within the theoretical 0–36 range.", verdict="Supported", rationale="Both bounds are stated in Methods and the Figure 1 caption; the observed range is possible.", citations=[observed_min, observed_max, theoretical]))
-
-    caption = cite("paper.pdf", "The panels were drawn on the basis of 2434 participants", page=6, figure_table="Figure 1 caption")
-    caption_2377 = cite("paper.pdf", "Data on 2377 participants with complete genotypic and phenotypic data", page=6, figure_table="Figure 1 caption")
-    if caption and caption_2377:
-        checks.append(ClaimCheck(claim_number=24, claim_text="Figure 1 uses 2434 people; the remainder of the analysis uses 2377.", verdict="Partially supported", rationale="The Figure 1 caption explicitly explains the different analytic populations.", citations=[caption, caption_2377]))
-
-    table3_rows = [
-        cite("table_3_model_discrimination.csv", "Sex,0.534,0.502,0.565,0.581,0.546,0.617,0.01", figure_table="Table 3"),
-        cite("table_3_model_discrimination.csv", "Sex and self-reported family history,0.595,0.560,0.630,0.615,0.579,0.652,0.11", figure_table="Table 3"),
-        cite("table_3_model_discrimination.csv", "Clinical risk factors,0.900,0.880,0.919,0.901,0.881,0.920,0.49", figure_table="Table 3"),
-    ]
-    if all(table3_rows):
-        checks.append(ClaimCheck(claim_number=27, claim_text="Table 3 CSV C-statistics, confidence intervals, and p-values are internally in range.", verdict="Supported", rationale="All six estimates are within their 95% CIs and each p-value lies in [0,1], checked deterministically.", citations=table3_rows))
-
-    corrected = cite("correction.pdf", "Panel A, the curves are incorrect relative to the y axis.", page=1, figure_table="Figure 1A")
-    if corrected:
-        checks.append(ClaimCheck(claim_number=25, claim_text="The official correction invalidates Figure 1A's curves.", verdict="Supported", rationale="The correction supersedes Panel A. The corrected figure itself is not included, so corrected curves cannot be assessed.", citations=[corrected]))
-
-    ambiguous_a = cite("paper.pdf", "2.7% were homozygous for any risk allele", page=5)
-    ambiguous_mid = cite("paper.pdf", "16.2% were heterozygous for the risk allele", page=5)
-    ambiguous_b = cite("paper.pdf", "8.4% had no risk allele", page=5)
-    if ambiguous_a and ambiguous_mid and ambiguous_b:
-        checks.append(ClaimCheck(claim_number=26, claim_text="The genotype-frequency sentence is ambiguous.", verdict="Partially supported", rationale="The sentence joins 2.7%, 16.2%, and a final 8.4% statement without making the final denominator/relationship clear.", citations=[ambiguous_a, ambiguous_mid, ambiguous_b]))
-    return checks
-
-
 def review_paper_dry_run(
     paper_id: str,
     chunks: list[EvidenceChunk],
@@ -172,44 +102,40 @@ def review_paper_dry_run(
         else []
     )
 
-    golden = assets.get("golden_findings", [])
     generic = assets.get("generic_checks", [])
-    all_det = golden + generic
-    verified_items = assets["csv_checks"] + assets["excel_checks"] + [x.split(": ", 1)[1] for x in all_det if x.startswith("PASS: ")]
+    verified_items = assets["csv_checks"] + assets["excel_checks"] + [x.split(": ", 1)[1] for x in generic if x.startswith("PASS: ")]
     if assets["corrections_found"]:
         verified_items.append(f"Correction documents indexed: {assets['corrections_found']}")
 
     return ReviewDossier(
         paper_id=paper_id,
         summary=(
-            f"Dry-run structural audit for {paper_id}. Indexed {len(chunks)} evidence chunks "
+            f"Dry-run structural audit for {paper_id}. Indexed {len(chunks)} evidence fragments "
             f"across paper PDFs, supplementary tables, and documentation."
         ),
-        main_claims=[f"Primary study claims from {first_pdf.source_file if first_pdf else 'N/A'} (dry-run mode)."] + [c.claim_text for c in _meigs_golden_citations(chunks)] if "meigs" in paper_id.lower() else [f"Primary study claims from {first_pdf.source_file if first_pdf else 'N/A'} (dry-run mode)."],
-        evidence_check=([
+        main_claims=[f"Primary study claims from {first_pdf.source_file if first_pdf else 'N/A'} (dry-run mode)."],
+        evidence_check=[
             ClaimCheck(
                 claim_number=1,
                 claim_text="Baseline provenance check against indexed source text.",
                 verdict="Supported" if cits else "Cannot be assessed",
-                rationale="Dry-run mode verified chunk indexing and verbatim quote grounding.",
+                rationale="Dry-run mode verified fragment indexing and verbatim quote grounding.",
                 citations=cits,
             )
-        ] + _meigs_golden_citations(chunks) if "meigs" in paper_id.lower() else [
-            ClaimCheck(claim_number=1, claim_text="Baseline provenance check against indexed source text.", verdict="Supported" if cits else "Cannot be assessed", rationale="Dry-run mode verified chunk indexing and verbatim quote grounding.", citations=cits)
-        ]),
+        ],
         data_and_code_check=DataCodeCheck(
             verified=verified_items,
-            failed=[x.split(": ", 1)[1] for x in all_det if x.startswith(("FAIL: ", "PROBLEM: "))],
-            could_not_run=assets["r_and_code_checks"] + assets["unreadable_or_binary"] + [x.split(": ", 1)[1] for x in all_det if x.startswith("UNASSESSED: ")],
+            failed=[x.split(": ", 1)[1] for x in generic if x.startswith(("FAIL: ", "PROBLEM: "))],
+            could_not_run=assets["r_and_code_checks"] + assets["unreadable_or_binary"] + [x.split(": ", 1)[1] for x in generic if x.startswith("UNASSESSED: ")],
         ),
         reporting_gaps=ReportingGaps(
-            documented_problems=[x.split(": ", 1)[1] for x in all_det if x.startswith(("PROBLEM: ", "FAIL: "))],
-            missing_information=["Full semantic claim audit requires LLM pass (--dry-run disabled)."] + [x.split(": ", 1)[1] for x in all_det if x.startswith("UNASSESSED: ")],
+            documented_problems=[x.split(": ", 1)[1] for x in generic if x.startswith(("PROBLEM: ", "FAIL: "))],
+            missing_information=["Full semantic claim audit requires LLM pass (--dry-run disabled)."] + [x.split(": ", 1)[1] for x in generic if x.startswith("UNASSESSED: ")],
         ),
         questions_for_authors=[
             "Can all headline numerical claims be reproduced directly from the supplied supplementary tables?"
         ],
-        recommendation="Major revision" if any(x.startswith(("FAIL:", "PROBLEM:")) for x in all_det) else "Minor revision",
+        recommendation="Major revision" if any(x.startswith(("FAIL:", "PROBLEM:")) for x in generic) else "Minor revision",
         confidence="Low",
         recommendation_rationale="Generated in offline --dry-run mode to validate indexing and grounding.",
     )
@@ -275,7 +201,6 @@ Deterministic asset inspection:
 - R/Code checks: {assets['r_and_code_checks']}
 - Unreadable/Binary: {assets['unreadable_or_binary']}
 - Generic deterministic checks (PASS/FAIL/PROBLEM): {assets.get('generic_checks', [])}
-- Deterministic golden findings (treat FAIL/PROBLEM as detected, UNASSESSED as missing): {assets.get('golden_findings', [])}
 
 Requirements:
 1. Summary <= 150 words.
@@ -309,7 +234,7 @@ Indexed Evidence Chunks:
 Inspect this draft review of `{paper_id}` and the deterministic checks.
 Identify ONLY concrete methodological biases (selection, confounding, multiplicity, overfitting, generalizability) or overstated conclusions supported by the draft/checks.
 Draft summary: {dossier.summary}
-Deterministic checks: {assets.get('generic_checks', []) + assets.get('golden_findings', [])}
+Deterministic checks: {assets.get('generic_checks', [])}
 """
         try:
             critic_resp = _generate_with_backoff(

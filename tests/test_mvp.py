@@ -5,7 +5,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+MEIGS_SOURCE = (
+    Path(__file__).resolve().parents[1]
+    / "data"
+    / "AI_Robotix_Hackathon_Papers"
+    / "01_Meigs_2008_Type_2_Diabetes"
+)
 
 from models import Citation, ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier
 from verifier import verify_dossier_grounding
@@ -95,19 +104,18 @@ def test_verifier_rejects_approximate_quote_even_when_most_words_match() -> None
     assert verify_quote_in_chunk("41 cases", chunk) is True
 
 
+@pytest.mark.skipif(not MEIGS_SOURCE.exists(), reason="Competition data not present in clean checkout")
 def test_meigs_golden_checks_and_citations(tmp_path: Path) -> None:
     from main import run_pipeline
 
-    repo = Path(__file__).resolve().parents[1]
-    source = repo / "data" / "AI_Robotix_Hackathon_Papers" / "01_Meigs_2008_Type_2_Diabetes"
     collection = tmp_path / "collection"
-    paper = collection / source.name
+    paper = collection / MEIGS_SOURCE.name
     paper.mkdir(parents=True)
-    for original in source.rglob("*"):
+    for original in MEIGS_SOURCE.rglob("*"):
         if original.is_dir():
-            (paper / original.relative_to(source)).mkdir(parents=True, exist_ok=True)
+            (paper / original.relative_to(MEIGS_SOURCE)).mkdir(parents=True, exist_ok=True)
         elif original.is_file():
-            target = paper / original.relative_to(source)
+            target = paper / original.relative_to(MEIGS_SOURCE)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.symlink_to(original)
     meta = run_pipeline(collection, tmp_path / "outputs", dry_run=True)
@@ -118,12 +126,13 @@ def test_meigs_golden_checks_and_citations(tmp_path: Path) -> None:
     import json
     dossier = json.loads((paper_out / "report.json").read_text())
     text = "\n".join(dossier["data_and_code_check"]["verified"] + dossier["data_and_code_check"]["failed"])
-    rationales = "\n".join(c["rationale"] for c in dossier["evidence_check"])
-    assert "positive likelihood ratios 0.62/1.04/1.73" in rationales
-    assert "255 cases and 2434 participants" in text
-    assert any("Table 2 reports an inconsistent THADA" in c["claim_text"] for c in dossier["evidence_check"])
+    assert "positive_LRs=[0.62, 1.04, 1.73]" in text
+    assert "incident_diabetes_cases=255" in text
+    assert "17 (80.0)" in text
+    assert "4.1%" in text
+    assert "correction.pdf" in text
     assert all(cit["verified"] for check in dossier["evidence_check"] for cit in check["citations"])
-    assert any("Supplementary appendix is unavailable" in x for x in dossier["data_and_code_check"]["could_not_run"])
+    assert any("Supplementary appendix" in x for x in dossier["data_and_code_check"]["could_not_run"])
     assert any("controlled access" in x.lower() for x in dossier["data_and_code_check"]["could_not_run"])
 
 

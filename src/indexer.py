@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import csv
-import io
+import gzip
+import json
 import re
+import zipfile
 from pathlib import Path
-from typing import Iterable
 
-import pymupdf
 import openpyxl
 import xlrd
 
@@ -22,7 +21,8 @@ SECTION_RE = re.compile(
     re.IGNORECASE,
 )
 
-TEXT_EXTS = {".md", ".txt", ".rd", ".r", ".py", ".sh", ".json", ".yaml", ".yml"}
+TEXT_EXTS = {".md", ".txt", ".rd", ".json", ".yaml", ".yml"}
+CODE_EXTS = {".r", ".py", ".sh", ".m", ".jl"}
 TEXT_NAMES = {"DESCRIPTION", "LICENSE", "README"}
 
 
@@ -65,45 +65,73 @@ def _chunk_text(text: str, max_chars: int = 1800, overlap: int = 250) -> list[tu
     return spans
 
 
+def extract_pdf_pages(pdf_path: Path, max_pages: int = 200) -> list[str]:
+    """Extract per-page text using PyMuPDF (AGPL-3.0) with pdfplumber (MIT) fallback and OCR."""
+    pages: list[str] = []
+    try:
+        import pymupdf
+        doc = pymupdf.open(pdf_path)
+        try:
+            for idx in range(min(len(doc), max_pages)):
+                txt = doc[idx].get_text("text") or ""
+                if not txt.strip():
+                    try:
+                        import io
+                        import pytesseract
+                        from PIL import Image
+                        pix = doc[idx].get_pixmap(dpi=220)
+                        txt = pytesseract.image_to_string(Image.open(io.BytesIO(pix.tobytes("png"))))
+                    except Exception:
+                        txt = ""
+                pages.append(txt)
+        finally:
+            doc.close()
+        return pages
+    except ImportError:
+        pass
+
+    import pdfplumber
+    with pdfplumber.open(pdf_path) as pdf:
+        for idx, page in enumerate(pdf.pages[:max_pages]):
+            txt = page.extract_text() or ""
+            if not txt.strip():
+                try:
+                    import pytesseract
+                    img = page.to_image(resolution=220).original
+                    txt = pytesseract.image_to_string(img)
+                except Exception:
+                    txt = ""
+            pages.append(txt)
+    return pages
+
+
 def index_pdf(paper_id: str, pdf_path: Path, rel_path: str) -> list[EvidenceChunk]:
     """Index a PDF page-by-page preserving page numbers, sections, and character spans."""
     chunks: list[EvidenceChunk] = []
     current_section = "Front Matter"
-    doc = pymupdf.open(pdf_path)
-    try:
-        for page_idx in range(len(doc)):
-            page_num = page_idx + 1
-            page_text = doc[page_idx].get_text("text") or ""
-            if not page_text.strip():
-                try:
-                    import pytesseract
-                    from PIL import Image
-                    pix = doc[page_idx].get_pixmap(dpi=240)
-                    page_text = pytesseract.image_to_string(Image.open(io.BytesIO(pix.tobytes("png"))))
-                except Exception:
-                    page_text = ""
-            printed_match = re.search(r"(?m)^\s*(\d{3,4}(?:-[a-z])?)\s*$", page_text, re.IGNORECASE)
-            if not printed_match:
-                printed_match = re.search(r"(?i)N Engl J Med\s+\d{4};\d+:([0-9]{3,4}-[a-z])", page_text)
-            printed_page = printed_match.group(1) if printed_match else None
-            current_section = _detect_section(page_text, current_section)
-            for c_idx, (c_start, c_end, slice_text) in enumerate(_chunk_text(page_text)):
-                chunks.append(
-                    EvidenceChunk(
-                        chunk_id=f"{paper_id}::{rel_path}::p{page_num}::c{c_idx}",
-                        paper_id=paper_id,
-                        source_file=rel_path,
-                        source_type="pdf",
-                        page=page_num,
-                        printed_page=printed_page,
-                        section=current_section,
-                        char_start=c_start,
-                        char_end=c_end,
-                        text=slice_text,
-                    )
+    pages = extract_pdf_pages(pdf_path)
+    for page_idx, page_text in enumerate(pages):
+        page_num = page_idx + 1
+        printed_match = re.search(r"(?m)^\s*(\d{3,4}(?:-[a-z])?)\s*$", page_text, re.IGNORECASE)
+        if not printed_match:
+            printed_match = re.search(r"(?i)(?:N Engl J Med|PNAS|Science|Nature)\s+\d{4};\d+:([0-9]{3,4}(?:-[a-z])?)", page_text)
+        printed_page = printed_match.group(1) if printed_match else None
+        current_section = _detect_section(page_text, current_section)
+        for c_idx, (c_start, c_end, slice_text) in enumerate(_chunk_text(page_text)):
+            chunks.append(
+                EvidenceChunk(
+                    chunk_id=f"{paper_id}::{rel_path}::p{page_num}::c{c_idx}",
+                    paper_id=paper_id,
+                    source_file=rel_path,
+                    source_type="pdf",
+                    page=page_num,
+                    printed_page=printed_page,
+                    section=current_section,
+                    char_start=c_start,
+                    char_end=c_end,
+                    text=slice_text,
                 )
-    finally:
-        doc.close()
+            )
     return chunks
 
 
@@ -113,15 +141,16 @@ def index_csv_or_text(
     rel_path: str,
     source_type: str,
     lines_per_chunk: int = 40,
+    max_lines: int = 2000,
 ) -> list[EvidenceChunk]:
-    """Index a CSV, R doc, code, or text file with exact 1-based line ranges."""
+    """Index a CSV, TSV, R doc, code, or text file with exact 1-based line ranges."""
     raw = file_path.read_text(encoding="utf-8", errors="replace")
-    lines = raw.splitlines()
+    lines = raw.splitlines()[:max_lines]
     if not lines:
         return []
 
     chunks: list[EvidenceChunk] = []
-    for idx, start in enumerate(range(0, len(lines), lines_per_chunk)):
+    for start in range(0, len(lines), lines_per_chunk):
         batch = lines[start : start + lines_per_chunk]
         text = "\n".join(batch).strip()
         if not text:
@@ -138,6 +167,34 @@ def index_csv_or_text(
                 line_start=l_start,
                 line_end=l_end,
                 text=text,
+            )
+        )
+    return chunks
+
+
+def index_ipynb(paper_id: str, nb_path: Path, rel_path: str) -> list[EvidenceChunk]:
+    """Extract and index code and markdown cells from a Jupyter notebook."""
+    try:
+        nb = json.loads(nb_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return []
+    chunks: list[EvidenceChunk] = []
+    for idx, cell in enumerate(nb.get("cells", [])):
+        ctype = cell.get("cell_type", "code")
+        src = "".join(cell.get("source", [])) if isinstance(cell.get("source"), list) else str(cell.get("source", ""))
+        src = src.strip()
+        if not src:
+            continue
+        chunks.append(
+            EvidenceChunk(
+                chunk_id=f"{paper_id}::{rel_path}::cell_{idx}",
+                paper_id=paper_id,
+                source_file=rel_path,
+                source_type="code" if ctype == "code" else "text",
+                section=f"Notebook cell {idx + 1} ({ctype})",
+                line_start=1,
+                line_end=len(src.splitlines()),
+                text=src[:1800],
             )
         )
     return chunks
@@ -166,10 +223,9 @@ def index_excel(
                         cells = [str(c) if c is not None else "" for c in row[:15]]
                         if any(cells):
                             rows_preview.append(" | ".join(cells))
-                summary_text = (
-                    f"Sheet: {sheet_name} (rows_scanned={row_count})\n"
-                    + "\n".join(rows_preview)
-                ).strip()
+                    elif row_count > 5000:
+                        break
+                summary_text = (f"Sheet: {sheet_name} (rows_scanned={row_count})\n" + "\n".join(rows_preview)).strip()
                 if summary_text:
                     chunks.append(
                         EvidenceChunk(
@@ -196,10 +252,7 @@ def index_excel(
                     cells = [str(sheet.cell_value(r, c)) for c in range(min(sheet.ncols, 15))]
                     if any(c.strip() for c in cells):
                         rows_preview.append(" | ".join(cells))
-                summary_text = (
-                    f"Sheet: {sheet.name} (total_rows={sheet.nrows}, total_cols={sheet.ncols})\n"
-                    + "\n".join(rows_preview)
-                ).strip()
+                summary_text = (f"Sheet: {sheet.name} (total_rows={sheet.nrows}, total_cols={sheet.ncols})\n" + "\n".join(rows_preview)).strip()
                 if summary_text:
                     chunks.append(
                         EvidenceChunk(
@@ -260,11 +313,70 @@ def index_rdata(
     return chunks
 
 
+def index_parquet_or_hdf(paper_id: str, file_path: Path, rel_path: str) -> list[EvidenceChunk]:
+    """Index Parquet or HDF5 (.h5/.h5ad) schema/keys when optional libraries are available."""
+    ext = file_path.suffix.lower()
+    if ext == ".parquet":
+        try:
+            import pandas as pd
+            df = pd.read_parquet(file_path)
+            text = f"Parquet shape={df.shape} columns={list(df.columns)[:20]}\n{df.head(15).to_string(max_cols=12)}"
+            return [EvidenceChunk(chunk_id=f"{paper_id}::{rel_path}::obj_0", paper_id=paper_id, source_file=rel_path, source_type="csv", section="Parquet", line_start=1, line_end=15, text=text)]
+        except Exception:
+            return []
+    if ext in {".h5", ".h5ad"}:
+        try:
+            import h5py
+            with h5py.File(file_path, "r") as f:
+                keys = list(f.keys())[:30]
+            text = f"HDF5/AnnData keys={keys}"
+            return [EvidenceChunk(chunk_id=f"{paper_id}::{rel_path}::obj_0", paper_id=paper_id, source_file=rel_path, source_type="text", section="HDF5", line_start=1, line_end=1, text=text)]
+        except Exception:
+            return []
+    return []
+
+
+def index_compressed_preview(paper_id: str, file_path: Path, rel_path: str) -> list[EvidenceChunk]:
+    """Safely preview .gz text or .zip manifest without unbounded extraction."""
+    ext = file_path.suffix.lower()
+    try:
+        if ext == ".gz":
+            with gzip.open(file_path, "rt", encoding="utf-8", errors="replace") as f:
+                lines = [f.readline() for _ in range(30)]
+            txt = "".join(lines).strip()
+            if txt:
+                return [EvidenceChunk(chunk_id=f"{paper_id}::{rel_path}::L1-30", paper_id=paper_id, source_file=rel_path, source_type="text", section="Gzip preview", line_start=1, line_end=30, text=txt)]
+        elif ext == ".zip":
+            with zipfile.ZipFile(file_path, "r") as zf:
+                names = [n for n in zf.namelist()[:40] if not n.startswith("__MACOSX")]
+            if names:
+                return [EvidenceChunk(chunk_id=f"{paper_id}::{rel_path}::manifest", paper_id=paper_id, source_file=rel_path, source_type="text", section="Zip manifest", line_start=1, line_end=len(names), text="\n".join(names))]
+    except Exception:
+        pass
+    return []
+
+
 def discover_paper_dirs(collection_dir: Path) -> list[Path]:
-    """Find paper directories inside a collection directory."""
-    nested = collection_dir / "AI_Robotix_Hackathon_Papers"
-    root = nested if nested.is_dir() else collection_dir
-    return sorted([p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")])
+    """Find paper directories inside a collection, tolerating wrappers and single-paper roots."""
+    if not collection_dir.is_dir():
+        return []
+
+    def _has_pdf(d: Path) -> bool:
+        return any(f.is_file() and f.suffix.lower() == ".pdf" for f in d.iterdir())
+
+    if _has_pdf(collection_dir):
+        return [collection_dir]
+
+    curr = collection_dir
+    for _ in range(4):
+        subdirs = sorted(d for d in curr.iterdir() if d.is_dir() and not d.name.startswith("."))
+        if not subdirs:
+            return []
+        if len(subdirs) == 1 and not _has_pdf(subdirs[0]) and any(x.is_dir() for x in subdirs[0].iterdir()):
+            curr = subdirs[0]
+            continue
+        return subdirs
+    return []
 
 
 def index_paper_folder(paper_dir: Path) -> list[EvidenceChunk]:
@@ -273,25 +385,30 @@ def index_paper_folder(paper_dir: Path) -> list[EvidenceChunk]:
     all_chunks: list[EvidenceChunk] = []
 
     for path in sorted(paper_dir.rglob("*")):
-        if not path.is_file():
+        if not path.is_file() or "__pycache__" in path.parts or any(p.startswith(".") for p in path.relative_to(paper_dir).parts):
             continue
         rel_path = path.relative_to(paper_dir).as_posix()
         ext = path.suffix.lower()
 
         if ext == ".pdf":
             all_chunks.extend(index_pdf(paper_id, path, rel_path))
-        elif ext == ".csv":
+        elif ext in {".csv", ".tsv"}:
             all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "csv"))
         elif ext in {".xlsx", ".xls"}:
             all_chunks.extend(index_excel(paper_id, path, rel_path))
         elif ext in {".rda", ".rds", ".rdata"}:
             all_chunks.extend(index_rdata(paper_id, path, rel_path))
-        elif ext in {".rd"}:
+        elif ext == ".ipynb":
+            all_chunks.extend(index_ipynb(paper_id, path, rel_path))
+        elif ext in {".parquet", ".h5", ".h5ad"}:
+            all_chunks.extend(index_parquet_or_hdf(paper_id, path, rel_path))
+        elif ext in {".gz", ".zip"}:
+            all_chunks.extend(index_compressed_preview(paper_id, path, rel_path))
+        elif ext == ".rd":
             all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "r_doc"))
-        elif ext in {".r", ".py", ".sh"}:
+        elif ext in CODE_EXTS:
             all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "code"))
-        elif ext in TEXT_EXTS or path.name in TEXT_NAMES:
+        elif ext in TEXT_EXTS or path.name.upper() in TEXT_NAMES:
             all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "text"))
 
     return all_chunks
-
