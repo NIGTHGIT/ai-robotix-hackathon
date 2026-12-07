@@ -62,3 +62,4 @@ export function MetricsView({ data, t, onOpenPaper }: Props) {
     </div>
   );
 }
+

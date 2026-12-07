@@ -184,7 +184,7 @@ async def _run_all_papers_async(
     model_name: str,
     use_dry_run: bool,
     use_cache: bool,
-    max_concurrency: int = 5,
+    max_concurrency: int = 2,
 ) -> list[tuple[ReviewDossier, dict[str, float], float, dict[str, int | float]]]:
     sem = asyncio.Semaphore(max_concurrency)
 
@@ -202,7 +202,7 @@ def run_pipeline(
     out_dir: Path,
     model_name: str = "gemini-3.5-flash-lite",
     dry_run: bool = False,
-    use_cache: bool = True,
+    use_cache: bool = False,
 ) -> dict[str, object]:
     """Index, review, ground-verify, and export dossiers for all papers concurrently."""
     t0 = time.perf_counter()
@@ -273,7 +273,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("outputs"), help="Output directory")
     parser.add_argument("--model", type=str, default=default_model, help="Gemini model")
     parser.add_argument("--dry-run", action="store_true", help="Run offline without LLM API calls")
-    parser.add_argument("--no-cache", action="store_true", help="Disable disk hash cache")
+    parser.add_argument("--use-cache", action="store_true", help="Enable disk hash cache")
     args = parser.parse_args()
 
     meta = run_pipeline(
@@ -281,7 +281,7 @@ def main() -> None:
         args.out,
         model_name=args.model,
         dry_run=args.dry_run,
-        use_cache=not args.no_cache,
+        use_cache=args.use_cache,
     )
     print(json.dumps(meta, indent=2))
 

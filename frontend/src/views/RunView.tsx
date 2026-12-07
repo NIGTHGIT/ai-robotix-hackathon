@@ -109,3 +109,4 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
     </div>
   );
 }
+

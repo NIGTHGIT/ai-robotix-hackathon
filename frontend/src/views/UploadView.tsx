@@ -85,7 +85,7 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
   const [scan, setScan] = useState<ScanResult | null>(null);
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [dryRun, setDryRun] = useState(!hasApiKey);
-  const [useCache, setUseCache] = useState(true);
+  const [useCache, setUseCache] = useState(false);
   const [prog, setProg] = useState<{ active: boolean; done: number; total: number; items: Record<string, string> }>({
     active: false, done: 0, total: 0, items: {},
   });

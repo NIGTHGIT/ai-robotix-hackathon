@@ -221,3 +221,4 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
     </div>
   );
 }
+

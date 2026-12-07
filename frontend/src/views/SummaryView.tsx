@@ -76,3 +76,4 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
     </div>
   );
 }
+

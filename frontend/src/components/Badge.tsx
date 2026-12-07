@@ -26,3 +26,4 @@ export function StatusBadge({ label }: { label: string }) {
     </span>
   );
 }
+

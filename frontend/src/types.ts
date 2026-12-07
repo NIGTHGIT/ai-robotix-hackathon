@@ -115,3 +115,4 @@ export interface RunStatus {
   paper_statuses: Record<string, string>;
   last_error: string | null;
 }
+

@@ -118,3 +118,4 @@ export const I18N: Record<Lang, Record<string, string>> = {
     contingency_badge: "Contingency report generated",
   },
 };
+

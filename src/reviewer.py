@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import time
 from collections import Counter
 from pathlib import Path
 from pydantic import BaseModel, Field
@@ -231,6 +232,23 @@ def _extract_usage(response: object) -> tuple[int, int]:
     return in_tok, out_tok
 
 
+def _generate_with_backoff(client: object, **kwargs: object) -> object:
+    """Call Gemini generate_content with exponential backoff on 429/503 transient errors."""
+    delays = (2.0, 5.0, 10.0)
+    last_exc: Exception | None = None
+    for attempt in range(len(delays) + 1):
+        try:
+            return client.models.generate_content(**kwargs)  # type: ignore[attr-defined]
+        except Exception as exc:
+            msg = str(exc)
+            is_transient = any(code in msg for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
+            if not is_transient or attempt >= len(delays):
+                raise
+            last_exc = exc
+            time.sleep(delays[attempt])
+    raise last_exc  # pragma: no cover
+
+
 def review_paper_gemini_with_usage(
     paper_id: str,
     chunks: list[EvidenceChunk],
@@ -271,7 +289,8 @@ Requirements:
 Indexed Evidence Chunks:
 {context_text}
 """
-    response = client.models.generate_content(
+    response = _generate_with_backoff(
+        client,
         model=model_name,
         contents=prompt,
         config=types.GenerateContentConfig(
@@ -293,7 +312,8 @@ Draft summary: {dossier.summary}
 Deterministic checks: {assets.get('generic_checks', []) + assets.get('golden_findings', [])}
 """
         try:
-            critic_resp = client.models.generate_content(
+            critic_resp = _generate_with_backoff(
+                client,
                 model=critic_model,
                 contents=critic_prompt,
                 config=types.GenerateContentConfig(
