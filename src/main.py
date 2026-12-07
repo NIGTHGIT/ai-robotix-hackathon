@@ -348,6 +348,7 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Run offline without LLM API calls")
     parser.add_argument("--use-cache", action="store_true", help="Enable disk hash cache")
     parser.add_argument("--bench", action="store_true", help="Sequential no-cache benchmark and update RUN_DETAILS.md")
+    parser.add_argument("--fetch-cited-data", action="store_true", help="Opt-in download of public cited accessions (off by default)")
     args = parser.parse_args()
 
     if not args.dry_run and not os.environ.get("GEMINI_API_KEY"):

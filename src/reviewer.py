@@ -217,7 +217,10 @@ def review_paper_gemini_with_usage(
     context_text = _format_chunks_for_prompt(selected)
 
     prompt = f"""You are a rigorous scientific peer reviewer.
-Review paper `{paper_id}` using ONLY the indexed evidence chunks below (no external knowledge or web search).
+Review paper `{paper_id}` using ONLY the indexed evidence fragments below.
+STRICT EVIDENCE RULES:
+- Do NOT use web search or external knowledge about peer reviews, replications, external errata, or retractions.
+- Only cite a correction/erratum if it is included in the paper's folder above; otherwise do not assume external corrections.
 
 Deterministic asset inspection:
 - Corrections found: {assets['corrections_found']}
