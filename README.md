@@ -1,46 +1,131 @@
-# AI Robotix Hackathon — Scientific Paper Reviewer & Evidence Tracer
+# PaperAudit — AI Robotix Hackathon
 
-Sistema automatizado para revisar colecciones de artículos científicos, verificar sus hallazgos contra datos suplementarios y código, y emitir *Review Dossiers* con trazabilidad estricta a la fuente (cero citas fabricadas).
+Sistema automatizado de auditoría científica que revisa colecciones de artículos académicos, contrasta sus afirmaciones contra datos suplementarios y código, y genera *Review Dossiers* donde **cada hallazgo apunta a su fuente exacta** (cero citas fabricadas y cero búsqueda web externa durante la evaluación).
 
-## Arquitectura del MVP
+---
 
-- `src/models.py` — Esquemas Pydantic (`EvidenceChunk`, `Citation`, `ClaimCheck`, `ReviewDossier`, `CollectionSummary`).
-- `src/indexer.py` — Indexador con proveniencia exacta para PDFs (`PyMuPDF`: `page`, `section`, `char_start`, `char_end`), CSVs (`line_start`, `line_end`), Excel `.xlsx`/`.xls` (`openpyxl`/`xlrd`), documentos R (`.Rd`) y código.
-- `src/data_checker.py` — Inspección determinística de archivos suplementarios, fe de erratas (`correction*.pdf`), tablas y binarios R (`.rda`).
-- `src/verifier.py` — Validador determinístico de citas (*grounding check*): elimina cualquier cita cuyo `chunk_id` o `evidence_quote` no exista en la fuente indexada y degrada claims sin evidencia verificada a `Cannot be assessed`.
-- `src/reviewer.py` — Generación de dossiers de 7 secciones (`gemini-3.5-flash-lite` vía `google-genai`, más modo `--dry-run` offline).
-- `src/main.py` — Punto de entrada de un solo comando.
+## 1. Estructura del repositorio
 
-## Ejecución (un solo comando)
-
-```bash
-# Modo offline (smoke test sin API key)
-python src/main.py --collection data --out outputs --dry-run
-
-# Modo completo con Gemini API (sin búsqueda web externa)
-export GEMINI_API_KEY="tu_api_key"
-python src/main.py --collection data --out outputs --model gemini-3.5-flash-lite
+```text
+ai-robotix-hackathon/
+├── Makefile                        # Ejecución con un solo comando: `make run COLLECTION=./collection`
+├── requirements.txt                # Dependencias fijadas (google-genai, pydantic, pymupdf, openpyxl, xlrd, pytest)
+├── README.md                       # Documentación técnica y guía de uso
+├── FAILURE.md                      # Fallo real observado en el verificador de citas y su mitigación
+├── RUN_DETAILS.md                  # Métricas medidas (tiempos, tokens, costo USD y versiones)
+├── VIDEO_SCRIPT.md                 # Guion de presentación (3–4 min)
+├── collection -> data/...          # Enlace/carpeta de entrada para la colección
+├── notebooks/
+│   └── PaperAudit_Kaggle.ipynb     # Notebook equivalente para ejecutar en Kaggle
+├── src/
+│   ├── models.py                   # Esquemas Pydantic (EvidenceChunk, Citation, ClaimCheck, ReviewDossier, CollectionSummary)
+│   ├── indexer.py                  # Indexador con proveniencia exacta (PDF, OCR fallback, CSV, Excel, .Rd, código)
+│   ├── data_checker.py             # Verificaciones deterministas en código (CSVs, PDFs, chi², IC95, sandbox .py)
+│   ├── verifier.py                 # Verificador determinista anti-alucinación de citas literales
+│   ├── reviewer.py                 # Ranking BM25, generación de dossier con Gemini, pasada de Revisor-Crítico y resumen
+│   ├── main.py                     # Orquestador CLI asíncrono, caché en disco por hash, reintentos y exportación
+│   └── web.py                      # Servidor HTTP local (/api/dashboard, /api/chunks, /api/upload, /api/run)
+├── web/
+│   └── index.html                  # Dashboard web interactivo para subir papers, ejecutar auditorías e inspeccionar citas
+├── tests/
+│   └── test_mvp.py                 # Suite pytest (6 tests de grounding, casos dorados, sandbox, caché y fallback)
+└── outputs/                        # Resultados generados (git-ignored)
+    ├── <paper_id>/
+    │   ├── chunks.jsonl            # Todos los fragmentos indexados con sus metadatos de origen
+    │   ├── report.md / dossier.md  # Informe legible de 7 secciones
+    │   └── report.json / dossier.json
+    ├── collection_summary.md|json  # Síntesis transversal entre papers (conflictos, datos compartidos, brechas)
+    └── run_stats.json / run_metrics.json
 ```
 
-## Dashboard Web (Inspección visual de Dossiers y Evidencia)
+---
 
+## 2. Qué hace cada módulo y cómo funciona por dentro
+
+### 1) Modelos de datos ([`src/models.py`](src/models.py))
+Define contratos estrictos con **Pydantic** para evitar salidas malformadas:
+- `EvidenceChunk`: unidad mínima de evidencia con `chunk_id`, `paper_id`, `source_file`, `source_type` (`pdf | csv | excel | text | r_doc | code`), `page`, `printed_page`, `section`, `char_start`/`char_end` o `line_start`/`line_end`, y `text`.
+- `Citation`: referencia verificable con `chunk_id`, `source_file`, `location`, `evidence_quote`, `pdf_page`, `printed_page`, `figure_table`, `line_start`/`line_end` y bandera booleana `verified`.
+- `ReviewDossier`: estructura exacta de 7 secciones exigida por el hackathon (`summary`, `main_claims`, `evidence_check`, `data_and_code_check`, `reporting_gaps`, `questions_for_authors`, `recommendation` + `confidence`).
+- `CollectionSummary`: resumen transversal de la colección (`conflicting_findings`, `shared_data_studies`, `further_evidence_needed`).
+
+### 2) Indexación con proveniencia ([`src/indexer.py`](src/indexer.py))
+Descubre recursivamente todos los archivos de cada carpeta `collection/<paper_id>/` sin asumir nombres fijos:
+- **PDFs (`index_pdf`)**: extrae texto página por página con `PyMuPDF` (`pymupdf`). Si una página viene escaneada sin texto, intenta OCR con `pytesseract` + `PIL`. Detecta encabezados de sección (`Abstract`, `Methods`, `Results`, etc.), extrae la página impresa (`printed_page`) y divide en ventanas con solapamiento asignando IDs estables `<paper_id>::<rel_path>::p<page>::c<idx>`.
+- **CSVs, código y `.Rd` (`index_csv_or_text`)**: indexa bloques de 40 líneas conservando `line_start` y `line_end`.
+- **Excel `.xlsx` / `.xls` (`index_excel`)**: lee en modo `read_only` / `on_demand` para no saturar memoria en archivos grandes (ej. tablas suplementarias de 24 MB), indexando nombres de hojas, conteo de filas y muestra de cabecera.
+
+### 3) Verificaciones deterministas sin LLM ([`src/data_checker.py`](src/data_checker.py))
+No delega la aritmética al LLM; ejecuta comprobaciones en Python puro:
+- **Chequeos genéricos de CSV (`_generic_csv_checks`)**:
+  - Porcentajes fuera de `[0, 100]` y `p-values` fuera de `[0, 1]`.
+  - Consistencia de intervalos de confianza (`ci_lower <= estimate <= ci_upper`).
+  - Sumas de conteos y prueba **chi-cuadrado (`scipy.stats.chi2_contingency`)** cuando existen columnas de casos y totales.
+- **Chequeos genéricos de PDF (`_generic_pdf_checks`)**: detecta porcentajes `>100%` y estimadores fuera de sus intervalos de confianza reportados en el texto.
+- **Sandbox de código (`_run_code_sandbox`)**: si existen scripts `.py`, los ejecuta en un subproceso aislado con `timeout=10s` y registra si corrieron (`exit=0`), fallaron o excedieron el tiempo.
+- **Detección de fe de erratas y casos dorados**: identifica archivos `correction*.pdf` / `errat*` y valida el caso dorado de referencia (Meigs 2008).
+
+### 4) Selección BM25, Revisión y Crítica Adversarial ([`src/reviewer.py`](src/reviewer.py))
+- **`_select_context_chunks` + `_bm25_score`**: prioriza automáticamente fe de erratas (`correction*`), datos/código, primeras páginas (`Abstract`/introducción) y ordena el resto del PDF mediante un score tipo **BM25** sobre términos de evidencia (`table`, `figure`, `ci`, `p<`, `odds`, `ratio`, `limitation`, `bias`, etc.).
+- **`review_paper_gemini_with_usage`**: llama a `google-genai` (`gemini-3.5-flash-lite` por defecto, con búsqueda web deshabilitada) pidiendo salida estructurada `ReviewDossier` + los hallazgos deterministas de `data_checker.py`. Extrae tokens reales de `response.usage_metadata` y calcula `cost_usd`.
+- **Segunda pasada de Revisor-Crítico (`CriticPassOutput`)**: evalúa el borrador en busca de sesgos metodológicos (selección, confusión, multiplicidad, sobreajuste, generalización) o afirmaciones sobrestimadas, añadiendo hallazgos `[Critic]` a `reporting_gaps` y nuevas preguntas a `questions_for_authors`.
+- **`review_paper_dry_run`**: modo determinista offline para pruebas sin API key.
+- **`build_collection_summary`**: cruza afirmaciones entre papers para detectar posibles desacuerdos numéricos y entidades/cohortes compartidas.
+
+### 5) Verificador anti-alucinación ([`src/verifier.py`](src/verifier.py))
+Garantiza **cero citas inventadas**:
+- `verify_quote_in_chunk`: normaliza espacios, mayúsculas y guiones de salto de línea en PDFs y exige que `evidence_quote` sea **subcadena literal** del `chunk.text` citado (rechazando coincidencias aproximadas).
+- `verify_dossier_grounding`: verifica cada cita contra `chunks_by_id`, completa `pdf_page`, `printed_page`, `figure_table` y líneas exactas (`L...`), **elimina cualquier cita no verificada** y degrada a `Cannot be assessed` cualquier claim que quede sin respaldo.
+
+### 6) Orquestador CLI asíncrono y caché ([`src/main.py`](src/main.py))
+- Ejecuta todos los papers en paralelo (`asyncio` + `asyncio.to_thread`, concurrencia máxima `5`).
+- **Caché en disco por hash (`outputs/.cache/`)**: calcula un SHA-256 del contenido de cada carpeta de paper y modelo; si no cambió, reutiliza el resultado en `~0 s` y `\$0.00`.
+- **Reintento automático**: si alguna cita falla el verificador en modo online, reintenta una vez con `repair_invalid_citations=True`.
+- **Fallback garantizado**: si un paper falla al procesarse, captura la excepción y genera igualmente un informe válido con `Cannot be assessed` y confianza `Low`.
+- **Límite de resumen**: recorta `summary` limpiamente a `≤ 150` palabras.
+- **Métricas**: guarda `outputs/run_metrics.json` y `outputs/run_stats.json` con tiempos, tokens, costo y `grounding_rate`.
+
+### 7) Interfaz Web interactiva ([`src/web.py`](src/web.py) + [`web/index.html`](web/index.html))
+- Servidor HTTP en Python puro (`ThreadingHTTPServer`) sin dependencias frontend externas:
+  - `POST /api/upload`: sube un paper (`paper.pdf`, suplementos/corrections, CSV/Excel, código) a `uploads/<paper_id>/`.
+  - `POST /api/run`: ejecuta `run_pipeline` sobre `uploads/` o sobre `data/` (en modo live con Gemini o `--dry-run`).
+  - `GET /api/dashboard` y `GET /api/chunks/<paper_id>`: alimentan los KPIs, dossiers y el **Inspector de Evidencia** que resalta en amarillo la cita literal dentro del chunk original.
+
+---
+
+## 3. Instalación y ejecución
+
+### Instalación
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### Ejecución en un solo comando
+```bash
+# Modo offline (--dry-run, sin API key)
+make run COLLECTION=./collection DRY_RUN=--dry-run
+
+# Modo completo con Gemini API (carga .env automáticamente o usa export GEMINI_API_KEY="...")
+make run COLLECTION=./collection
+```
+
+### Dashboard Web
 ```bash
 python src/web.py --out outputs --port 8765
+# Abrir http://127.0.0.1:8765
 ```
 
-Luego abre `http://127.0.0.1:8765` en tu navegador.
-
-## Tests
-
+### Tests
 ```bash
 pytest -v
 ```
 
+---
 
-## Meigs golden case and one-command run
+## 4. Resultados medidos y documentación adicional
 
-Install the pinned Python dependencies with `pip install -r requirements.txt`, then run `make run COLLECTION=./collection`. In this workspace, `collection` points to the locally supplied `data/` tree; input collections are git-ignored and must be provided separately in another checkout. Reports are written to `outputs/<paper_id>/report.md|json`; collection synthesis and measured run metadata are at `outputs/collection_summary.md|json` and `outputs/run_metrics.json`.
-
-The locally supplied Meigs input includes the article, official correction, Figure 1B counts CSV, and Table 3 discrimination CSV. The supplementary appendix is unavailable; participant-level data are controlled access and no analysis code is included. The offline run marks those gaps as unassessed. Its deterministic checks recalculate Figure 1B totals/likelihood ratios, flag the Table 2 THADA percentage and the 4% vs 4.1% discrepancy, distinguish the explained 2434/2377 figure populations, and apply the correction notice to Figure 1A.
-
-The citation verifier accepts only normalized literal substrings; approximate string similarity is rejected. Model citations are checked against indexed chunks and dropped/downgraded if they fail. See `FAILURE.md`, `RUN_DETAILS.md`, and `VIDEO_SCRIPT.md`.
+- **Tests (`pytest -v`)**: **6 passed** en `2.03 s`.
+- **Corrida completa en vivo** (`gemini-3.5-flash-lite`, 5 papers, `--no-cache`): **`30.44 s`**, **`70,641` input tokens**, **`7,905` output tokens**, **\$0.007669** por colección, **`100%` grounding rate** (`15/15` citas verificadas).
+- Ver [`FAILURE.md`](FAILURE.md), [`RUN_DETAILS.md`](RUN_DETAILS.md) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).
