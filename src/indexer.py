@@ -218,6 +218,48 @@ def index_excel(
     return chunks
 
 
+def index_rdata(
+    paper_id: str,
+    rda_path: Path,
+    rel_path: str,
+    max_rows_per_obj: int = 15,
+) -> list[EvidenceChunk]:
+    """Index R binary (.rda/.rds/.rdata) objects, shapes, columns, and sample rows via rdata."""
+    try:
+        import rdata
+    except ImportError:
+        return []
+
+    chunks: list[EvidenceChunk] = []
+    try:
+        parsed = rdata.parser.parse_file(rda_path)
+        converted = rdata.conversion.convert(parsed)
+    except Exception:
+        return []
+
+    items = converted.items() if isinstance(converted, dict) else [("object", converted)]
+    for idx, (obj_name, obj) in enumerate(items):
+        if hasattr(obj, "shape") and hasattr(obj, "columns"):
+            cols = [str(c) for c in list(obj.columns)[:15]]
+            head_str = obj.head(max_rows_per_obj).to_string(max_cols=12)
+            text = f"R object: {obj_name} shape={obj.shape}\ncolumns={cols}\n{head_str}"
+        else:
+            text = f"R object: {obj_name} type={type(obj).__name__}\n{str(obj)[:1200]}"
+        chunks.append(
+            EvidenceChunk(
+                chunk_id=f"{paper_id}::{rel_path}::obj_{idx}",
+                paper_id=paper_id,
+                source_file=rel_path,
+                source_type="r_doc",
+                section=f"R: {obj_name}",
+                line_start=1,
+                line_end=max_rows_per_obj,
+                text=text.strip(),
+            )
+        )
+    return chunks
+
+
 def discover_paper_dirs(collection_dir: Path) -> list[Path]:
     """Find paper directories inside a collection directory."""
     nested = collection_dir / "AI_Robotix_Hackathon_Papers"
@@ -242,6 +284,8 @@ def index_paper_folder(paper_dir: Path) -> list[EvidenceChunk]:
             all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "csv"))
         elif ext in {".xlsx", ".xls"}:
             all_chunks.extend(index_excel(paper_id, path, rel_path))
+        elif ext in {".rda", ".rds", ".rdata"}:
+            all_chunks.extend(index_rdata(paper_id, path, rel_path))
         elif ext in {".rd"}:
             all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "r_doc"))
         elif ext in {".r", ".py", ".sh"}:

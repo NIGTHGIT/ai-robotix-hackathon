@@ -144,7 +144,8 @@ def test_scan_detects_five_papers_structure(tmp_path: Path) -> None:
     ]
     assert "README.md" in res["collection_metadata"]["files"]
     p4_info = next(p for p in res["papers"] if p["id"] == "04_Parsons_2008_Glioblastoma")
-    assert any("ParsonsGBM08.rda es binario de R" in w for w in p4_info["warnings"])
+    assert p4_info["valid"] is True
+    assert p4_info["counts"]["data"] == 1
 
 
 def test_scan_tolerates_wrapper_folder_and_single_paper(tmp_path: Path) -> None:

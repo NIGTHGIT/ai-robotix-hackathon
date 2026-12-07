@@ -307,6 +307,7 @@ def scan_collection(session_root: Path) -> dict[str, object]:
     col_meta = _extract_collection_metadata(collection_root) if collection_root != (paper_dirs[0] if paper_dirs else None) else {"files": [], "dois": [], "preview": ""}
 
     has_xlrd = importlib.util.find_spec("xlrd") is not None
+    has_rdata = importlib.util.find_spec("rdata") is not None
     papers_out: list[dict[str, object]] = []
     total_files = 0
     total_bytes = 0
@@ -339,7 +340,7 @@ def scan_collection(session_root: Path) -> dict[str, object]:
             files_info.append({"path": rel, "type": ftype, "bytes": size})
 
             ext = f.suffix.lower()
-            if ext in {".rda", ".rds", ".rdata"}:
+            if ext in {".rda", ".rds", ".rdata"} and not has_rdata:
                 warnings.append(
                     f"Formato no legible: {f.name} es binario de R. Se listará, pero sus valores no se leerán; las afirmaciones que dependan de él quedarán como 'Cannot be assessed'."
                 )

@@ -35,3 +35,4 @@ typing_extensions==4.16.0
 urllib3==2.8.0
 websockets==17.4
 xlrd==2.0.2
+rdata>=0.11.0

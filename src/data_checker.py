@@ -194,9 +194,23 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
 
         elif ext in {".rda", ".rdata", ".rds"}:
             size_kb = path.stat().st_size / 1024.0
-            report["r_and_code_checks"].append(
-                f"{rel}: R binary data ({size_kb:.1f} KB) — requires R/pyreadr to execute/inspect values"
-            )
+            try:
+                import rdata
+                parsed = rdata.parser.parse_file(path)
+                conv = rdata.conversion.convert(parsed)
+                items = conv.items() if isinstance(conv, dict) else [("object", conv)]
+                desc = ", ".join(
+                    f"{k}({v.shape[0]}x{v.shape[1]})" if hasattr(v, "shape") else f"{k}({type(v).__name__})"
+                    for k, v in items
+                )
+                report["r_and_code_checks"].append(f"{rel}: R data ({size_kb:.1f} KB) objects=[{desc}]")
+                report["generic_checks"].append(f"PASS: {rel}:L1 parsed R binary objects [{desc}].")
+            except ImportError:
+                report["r_and_code_checks"].append(
+                    f"{rel}: R binary data ({size_kb:.1f} KB) — requires R/rdata to execute/inspect values"
+                )
+            except Exception as exc:
+                report["unreadable_or_binary"].append(f"{rel}: R data read error ({exc})")
 
         elif ext == ".py":
             lines = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
