@@ -103,39 +103,61 @@ Garantiza **cero citas inventadas**:
 
 ---
 
-## 3. Instalación y ejecución
+## 3. Modelos, proveedores y claves
 
-### Instalación
+Las claves se leen únicamente desde variables de entorno (nunca en el repositorio; ver [`.env.example`](.env.example)).
+
+| Variable | Valor por defecto | Proveedor / Modelo exacto | Uso |
+| :--- | :--- | :--- | :--- |
+| `GEMINI_API_KEY` | *(obligatoria sin `--dry-run`)* | Google Gemini API | Autenticación del SDK `google-genai` |
+| `PAPERAUDIT_MODEL` | `gemini-3.5-flash-lite` | Google Gemini (`models/gemini-3.5-flash-lite`) | Extracción, veredictos y crítica |
+| `PAPERAUDIT_FALLBACK_MODEL` | `gemini-2.5-flash-lite` | Google Gemini (`models/gemini-2.5-flash-lite`) | Respaldo automático ante `404`/`403` |
+| `PAPERAUDIT_CONCURRENCY` | `2` | Local (`asyncio`) | Papers concurrentes (respeta límites RPM) |
+
+---
+
+## 4. Instalación y ejecución
+
+> **Nota sobre los datos**: Por las reglas de la competición, los artículos de prueba no se redistribuyen en este repositorio. Coloca tu carpeta de colección en `./collection` (un subdirectorio por paper con `paper.pdf` y opcionalmente `data/`, `supplements/`, `code/`, `README.md`).
+
+### Instalación y ejecución en un comando
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt && export GEMINI_API_KEY="tu_clave" && make run COLLECTION=./collection
 ```
 
-### Ejecución en un solo comando
+### Otros comandos útiles
 ```bash
 # Modo offline (--dry-run, sin API key)
 make run COLLECTION=./collection DRY_RUN=--dry-run
 
-# Modo completo con Gemini API (carga .env automáticamente o usa export GEMINI_API_KEY="...")
-make run COLLECTION=./collection
-```
+# Benchmark secuencial sin caché (actualiza RUN_DETAILS.md con tabla medida)
+make bench COLLECTION=./collection
 
-### Dashboard Web
-```bash
+# Dashboard Web
 python src/web.py --out outputs --port 8765
-# Abrir http://127.0.0.1:8765
-```
 
-### Tests
-```bash
+# Tests (pasan en clon limpio sin datos de la competición)
 pytest -v
 ```
 
 ---
 
-## 4. Resultados medidos y documentación adicional
+## 5. Créditos y licencias
 
-- **Tests (`pytest -v`)**: **15 passed** (7 del pipeline + 8 de endpoints HTTP del servidor web).
-- **Corrida completa en vivo** (`gemini-3.5-flash-lite`, 5 papers, `--no-cache`): **`30.44 s`**, **`70,641` input tokens**, **`7,905` output tokens**, **\$0.007669** por colección, **`100%` grounding rate** (`15/15` citas verificadas).
-- Ver [`FAILURE.md`](FAILURE.md), [`RUN_DETAILS.md`](RUN_DETAILS.md) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).
+| Componente | Versión / Fuente | Licencia | Notas |
+| :--- | :--- | :--- | :--- |
+| `PyMuPDF` | `1.26.3` | **AGPL-3.0** | Motor PDF principal (con respaldo automático a `pdfplumber` MIT) |
+| `pdfplumber` | `0.11.11` | **MIT** | Motor PDF de respaldo si `PyMuPDF` no está instalado |
+| `google-genai` | `3.7.0` | **Apache-2.0** | Cliente oficial de Google Gemini |
+| `pydantic` | `2.14.4` | **MIT** | Validación estricta de esquemas JSON |
+| `openpyxl` | `3.1.5` | **MIT** | Lectura de libros `.xlsx` |
+| `xlrd` | `2.0.2` | **BSD-3-Clause** | Lectura de libros `.xls` legacy |
+| `rdata` | `>=0.11.0` | **MIT** | Lectura nativa en Python de binarios R (`.rda`/`.rds`) |
+| `pytest` | `8.4.1` | **MIT** | Suite de pruebas automatizadas |
+
+---
+
+## 6. Documentación adicional
+
+- **Tests (`pytest -v`)**: **17 passed** (9 del pipeline con fixtures sintéticos + 8 de endpoints HTTP del servidor web).
+- Ver [`RUN_DETAILS.md`](RUN_DETAILS.md) (tabla medida por paper), [`FAILURE.md`](FAILURE.md) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).
