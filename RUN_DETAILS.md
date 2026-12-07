@@ -1,13 +1,17 @@
-# Run details (measured 2026-12-07)
+# Run details (measured 2026-12-07 15:03 UTC)
 
-- **Environment**: Python 3.13.5 virtual environment installed from `requirements.txt` (`google-genai` 3.7.0, `pydantic`, `pymupdf`, `openpyxl`, `xlrd`, `pytest`).
-- **Tests**: `pytest -v` -> **6 passed in 2.03 s** (citation grounding, approximate-quote rejection, Meigs 2008 golden checks, broken-paper fallback, generic CSV/CI/chi-square & code sandbox checks, summary 150-word clamp & disk hash cache).
-- **Provider & Model**: Google Gemini (`gemini-3.5-flash-lite` via `google-genai`, configurable via `GEMINI_MODEL` / `GEMINI_CRITIC_MODEL`, with web search disabled).
-- **Full Live Collection Run** (`python src/main.py --collection data --out outputs --no-cache`):
-  - **Papers reviewed**: 5 (`AI_Robotix_Hackathon_Papers`)
-  - **Total elapsed time**: **30.44 s** (async concurrent execution across all 5 papers, including adversarial critic pass)
-  - **Per-paper timings**: Meigs 2008 (`15.32 s`), Cohen 2018 (`12.66 s`), Strittmatter 1993 (`9.76 s`), Parsons 2008 (`13.52 s`), Mathys 2019 (`30.42 s`)
-  - **Measured tokens**: `70,641` input tokens, `7,905` output tokens
-  - **Measured cost**: **\$0.007669** per 5-paper collection
-  - **Citation grounding rate**: **100%** (`15/15` verified citations across all 5 papers, `0` fabricated citations)
-  - **Disk cache**: enabled by default in `outputs/.cache/` so unchanged papers re-run in `~0 s` at `\$0.00` cost.
+- **Mode / Model**: `gemini:gemini-3.5-flash-lite` (fallback used: `False`)
+- **Provider**: Google Gemini
+- **Pricing assumption (estimated USD)**: `$0.075 / 1M` input tokens, `$0.30 / 1M` output tokens (Gemini Flash-Lite)
+- **Wall-clock collection time (measured)**: **174.72 s**
+- **Sum of per-paper times (measured)**: **174.712 s**
+
+| Paper | Time (s) [measured] | Input tokens [measured] | Output tokens [measured] | Cost USD [estimated] | Model | Verified / Total citations [measured] |
+| :--- | :---: | :---: | :---: | :---: | :--- | :---: |
+| `01_Meigs_2008_Type_2_Diabetes` | 27.981 | 0 | 0 | $0.000000 | `gemini-3.5-flash-lite` | 0/0 |
+| `02_Cohen_2018_CancerSEEK` | 38.384 | 0 | 0 | $0.000000 | `gemini-3.5-flash-lite` | 0/0 |
+| `03_Strittmatter_1993_APOE_Alzheimers` | 34.088 | 0 | 0 | $0.000000 | `gemini-3.5-flash-lite` | 0/0 |
+| `04_Parsons_2008_Glioblastoma` | 40.984 | 12619 | 1756 | $0.001473 | `gemini-3.5-flash-lite` | 3/3 |
+| `05_Mathys_2019_Alzheimers_Single_Cell` | 33.275 | 0 | 0 | $0.000000 | `gemini-3.5-flash-lite` | 0/0 |
+| **Average** | **34.94** | **2523.8** | **351.2** | **$0.000295** | — | — |
+| **Total** | **174.72 (wall)** | **12619** | **1756** | **$0.001473** | — | **3/3** |
