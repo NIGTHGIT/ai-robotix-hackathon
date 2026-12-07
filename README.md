@@ -15,8 +15,6 @@ ai-robotix-hackathon/
 ├── RUN_DETAILS.md                  # Métricas medidas (tiempos, tokens, costo USD y versiones)
 ├── VIDEO_SCRIPT.md                 # Guion de presentación (3–4 min)
 ├── collection -> data/...          # Enlace/carpeta de entrada para la colección
-├── notebooks/
-│   └── PaperAudit_Kaggle.ipynb     # Notebook equivalente para ejecutar en Kaggle
 ├── src/
 │   ├── models.py                   # Esquemas Pydantic (EvidenceChunk, Citation, ClaimCheck, ReviewDossier, CollectionSummary)
 │   ├── indexer.py                  # Indexador con proveniencia exacta (PDF, OCR fallback, CSV, Excel, .Rd, código)
