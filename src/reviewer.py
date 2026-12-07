@@ -19,12 +19,14 @@ from pydantic import BaseModel, Field, ValidationError
 from models import (
     Citation,
     ClaimCheck,
+    ClaimRecoveryOutput,
     CollectionSummary,
     DataCodeCheck,
     EvidenceChunk,
     ReportingGaps,
     ReviewDossier,
 )
+from recovery import apply_recovery_output, build_candidates, build_recovery_prompt, unresolved_claims
 from verifier import verify_dossier_grounding
 
 
@@ -196,7 +198,33 @@ def review_paper_dry_run(
     assets: dict[str, list[str]],
 ) -> ReviewDossier:
     """Deterministic offline review dossier for pipeline smoke-testing without API calls."""
-    first_pdf = next((c for c in chunks if c.source_type == "pdf"), chunks[0] if chunks else None)
+    first_pdf = next((c for c in chunks if c.source_type == "pdf"), None)
+    if first_pdf is None:
+        return ReviewDossier(
+            paper_id=paper_id,
+            summary=f"Insufficient primary evidence for {paper_id}: no manuscript PDF was indexed.",
+            main_claims=["No primary manuscript claims could be extracted because paper.pdf is missing."],
+            evidence_check=[
+                ClaimCheck(
+                    claim_number=1,
+                    claim_text="Primary manuscript availability check.",
+                    verdict="Cannot be assessed",
+                    rationale="Missing primary manuscript PDF; auxiliary files alone cannot support scientific claims.",
+                    citations=[],
+                )
+            ],
+            data_and_code_check=DataCodeCheck(
+                could_not_run=["Primary manuscript PDF missing; full assessment skipped."] + assets.get("r_and_code_checks", []),
+            ),
+            reporting_gaps=ReportingGaps(
+                documented_problems=[],
+                missing_information=["Missing primary manuscript PDF (paper.pdf)."] + assets.get("unreadable_or_binary", []),
+            ),
+            questions_for_authors=["Please provide a readable primary manuscript PDF (paper.pdf)."],
+            recommendation="Major revision",
+            confidence="Low",
+            recommendation_rationale="Low-confidence abstention: primary manuscript PDF is missing.",
+        )
     quote = " ".join(first_pdf.text.split()[:20]) if first_pdf else ""
     cits = (
         [
@@ -529,22 +557,36 @@ Deterministic asset & quantitative inspection (actually executed on local files)
 - Excel checks: {assets['excel_checks']}
 - R/Code checks: {assets['r_and_code_checks']}
 - Unreadable/Binary: {assets['unreadable_or_binary']}
-- Deterministic quantitative checks (PASS/FAIL/PROBLEM/UNASSESSED): {assets.get('generic_checks', [])}
+- Deterministic quantitative checks (PASS/FAIL/PROBLEM/CHECK/UNASSESSED): {assets.get('generic_checks', [])}
+- Deterministic metric-comparison hints (already include dimensions): {assets.get('metric_comparison_hints', [])}
+- Automatically detected sample-size candidates: {assets.get('sample_size_candidates', [])}
+- Automatically detected economic/cost statements: {assets.get('economic_hints', [])}
+
+SCIENTIFIC PRECISION RULES (apply to every paper and discipline):
+A. Metric comparability: before calling two values a discrepancy, verify that they share definition, unit, denominator, population, inclusion criteria, calculation method, aggregation level, and (when applicable) confidence interval. If any dimension differs, set `comparability` to `not_equivalent` and `status` to `not_comparable`; explain the difference. If dimensions are missing, set `comparability` to `uncertain` and `status` to `inconclusive`. NEVER declare a discrepancy between different metrics just because their names look similar.
+B. Cost vs cost-effectiveness: distinguish (1) an intervention cost/price estimate, (2) a cost comparison, (3) cost-benefit analysis, (4) cost-effectiveness analysis, and (5) cost-utility analysis. A paper that only estimates a price/cost does NOT demonstrate cost-effectiveness. Only mark cost-effectiveness supported when the source documents a comparator, a health outcome, and an incremental analysis (ICER/QALY, perspective, time horizon as applicable). Otherwise use `cannot_be_assessed` or `not_supported` and add a `missing_information` or `methodological_limitation` finding.
+C. Sample sizes: when several N values appear, identify each population, the exact location of each number, which analysis uses it, exclusions, and subcohorts. Distinguish `different_populations`, `apparent_discrepancy`, `confirmed_contradiction`, and `insufficient_info`. A confirmed contradiction requires the same population and analysis, plus at least two verified citations. Do not turn a subcohort difference into an error.
+D. Findings classification: use exactly `confirmed_error`, `confirmed_contradiction`, `apparent_discrepancy`, `methodological_limitation`, `missing_information`, `not_reproducible`, or `insufficient_evidence`. Do not put methodological limitations or missing information in `documented_problems` or `confirmed_error`. Confirmed errors/contradictions require verified citations or a concrete file/table location.
+E. Do not modify a verdict, omit a problem, or soften a finding to make the report look better. Absence of evidence is `Cannot be assessed` / `insufficient_evidence`, never invented support.
 
 Requirements:
 1. `summary`: <= 150 words summarizing what the paper claims and found.
 2. `main_claims`: numbered core claims.
-3. `evidence_check`: for each claim, set `claim_id` (e.g. "C1"), `claim_number`, `claim_text`, `verdict` ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), `rationale`, and `subclaims` (if a claim contains multiple propositions, decompose into atomic `subclaims` like "1a", "1b", each with its own verdict, rationale, and verbatim citations).
+3. `evidence_check`: for each claim, set `claim_id` (e.g. "C1"), `claim_number`, `claim_text`, `verdict` ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), `rationale`, and `subclaims` (if a claim contains multiple propositions, decompose into atomic `subclaims` like "1a", "1b", each with its own verdict, rationale, and verbatim citations). If a claim cannot be grounded, leave it `Cannot be assessed`; a later recovery pass will search the whole folder again.
 4. Traceability: do NOT reuse one generic front-matter citation across multiple claims when specific Results, Table, Figure, or Excel chunks exist. Every `Citation` MUST use an exact `chunk_id` from `[...]` below and an `evidence_quote` copied VERBATIM from that chunk. Fill `paragraph`, `figure_table`, `sheet_or_cells` (for Excel/CSV), and `why_relevant`.
-5. `data_and_code_check`: populate `verified`, `failed`, `could_not_run`, plus `quantitative_checks` ONLY from the deterministic checks above (never invent numbers), `reproducible_with_available_data`, and `missing_for_full_reproduction`. Distinguish Excel structural checks from full end-to-end scientific reproduction.
-6. `reporting_gaps`:
-   - `documented_problems`: confirmed reporting/errata problems only.
-   - `possible_inconsistencies`: investigate apparent denominator/sample-size differences (e.g. sub-cohorts vs full cohorts) and classify each as `confirmed_error`, `apparent_discrepancy`, `different_populations`, or `insufficient_info` with `evidence_source`, `locations`, `explanation`, `severity`, `confidence`. Do NOT label distinct analytical populations as errors without proof.
-   - `missing_information`: absent files, code, thresholds, or parameters (do not treat missing code as a scientific error).
+5. `data_and_code_check`: populate `verified`, `failed`, `could_not_run`, plus `quantitative_checks` ONLY from the deterministic checks above (never invent numbers), `reproducible_with_available_data`, and `missing_for_full_reproduction`. For every quantitative check, set `category` to `structural`, `quantitative`, `methodological`, or `computational`, and fill the metric dimensions (`metric_definition`, `unit`, `denominator`, `population`, `inclusion_criteria`, `calculation_method`, `aggregation_level`, `confidence_interval`, `comparability`, `comparability_reason`) whenever the check compares two values. Distinguish Excel structural checks from full end-to-end scientific reproduction.
+6. `metric_comparisons`: add one entry for every published-vs-recomputed or published-vs-published metric comparison. Each entry has `published` and `recomputed` MetricSpec objects, `comparability`, `comparability_reason`, `differences`, `status`, `explanation`, and citations when available. If the metrics are not equivalent, `status` MUST be `not_comparable`; if equivalence is not established, `status` MUST be `inconclusive`. Only `equivalent` metrics may receive `status: discrepancy`.
+7. `sample_size_investigations`: add one entry per reported population/sample size with `population`, `sample_size`, `location`, `analysis_use`, `exclusions`, `subcohort`, `assessment`, `explanation`, and citations. If the evidence is insufficient, use `insufficient_info`; never guess.
+8. `economic_analysis`: classify each cost/economic statement with `claimed_type`, `evidence_quote`, `components_present`, `assessment`, `explanation`, and citations. A price estimate is `intervention_cost`, not `cost_effectiveness`.
+9. `findings`: classified findings using the seven types in rule D, with `statement`, `evidence_source`, `locations`, `citations`, `severity`, `confidence`, `explanation`, and `recommended_action`. Keep this register separate from `reporting_gaps`.
+10. `reporting_gaps`:
+   - `documented_problems`: confirmed reporting/errata problems only (no methodological limitations, no missing information).
+   - `possible_inconsistencies`: investigate apparent denominator/sample-size differences and classify each as `confirmed_error`, `apparent_discrepancy`, `different_populations`, or `insufficient_info` with `evidence_source`, `locations`, `explanation`, `severity`, `confidence`. Do NOT label distinct analytical populations as errors without proof.
+   - `missing_information`: absent files, code, thresholds, parameters, or economic-analysis components (do not treat missing code as a scientific error).
    - `experimental_design_limitations`: e.g. case-control vs asymptomatic screening cohort, selection bias, external validity, association vs causation.
-7. `questions_for_authors`: specific questions grounded in actual evidence, stating what needs clarification, which evidence triggered it, and why it matters.
-8. `recommendation` ("Accept", "Minor revision", "Major revision", "Reject"), `confidence` ("High", "Medium", "Low" based on evidence strength), `recommendation_rationale`, `strengths`, `weaknesses`, and `audit_limitations`.
-9. {"A previous citation attempt failed deterministic grounding; repair citations using exact source substrings only." if repair_invalid_citations else "Do not cite text outside the indexed chunks."}
+11. `questions_for_authors`: specific questions grounded in actual evidence, stating what needs clarification, which evidence triggered it, and why it matters.
+12. `recommendation` ("Accept", "Minor revision", "Major revision", "Reject"), `confidence` ("High", "Medium", "Low" based on evidence strength), `recommendation_rationale`, `strengths`, `weaknesses`, and `audit_limitations`.
+13. {"A previous citation attempt failed deterministic grounding; repair citations using exact source substrings only. Reassess any claim for which recovered evidence is provided." if repair_invalid_citations else "Do not cite text outside the indexed chunks."}
 
 Indexed Evidence Chunks:
 {context_text}
@@ -765,6 +807,135 @@ def review_paper_gemini(
         repair_invalid_citations=repair_invalid_citations,
     )
     return dossier
+
+
+def recover_claims_openai_with_usage(
+    paper_id: str,
+    dossier: ReviewDossier,
+    chunks: list[EvidenceChunk],
+    model_name: str = "gpt-4.1-mini",
+) -> tuple[ReviewDossier, dict[str, object]]:
+    """Targeted second evidence search via OpenAI, with strict citation re-verification."""
+    claims = unresolved_claims(dossier)
+    chunks_by_id = {c.chunk_id: c for c in chunks}
+    candidates = build_candidates(claims, chunks)
+    empty_usage = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost_usd": 0.0,
+        "model_used": model_name,
+        "recovery_calls": 0,
+    }
+    if not claims:
+        return dossier, empty_usage
+    if not any(candidates.values()):
+        return apply_recovery_output(dossier, None, chunks_by_id, candidates), {
+            **empty_usage,
+            "recovery_calls": 1,
+        }
+
+    prompt = build_recovery_prompt(paper_id, claims, candidates)
+    telemetry: dict[str, object] = {
+        "retries": 0,
+        "retry_wait_seconds": 0.0,
+        "rate_limit_429_count": 0,
+        "last_error_cause": None,
+        "omitted_chunks": 0,
+    }
+    est_tokens = max(1000, len(prompt) // 4)
+    try:
+        output_obj, in_tok, out_tok = _openai_chat_json(
+            prompt, ClaimRecoveryOutput, model_name, telemetry, est_tokens
+        )
+    except Exception as exc:
+        setattr(exc, "paper_telemetry", {**telemetry, "input_tokens": 0, "output_tokens": 0})
+        raise
+    output = ClaimRecoveryOutput.model_validate(output_obj)
+    dossier = apply_recovery_output(dossier, output, chunks_by_id, candidates)
+    return dossier, {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cost_usd": estimate_cost_usd(model_name, in_tok, out_tok),
+        "model_used": model_name,
+        "recovery_calls": 1,
+    }
+
+
+def recover_claims_gemini_with_usage(
+    paper_id: str,
+    dossier: ReviewDossier,
+    chunks: list[EvidenceChunk],
+    model_name: str = "gemini-3.5-flash-lite",
+) -> tuple[ReviewDossier, dict[str, object]]:
+    """Targeted second evidence search via Gemini, with strict citation re-verification."""
+    claims = unresolved_claims(dossier)
+    chunks_by_id = {c.chunk_id: c for c in chunks}
+    candidates = build_candidates(claims, chunks)
+    empty_usage = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost_usd": 0.0,
+        "model_used": model_name,
+        "recovery_calls": 0,
+    }
+    if not claims:
+        return dossier, empty_usage
+    if not any(candidates.values()):
+        return apply_recovery_output(dossier, None, chunks_by_id, candidates), {
+            **empty_usage,
+            "recovery_calls": 1,
+        }
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    prompt = build_recovery_prompt(paper_id, claims, candidates)
+    telemetry: dict[str, object] = {
+        "retries": 0,
+        "retry_wait_seconds": 0.0,
+        "rate_limit_429_count": 0,
+        "last_error_cause": None,
+        "omitted_chunks": 0,
+    }
+    try:
+        response = _generate_with_backoff(
+            client,
+            telemetry=telemetry,
+            est_tokens=max(1000, len(prompt) // 4),
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ClaimRecoveryOutput,
+                temperature=0.1,
+            ),
+        )
+    except Exception as exc:
+        setattr(exc, "paper_telemetry", telemetry)
+        raise
+    in_tok, out_tok = _extract_usage(response)
+    output = ClaimRecoveryOutput.model_validate_json(response.text)
+    dossier = apply_recovery_output(dossier, output, chunks_by_id, candidates)
+    return dossier, {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cost_usd": estimate_cost_usd(model_name, in_tok, out_tok),
+        "model_used": model_name,
+        "recovery_calls": 1,
+    }
+
+
+def recover_claims_with_usage(
+    paper_id: str,
+    dossier: ReviewDossier,
+    chunks: list[EvidenceChunk],
+    model_name: str = "gpt-4.1-mini",
+) -> tuple[ReviewDossier, dict[str, object]]:
+    """Route the targeted evidence-recovery pass to the active provider."""
+    if resolve_provider(model_name) == "openai":
+        return recover_claims_openai_with_usage(paper_id, dossier, chunks, model_name=model_name)
+    return recover_claims_gemini_with_usage(paper_id, dossier, chunks, model_name=model_name)
 
 
 def build_collection_summary(

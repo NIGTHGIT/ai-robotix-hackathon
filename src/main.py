@@ -143,7 +143,10 @@ def _process_single_paper(
         chunks = index_paper_folder(paper_dir)
         chunks_by_id = {c.chunk_id: c for c in chunks}
         assets = inspect_paper_assets(paper_dir)
-        if use_dry_run:
+        if not any(c.source_type == "pdf" for c in chunks):
+            usage["error_cause"] = "missing_primary_pdf"
+            dossier = review_paper_dry_run(paper_id, chunks, assets)
+        elif use_dry_run:
             dossier = review_paper_dry_run(paper_id, chunks, assets)
         else:
             dossier, g_usage = review_paper_llm_with_usage(paper_id, chunks, assets, model_name=model_name)
@@ -238,7 +241,7 @@ def _process_single_paper(
     (paper_out / "report.md").write_text(markdown, encoding="utf-8")
     (paper_out / "report.json").write_text(dossier_json, encoding="utf-8")
 
-    if use_cache and not _is_contingency_dossier(dossier) and not usage.get("error_cause"):
+    if use_cache and not _is_contingency_dossier(dossier) and usage.get("error_cause") in (None, "missing_primary_pdf"):
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(
             json.dumps({"dossier": dossier.model_dump(), "stats": stats}, indent=2),

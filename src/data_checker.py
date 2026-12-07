@@ -36,9 +36,70 @@ def _try_float(val: str) -> float | None:
         return None
 
 
-def _generic_csv_checks(csv_path: Path, rel: str, delimiter: str = ",") -> list[str]:
+def _metric_spec(
+    name: str,
+    value: str,
+    *,
+    definition: str,
+    unit: str,
+    denominator: str,
+    population: str,
+    calculation_method: str,
+    aggregation_level: str,
+    source_location: str,
+    inclusion_criteria: str = "same table row",
+    confidence_interval: str = "",
+) -> dict[str, str]:
+    return {
+        "metric_name": name,
+        "value": value,
+        "definition": definition,
+        "unit": unit,
+        "denominator": denominator,
+        "population": population,
+        "inclusion_criteria": inclusion_criteria,
+        "calculation_method": calculation_method,
+        "aggregation_level": aggregation_level,
+        "confidence_interval": confidence_interval,
+        "source_location": source_location,
+    }
+
+
+def _metric_comparison(
+    comparisons: list[dict],
+    published: dict[str, str],
+    recomputed: dict[str, str],
+    *,
+    comparability: str,
+    reason: str,
+    differences: list[str],
+    status: str,
+    explanation: str,
+) -> None:
+    comparisons.append(
+        {
+            "comparison_id": f"det-metric-{len(comparisons) + 1:03d}",
+            "published": published,
+            "recomputed": recomputed,
+            "comparability": comparability,
+            "comparability_reason": reason,
+            "differences": differences,
+            "status": status,
+            "explanation": explanation,
+            "citations": [],
+        }
+    )
+
+
+def _generic_csv_checks(
+    csv_path: Path,
+    rel: str,
+    delimiter: str = ",",
+    comparisons: list[dict] | None = None,
+) -> list[str]:
     """Run domain-agnostic arithmetic, range, CI, simplex, likelihood-ratio, and chi2 checks."""
     findings: list[str] = []
+    comparisons = comparisons if comparisons is not None else []
     with csv_path.open(newline="", encoding="utf-8-sig", errors="replace") as f:
         rows = list(csv.DictReader(f, delimiter=delimiter))
     if not rows:
@@ -91,24 +152,103 @@ def _generic_csv_checks(csv_path: Path, rel: str, delimiter: str = ",") -> list[
     if ci_checked > 0 and ci_failed == 0:
         findings.append(f"PASS: {rel}:L2-L{len(rows)+1} all {ci_checked} estimates fall within reported confidence intervals.")
 
-    # 3. Generic fraction (a/b) vs percentage column reproduction
+    # 3. Generic fraction (a/b) vs percentage column reproduction.
+    # A discrepancy is only called confirmed when the percentage's denominator is
+    # independently documented in the same row (or matches the fraction denominator).
     frac_re = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*$")
+    denominator_cols = [
+        c for c in headers
+        if any(k in c.lower() for k in ("total", "denominator", "at_risk", "sample_size", "n_total"))
+        and c not in {col for col in headers if "pct" in col.lower() or "percent" in col.lower()}
+    ]
+    # 3. Generic fraction (a/b) vs percentage column reproduction (handles stem match or single pct column, nulls, div-by-zero)
+    frac_re = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*$")
+    pct_candidates = [
+        c for c in headers
+        if any(k in c.lower() for k in ("pct", "percent", "%"))
+    ]
     for col in headers:
         if "count" in col.lower() or "frac" in col.lower():
             pct_col = re.sub(r"(?:_tumor)?_?count", "_pct", col, flags=re.IGNORECASE)
-            if pct_col in headers and pct_col != col:
+            if pct_col not in headers or pct_col == col:
+                pct_col = pct_candidates[0] if len(pct_candidates) == 1 and pct_candidates[0] != col else ""
+            if pct_col and pct_col in headers and pct_col != col:
                 mismatches = 0
                 checked = 0
                 for idx, r in enumerate(rows, start=2):
-                    m = frac_re.match(r.get(col, ""))
+                    raw_frac = (r.get(col, "") or "").strip()
+                    if not raw_frac or raw_frac.upper() in {"NA", "N/A", "NULL", "NONE"}:
+                        continue
+                    m = frac_re.match(raw_frac)
+                    if not m:
+                        continue
+                    numerator, denominator = int(m.group(1)), int(m.group(2))
+                    if denominator == 0:
+                        mismatches += 1
+                        findings.append(f"FAIL: {rel}:L{idx} {col}={raw_frac} has division by zero (denominator=0).")
+                        continue
                     pct_v = _try_float(r.get(pct_col, ""))
-                    if m and pct_v is not None and int(m.group(2)) > 0:
+                    if pct_v is not None:
                         checked += 1
-                        calc = int(m.group(1)) / int(m.group(2)) * 100.0
+                        calc = numerator / denominator * 100.0
                         if abs(calc - pct_v) > 1.5:
                             mismatches += 1
+                            documented_den: float | None = None
+                            den_col = ""
+                            for candidate in denominator_cols:
+                                candidate_value = _try_float(r.get(candidate, ""))
+                                if candidate_value is not None:
+                                    documented_den, den_col = candidate_value, candidate
+                                    break
+                            equivalent = (
+                                documented_den is not None
+                                and abs(documented_den - denominator) <= max(0.5, denominator * 0.01)
+                            )
+                            population = next(
+                                (str(v) for k, v in r.items() if k not in (col, pct_col) and v and not _try_float(str(v))),
+                                f"row {idx}",
+                            )
+                            _metric_comparison(
+                                comparisons,
+                                _metric_spec(
+                                    pct_col,
+                                    f"{pct_v:g}",
+                                    definition=f"percentage reported in column '{pct_col}'",
+                                    unit="%",
+                                    denominator=f"{int(documented_den)} ({den_col})" if documented_den is not None else "not documented",
+                                    population=population,
+                                    calculation_method="count / denominator * 100",
+                                    aggregation_level="table row",
+                                    source_location=f"{rel}:L{idx}",
+                                ),
+                                _metric_spec(
+                                    pct_col,
+                                    f"{calc:.1f}",
+                                    definition=f"percentage recalculated from '{col}'",
+                                    unit="%",
+                                    denominator=str(denominator),
+                                    population=population,
+                                    calculation_method="count / denominator * 100",
+                                    aggregation_level="table row",
+                                    source_location=f"{rel}:L{idx} ({col})",
+                                ),
+                                comparability="equivalent" if equivalent else "uncertain",
+                                reason=(
+                                    "El denominador publicado coincide con el denominador de la fracción."
+                                    if equivalent
+                                    else "El denominador del porcentaje no está documentado de forma independiente; no se puede declarar discrepancia confirmada."
+                                ),
+                                differences=[f"publicado {pct_v:g}% frente a recalculado {calc:.1f}%"],
+                                status="discrepancy" if equivalent else "inconclusive",
+                                explanation=(
+                                    "Discrepancia aritmética confirmada con el mismo denominador."
+                                    if equivalent
+                                    else "Diferencia aparente: falta demostrar que el porcentaje usa el mismo denominador que la fracción."
+                                ),
+                            )
+                            prefix = "FAIL" if equivalent else "PROBLEM"
                             findings.append(
-                                f"FAIL: {rel}:L{idx} {col}={r[col]} ({calc:.1f}%) disagrees with {pct_col}={pct_v}%."
+                                f"{prefix}: {rel}:L{idx} {col}={r[col]} ({calc:.1f}%) disagrees with {pct_col}={pct_v}%."
                             )
                 if checked > 0 and mismatches == 0:
                     findings.append(f"PASS: {rel} reproduced {checked} '{col}' fractions against '{pct_col}'.")
@@ -155,9 +295,14 @@ def _generic_csv_checks(csv_path: Path, rel: str, delimiter: str = ",") -> list[
     return findings
 
 
-def _generic_pdf_checks(pages: list[str], rel: str) -> list[str]:
+def _generic_pdf_checks(
+    pages: list[str],
+    rel: str,
+    comparisons: list[dict] | None = None,
+) -> list[str]:
     """Pattern-based checks across PDF pages: CIs, >100%, count(pct), rounding, ranges, N shifts."""
     findings: list[str] = []
+    comparisons = comparisons if comparisons is not None else []
     joined = "\n".join(pages)
 
     for p_idx, text in enumerate(pages, start=1):
@@ -186,31 +331,68 @@ def _generic_pdf_checks(pages: list[str], rel: str) -> list[str]:
             if clusters:
                 for c, p in pairs:
                     if p > 10.0 and all(abs((c / cl) * 100.0 - p) > 15.0 for cl in clusters):
+                        implied = c / (p / 100.0) if p else 0.0
+                        closest = min(clusters, key=lambda cl: abs(cl - implied))
+                        recalculated = c / closest * 100.0
+                        _metric_comparison(
+                            comparisons,
+                            _metric_spec(
+                                "percentage in table",
+                                f"{p:g}",
+                                definition="percentage reported in the PDF table",
+                                unit="%",
+                                denominator="not documented for this cell",
+                                population=f"PDF page {p_idx} table",
+                                calculation_method="count / denominator * 100",
+                                aggregation_level="table cell",
+                                source_location=f"{rel} PDF p. {p_idx}",
+                            ),
+                            _metric_spec(
+                                "percentage in table",
+                                f"{recalculated:.1f}",
+                                definition="percentage recalculated with the inferred table denominator",
+                                unit="%",
+                                denominator=f"{closest:.0f} (inferred cluster)",
+                                population=f"PDF page {p_idx} table",
+                                calculation_method="count / denominator * 100",
+                                aggregation_level="table cell",
+                                source_location=f"{rel} PDF p. {p_idx}",
+                            ),
+                            comparability="uncertain",
+                            reason="El denominador de la celda no está documentado; solo se infiere de otras filas.",
+                            differences=[f"publicado {p:g}% frente a recalculado {recalculated:.1f}%"],
+                            status="inconclusive",
+                            explanation="Diferencia aparente; no se declara discrepancia sin el denominador explícito de la celda.",
+                        )
                         findings.append(
-                            f"FAIL: {rel} PDF p. {p_idx}: '{c} ({p})' is inconsistent with table denominators {[round(cl) for cl in clusters[:3]]}."
+                            f"PROBLEM: {rel} PDF p. {p_idx}: '{c} ({p})' is inconsistent with table denominators {[round(cl) for cl in clusters[:3]]}; denominator for this cell is not explicit, so this is an apparent discrepancy."
                         )
 
-    # Rounding / upper-bound consistency ("at most 4%" vs "4.1%")
+    # Rounding / upper-bound consistency ("at most 4%" vs "4.1%" or "5.2%")
     if pages:
         early = pages[0]
         rest = "\n".join(pages[1:])
         for m in AT_MOST_PCT_RE.finditer(early):
             bound = float(m.group(1))
+            seen_vals: set[float] = set()
             for pm in re.finditer(r"\b(\d+(?:\.\d+)?)\s*%", rest):
                 val = float(pm.group(1))
-                if bound < val <= bound + 0.5:
+                if bound < val <= bound + 5.0 and val not in seen_vals:
+                    seen_vals.add(val)
                     findings.append(
                         f"PROBLEM: {rel} PDF p. 1 states 'at most {bound}%' while later text/tables report {val}%."
                     )
-                    break
+                    if len(seen_vals) >= 3:
+                        break
 
-    # Theoretical vs observed range consistency
+    # Theoretical vs observed range consistency (check min and max independently)
     tr = THEO_RANGE_RE.search(joined)
     omin = OBS_MIN_RE.search(joined)
     omax = OBS_MAX_RE.search(joined)
-    if tr and omin and omax:
+    if tr and (omin or omax):
         t_lo, t_hi = float(tr.group(1)), float(tr.group(2))
-        o_lo, o_hi = float(omin.group(1)), float(omax.group(1))
+        o_lo = float(omin.group(1)) if omin else t_lo
+        o_hi = float(omax.group(1)) if omax else t_hi
         if t_lo <= o_lo <= o_hi <= t_hi:
             findings.append(
                 f"PASS: {rel} observed range ({o_lo:g}–{o_hi:g}) lies within stated theoretical range ({t_lo:g}–{t_hi:g})."
@@ -289,13 +471,14 @@ def _run_code_sandbox(script_path: Path, paper_dir: Path, rel: str) -> str:
 
 def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
     """Inventory and deterministically inspect data, supplements, and code in a paper folder."""
-    report: dict[str, list[str]] = {
+    report: dict[str, list] = {
         "corrections_found": [],
         "csv_checks": [],
         "excel_checks": [],
         "r_and_code_checks": [],
         "unreadable_or_binary": [],
         "generic_checks": [],
+        "metric_comparisons": [],
     }
 
     for path in sorted(paper_dir.rglob("*")):
@@ -314,7 +497,9 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                     rows = list(csv.reader(f, delimiter=delim))
                 header = rows[0] if rows else []
                 report["csv_checks"].append(f"{rel}: {max(len(rows) - 1, 0)} data rows, columns={header}")
-                report["generic_checks"].extend(_generic_csv_checks(path, rel, delimiter=delim))
+                report["generic_checks"].extend(
+                    _generic_csv_checks(path, rel, delimiter=delim, comparisons=report["metric_comparisons"])
+                )
             except Exception as exc:
                 report["unreadable_or_binary"].append(f"presente pero no legible: {rel} ({exc}); las afirmaciones que dependen de él quedan como Cannot be assessed.")
 
@@ -457,6 +642,36 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                                         f"PASS: {rel} [{s_name}] verified {checked_groups} group subtotals (total n={total_patients}) and all stage proportions within 0.5%."
                                     )
                                 else:
+                                    _metric_comparison(
+                                        report["metric_comparisons"],
+                                        _metric_spec(
+                                            "group proportions",
+                                            f"{mismatches} mismatches",
+                                            definition="reported group subtotal and stage proportions",
+                                            unit="% / count",
+                                            denominator=f"documented group totals (total n={total_patients})",
+                                            population=f"Excel sheet {s_name}",
+                                            calculation_method="subtotal and count / group total * 100",
+                                            aggregation_level="group",
+                                            source_location=f"{rel} [{s_name}]",
+                                        ),
+                                        _metric_spec(
+                                            "group proportions",
+                                            "0 mismatches expected",
+                                            definition="recomputed group subtotal and stage proportions",
+                                            unit="% / count",
+                                            denominator=f"documented group totals (total n={total_patients})",
+                                            population=f"Excel sheet {s_name}",
+                                            calculation_method="subtotal and count / group total * 100",
+                                            aggregation_level="group",
+                                            source_location=f"{rel} [{s_name}]",
+                                        ),
+                                        comparability="equivalent",
+                                        reason="El denominador de cada grupo está documentado en la propia tabla.",
+                                        differences=[f"{mismatches} discrepancias aritméticas en subtotales o proporciones"],
+                                        status="discrepancy",
+                                        explanation="Discrepancia aritmética confirmada con el mismo denominador documentado.",
+                                    )
                                     report["generic_checks"].append(
                                         f"FAIL: {rel} [{s_name}] found {mismatches} subtotal/proportion mismatches across {checked_groups} groups."
                                     )
@@ -528,7 +743,13 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
     if main_pdf:
         try:
             pages = extract_pdf_pages(main_pdf)
-            report["generic_checks"].extend(_generic_pdf_checks(pages, main_pdf.relative_to(paper_dir).as_posix()))
+            report["generic_checks"].extend(
+                _generic_pdf_checks(
+                    pages,
+                    main_pdf.relative_to(paper_dir).as_posix(),
+                    comparisons=report["metric_comparisons"],
+                )
+            )
         except Exception as exc:
             report["unreadable_or_binary"].append(f"presente pero no legible: {main_pdf.name} ({exc}); las afirmaciones que dependen de él quedan como Cannot be assessed.")
 
