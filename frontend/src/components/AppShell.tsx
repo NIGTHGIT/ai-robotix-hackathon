@@ -76,29 +76,19 @@ export function AppShell({
 
   const sidebarBody = (onClose?: () => void) => (
     <div className="space-y-4">
-      <div className="space-y-1.5">
-        <Button
-          className="w-full justify-start gap-2"
-          onClick={() => { onNewAudit(); onClose?.(); }}
-        >
-          <Plus className="size-4" aria-hidden="true" />
-          {lang === "es" ? "Nueva auditoría" : "New audit"}
-        </Button>
-
-        <a
-          href="#/upload"
-          onClick={onClose}
-          className={cn(
-            "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors",
-            activeRoute === "upload"
-              ? "bg-sidebar-accent text-sidebar-accent-foreground font-semibold"
-              : "text-sidebar-foreground hover:bg-muted",
-          )}
-        >
-          <Home className={cn("size-4 shrink-0", activeRoute === "upload" ? "text-primary" : "text-muted-foreground")} aria-hidden="true" />
-          <span>{lang === "es" ? "Inicio" : "Home"}</span>
-        </a>
-      </div>
+      <a
+        href="#/upload"
+        onClick={() => { onNewAudit(); onClose?.(); }}
+        className={cn(
+          "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors",
+          activeRoute === "upload"
+            ? "bg-sidebar-accent text-sidebar-accent-foreground font-semibold"
+            : "text-sidebar-foreground hover:bg-muted",
+        )}
+      >
+        <Home className={cn("size-4 shrink-0", activeRoute === "upload" ? "text-primary" : "text-muted-foreground")} aria-hidden="true" />
+        <span>{lang === "es" ? "Inicio" : "Home"}</span>
+      </a>
 
       <div>
         <div className="px-2 pb-1.5 text-[10px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">
