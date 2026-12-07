@@ -11,10 +11,12 @@ import {
   Plus,
   ShieldCheck,
   Sun,
+  Trash2,
   UploadCloud,
   Layers,
 } from "lucide-react";
 import type { Lang, TFunc } from "@/i18n";
+import type { HistoryRun } from "@/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -28,70 +30,118 @@ interface Props {
   lang: Lang;
   theme: "light" | "dark";
   activeRoute: string;
+  activePaperId?: string | null;
+  historyRuns: HistoryRun[];
+  activeRunId: string;
+  providerBadge?: string;
+  onSelectRun: (runId: string) => void;
+  onDeleteRun: (runId: string) => void;
+  onNewAudit: () => void;
   onToggleLang: () => void;
   onToggleTheme: () => void;
   children: ReactNode;
 }
 
-type NavItem = { href: string; key: string; label: string; icon: typeof Activity };
-
-export function AppShell({ t, lang, theme, activeRoute, onToggleLang, onToggleTheme, children }: Props) {
+export function AppShell({
+  t,
+  lang,
+  theme,
+  activeRoute,
+  activePaperId,
+  historyRuns,
+  activeRunId,
+  providerBadge,
+  onSelectRun,
+  onDeleteRun,
+  onNewAudit,
+  onToggleLang,
+  onToggleTheme,
+  children,
+}: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
 
-  const groups: { label: string; items: NavItem[] }[] = [
-    {
-      label: t("nav_group_flow"),
-      items: [
-        { href: "#/upload", key: "upload", label: t("nav_upload"), icon: UploadCloud },
-        { href: "#/run", key: "run", label: t("nav_run"), icon: Activity },
-      ],
-    },
-    {
-      label: t("nav_group_results"),
-      items: [
-        { href: "#/collection", key: "collection", label: t("nav_collection"), icon: LayoutDashboard },
-        { href: "#/summary", key: "summary", label: t("nav_summary"), icon: Layers },
-        { href: "#/metrics", key: "metrics", label: t("nav_metrics"), icon: Gauge },
-      ],
-    },
+  const subTabs = [
+    { href: "#/collection", key: "collection", label: t("nav_collection"), icon: LayoutDashboard },
+    { href: "#/summary", key: "summary", label: t("nav_summary"), icon: Layers },
+    { href: "#/metrics", key: "metrics", label: t("nav_metrics"), icon: Gauge },
+    { href: "#/run", key: "run", label: t("nav_run"), icon: Activity },
   ];
 
-  const sectionLabel = activeRoute === "collection" ? t("nav_collection") : t(`nav_${activeRoute}`) || t("nav_collection");
+  const sectionLabel = activePaperId
+    ? activePaperId
+    : activeRoute === "collection"
+      ? t("nav_collection")
+      : t(`nav_${activeRoute}`) || t("nav_upload");
 
-  const nav = (onNavigate?: () => void) => (
-    <nav aria-label={t("primary_nav")} className="space-y-6">
-      {groups.map((group) => (
-        <div key={group.label}>
-          <div className="px-3 pb-1.5 text-[10px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">{group.label}</div>
-          <div className="space-y-0.5">
-            {group.items.map(({ href, key, label, icon: Icon }) => {
-              const active = activeRoute === key;
+  const sidebarBody = (onClose?: () => void) => (
+    <div className="space-y-4">
+      <Button
+        className="w-full justify-start gap-2"
+        onClick={() => { onNewAudit(); onClose?.(); }}
+      >
+        <Plus className="size-4" aria-hidden="true" />
+        {lang === "es" ? "Nueva auditoría" : "New audit"}
+      </Button>
+
+      <div>
+        <div className="px-2 pb-1.5 text-[10px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">
+          {lang === "es" ? "Historial de auditorías" : "Audit history"}
+        </div>
+        {historyRuns.length === 0 ? (
+          <p className="px-2 py-3 text-xs text-muted-foreground">
+            {lang === "es" ? "Aún no hay auditorías guardadas." : "No saved audits yet."}
+          </p>
+        ) : (
+          <div className="space-y-1">
+            {historyRuns.map((run, idx) => {
+              const isActive = activeRunId === run.run_id || (activeRunId === "current" && idx === 0);
               return (
-                <a
-                  key={key}
-                  href={href}
-                  aria-current={active ? "page" : undefined}
-                  onClick={onNavigate}
+                <div
+                  key={run.run_id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => { onSelectRun(run.run_id); onClose?.(); }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectRun(run.run_id);
+                      onClose?.();
+                    }
+                  }}
                   className={cn(
-                    "group flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
-                    active
-                      ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                      : "text-sidebar-foreground hover:bg-muted hover:text-foreground",
+                    "group flex cursor-pointer items-start justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors",
+                    isActive
+                      ? "border-primary/40 bg-primary/10 text-foreground"
+                      : "border-transparent hover:bg-muted",
                   )}
                 >
-                  <Icon className={cn("size-4 shrink-0", active ? "text-primary" : "text-muted-foreground group-hover:text-foreground")} aria-hidden="true" />
-                  <span className="truncate">{label}</span>
-                </a>
+                  <div className="min-w-0 flex-1">
+                    <div className="line-clamp-2 text-xs font-semibold leading-snug">{run.title || run.source}</div>
+                    <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <span>{run.papers_count} {run.papers_count === 1 ? "paper" : "papers"}</span>
+                      <span>·</span>
+                      <span>${Number(run.cost_usd || 0).toFixed(4)}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={lang === "es" ? "Eliminar" : "Delete"}
+                    onClick={(e) => { e.stopPropagation(); onDeleteRun(run.run_id); }}
+                    className="rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </div>
               );
             })}
           </div>
-        </div>
-      ))}
-    </nav>
+        )}
+      </div>
+    </div>
   );
 
   const brand = (
-    <a href="#/collection" className="flex min-w-0 items-center gap-2.5">
+    <a href="#/upload" className="flex min-w-0 items-center gap-2.5">
       <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm">
         <FileCheck2 className="size-5" aria-hidden="true" />
       </span>
@@ -107,9 +157,9 @@ export function AppShell({ t, lang, theme, activeRoute, onToggleLang, onToggleTh
       <a href="#main-content" className="skip-link">{t("skip_to_content")}</a>
 
       {/* Desktop sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r bg-sidebar text-sidebar-foreground lg:flex">
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-72 flex-col border-r bg-sidebar text-sidebar-foreground lg:flex">
         <div className="flex h-16 items-center border-b px-4">{brand}</div>
-        <ScrollArea className="flex-1 px-3 py-4">{nav()}</ScrollArea>
+        <ScrollArea className="flex-1 px-3 py-4">{sidebarBody()}</ScrollArea>
         <div className="space-y-3 border-t p-4">
           <div className="flex items-start gap-2 rounded-lg bg-muted/60 p-3 text-[11px] leading-relaxed text-muted-foreground">
             <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
@@ -117,13 +167,13 @@ export function AppShell({ t, lang, theme, activeRoute, onToggleLang, onToggleTh
           </div>
           <div className="flex items-center justify-between text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
             <span>AI Robotix Hackathon</span>
-            <Badge variant="outline" className="font-mono text-[10px]">v1</Badge>
+            {providerBadge && <Badge variant="outline" className="font-mono text-[10px]">{providerBadge}</Badge>}
           </div>
         </div>
       </aside>
 
-      <div className="lg:pl-64">
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/90 px-3 backdrop-blur sm:px-6">
+      <div className="lg:pl-72">
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/95 px-3 backdrop-blur sm:px-6">
           <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
             <SheetTrigger asChild>
               <Button variant="ghost" size="icon" className="lg:hidden" aria-label={t("menu_open")}>
@@ -135,18 +185,39 @@ export function AppShell({ t, lang, theme, activeRoute, onToggleLang, onToggleTh
                 <SheetTitle className="sr-only">PaperAudit</SheetTitle>
                 {brand}
               </SheetHeader>
-              <ScrollArea className="flex-1 px-3 py-4">{nav(() => setMenuOpen(false))}</ScrollArea>
+              <ScrollArea className="flex-1 px-3 py-4">{sidebarBody(() => setMenuOpen(false))}</ScrollArea>
               <div className="border-t p-4 text-[11px] text-muted-foreground">{t("footer_disclaimer")}</div>
             </SheetContent>
           </Sheet>
 
           <div className="flex min-w-0 items-center gap-1.5 text-sm">
-            <span className="hidden text-muted-foreground sm:inline">PaperAudit</span>
+            <a href="#/upload" className="hidden text-muted-foreground hover:text-foreground sm:inline">
+              {lang === "es" ? "Inicio" : "Home"}
+            </a>
             <ChevronRight className="hidden size-3.5 text-muted-foreground sm:inline" aria-hidden="true" />
-            <span className="truncate font-medium">{sectionLabel}</span>
+            <span className="truncate font-semibold">{sectionLabel}</span>
           </div>
 
           <div className="ml-auto flex items-center gap-1.5">
+            <div className="hidden items-center gap-1 rounded-lg border bg-muted/40 p-0.5 md:flex">
+              {subTabs.map(({ href, key, label, icon: Icon }) => {
+                const active = activeRoute === key;
+                return (
+                  <a
+                    key={key}
+                    href={href}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                      active ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <Icon className="size-3.5" aria-hidden="true" />
+                    <span>{label}</span>
+                  </a>
+                );
+              })}
+            </div>
+            <Separator orientation="vertical" className="mx-1 hidden h-5 md:block" />
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button variant="ghost" size="sm" onClick={onToggleLang} aria-label={t("toggle_lang")} className="font-mono text-xs">
@@ -164,12 +235,6 @@ export function AppShell({ t, lang, theme, activeRoute, onToggleLang, onToggleTh
               </TooltipTrigger>
               <TooltipContent>{t("toggle_theme")}</TooltipContent>
             </Tooltip>
-            <Separator orientation="vertical" className="mx-1 h-5" />
-            <Button size="sm" asChild className="hidden sm:inline-flex">
-              <a href="#/upload">
-                <Plus className="size-4" aria-hidden="true" /> {t("nav_upload")}
-              </a>
-            </Button>
           </div>
         </header>
 

@@ -52,18 +52,56 @@ export interface EvidenceChunk {
   text: string;
 }
 
+export interface PerPaperStat {
+  elapsed_seconds?: number;
+  wall_time_seconds?: number;
+  retry_wait_seconds?: number;
+  retries?: number;
+  rate_limit_429_count?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cost_usd?: number;
+  model?: string;
+  fallback_used?: boolean;
+  status?: "ok" | "contingency";
+  error_cause?: string | null;
+  repaired_on_retry?: boolean;
+  omitted_chunks?: number;
+  verified_citations?: number;
+  total_citations?: number;
+  grounding_rate?: number;
+}
+
 export interface RunMetrics {
   mode?: string;
   provider?: string | null;
   model?: string | null;
+  concurrency?: number;
   papers_count?: number;
   cache_hits?: number;
   elapsed_seconds?: number;
+  wall_time_seconds?: number;
+  retry_wait_seconds?: number;
+  total_retries?: number;
+  rate_limit_429_count?: number;
   per_paper_seconds?: Record<string, number>;
+  per_paper?: Record<string, PerPaperStat>;
   input_tokens?: number;
   output_tokens?: number;
   cost_usd?: number;
   grounding_stats?: Record<string, { total_citations: number; verified_citations: number; grounding_rate: number }>;
+}
+
+export interface HistoryRun {
+  run_id: string;
+  created_at: number;
+  source: string;
+  mode: string;
+  title: string;
+  papers_count: number;
+  paper_ids: string[];
+  elapsed_seconds: number;
+  cost_usd: number;
 }
 
 export interface CollectionSummary {
@@ -76,10 +114,14 @@ export interface CollectionSummary {
 }
 
 export interface DashboardData {
+  run_id?: string;
   metrics: RunMetrics;
+  run_stats?: RunMetrics;
   collection_summary: CollectionSummary;
   papers: ReviewDossier[];
   has_api_key: boolean;
+  active_provider?: string;
+  active_model?: string;
 }
 
 export interface PaperMeta {
@@ -122,6 +164,7 @@ export interface RunStatus {
   source: string;
   mode: string;
   stage: string;
+  status_message?: string;
   current_paper: string | null;
   completed_papers: number;
   total_papers: number;
@@ -129,5 +172,6 @@ export interface RunStatus {
   elapsed_seconds: number;
   paper_statuses: Record<string, string>;
   last_error: string | null;
+  last_run_id?: string | null;
 }
 

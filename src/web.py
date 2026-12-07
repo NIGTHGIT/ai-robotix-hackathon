@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, unquote
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_DIR / "web"
+FRONTEND_DIST_DIR = PROJECT_DIR / "frontend" / "dist"
 UPLOADS_DIR = PROJECT_DIR / "uploads"
 
 MAX_FILE_BYTES = 35 * 1024 * 1024  # 35 MB per individual file (supports ~24-30 MB Excel supplements)
@@ -41,6 +42,7 @@ ALLOWED_NAMES = {"DESCRIPTION", "LICENSE", "README"}
 sys.path.insert(0, str(PROJECT_DIR / "src"))
 from indexer import discover_paper_dirs
 from main import _load_dotenv, run_pipeline
+from reviewer import resolve_provider
 
 RUN_STATE_LOCK = threading.Lock()
 RUN_STATE: dict[str, object] = {
@@ -57,6 +59,7 @@ RUN_STATE: dict[str, object] = {
     "paper_statuses": {},
     "last_error": None,
     "last_run_id": None,
+    "status_message": "Listo para auditar",
 }
 
 
@@ -479,7 +482,24 @@ def _archive_run(out_dir: Path, source: str, mode: str) -> str | None:
         "cost_usd": metrics.get("total_estimated_cost_usd", 0),
     }
     (hist_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    _sync_history_db(out_dir)
     return run_id
+
+
+def _sync_history_db(out_dir: Path) -> list[dict]:
+    """Maintain outputs/.db/history.json as a fast JSON database of all audit runs."""
+    hist_root = out_dir / ".history"
+    runs: list[dict] = []
+    if hist_root.is_dir():
+        for meta_file in hist_root.glob("*/meta.json"):
+            data = _load_json(meta_file)
+            if isinstance(data, dict) and data.get("run_id"):
+                runs.append(data)
+    runs.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
+    db_dir = out_dir / ".db"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    (db_dir / "history.json").write_text(json.dumps({"runs": runs}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return runs
 
 
 def _ensure_current_in_history(out_dir: Path) -> None:
@@ -495,16 +515,12 @@ def _ensure_current_in_history(out_dir: Path) -> None:
 
 def _list_history_runs(out_dir: Path) -> list[dict]:
     _ensure_current_in_history(out_dir)
-    hist_root = out_dir / ".history"
-    if not hist_root.is_dir():
-        return []
-    runs: list[dict] = []
-    for meta_file in hist_root.glob("*/meta.json"):
-        data = _load_json(meta_file)
-        if isinstance(data, dict) and data.get("run_id"):
-            runs.append(data)
-    runs.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
-    return runs
+    db_file = out_dir / ".db" / "history.json"
+    if db_file.is_file():
+        data = _load_json(db_file)
+        if isinstance(data, dict) and isinstance(data.get("runs"), list):
+            return data["runs"]
+    return _sync_history_db(out_dir)
 
 
 def _resolve_run_dir(out_dir: Path, run_id: str | None) -> Path | None:
@@ -548,13 +564,16 @@ def _run_background_audit(
     """Execute run_pipeline in a background thread while updating RUN_STATE."""
     paper_dirs = discover_paper_dirs(collection_dir)
     started = time.perf_counter()
+    prov = resolve_provider(model_name)
+    has_key = bool(os.environ.get("OPENAI_API_KEY") if prov == "openai" else os.environ.get("GEMINI_API_KEY"))
     with RUN_STATE_LOCK:
         RUN_STATE.update(
             {
                 "running": True,
                 "source": source,
-                "mode": "dry-run" if (dry_run or not os.environ.get("GEMINI_API_KEY")) else f"gemini:{model_name}",
+                "mode": "dry-run" if (dry_run or not has_key) else f"{prov}:{model_name}",
                 "stage": "indexing",
+                "status_message": f"Indexando {len(paper_dirs)} artículos y preparando evidencia...",
                 "current_paper": paper_dirs[0].name if paper_dirs else None,
                 "completed_papers": 0,
                 "total_papers": len(paper_dirs),
@@ -587,6 +606,11 @@ def _run_background_audit(
                 RUN_STATE["stage"] = "reviewing" if done < len(paper_dirs) else "summarizing"
                 pending = [name for name, st in statuses.items() if st != "done"]
                 RUN_STATE["current_paper"] = pending[0] if pending else None
+                RUN_STATE["status_message"] = (
+                    f"Auditando {pending[0]} ({done}/{len(paper_dirs)} completados)..."
+                    if pending
+                    else "Generando resumen de colección y estadísticas..."
+                )
             stop_monitor.wait(0.6)
 
     mon = threading.Thread(target=_monitor, daemon=True)
@@ -599,17 +623,19 @@ def _run_background_audit(
             dry_run=dry_run,
             use_cache=use_cache,
         )
-        run_id = _archive_run(out_dir, source=source, mode="dry-run" if dry_run else f"gemini:{model_name}")
+        run_id = _archive_run(out_dir, source=source, mode="dry-run" if dry_run else f"{prov}:{model_name}")
         with RUN_STATE_LOCK:
             RUN_STATE["completed_papers"] = len(paper_dirs)
             RUN_STATE["progress_pct"] = 100
             RUN_STATE["stage"] = "done"
+            RUN_STATE["status_message"] = "Auditoría completada."
             RUN_STATE["current_paper"] = None
             RUN_STATE["paper_statuses"] = {p.name: "done" for p in paper_dirs}
             RUN_STATE["last_run_id"] = run_id
     except Exception as exc:
         with RUN_STATE_LOCK:
             RUN_STATE["stage"] = "error"
+            RUN_STATE["status_message"] = f"Error: {type(exc).__name__}"
             RUN_STATE["last_error"] = f"{type(exc).__name__}: {exc}"
     finally:
         stop_monitor.set()
@@ -651,14 +677,27 @@ def make_handler(out_dir: Path):
             req_path = unquote(parsed_path)
             qs = parse_qs(query_str)
 
+            ui_root = FRONTEND_DIST_DIR if (FRONTEND_DIST_DIR / "index.html").is_file() else WEB_DIR
             if req_path in ("/", "/index.html"):
-                self._send_bytes((WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
+                self._send_bytes((ui_root / "index.html").read_bytes(), "text/html; charset=utf-8")
                 return
-            if req_path == "/styles.css":
-                self._send_bytes((WEB_DIR / "styles.css").read_bytes(), "text/css; charset=utf-8")
+            if req_path.startswith("/assets/") and FRONTEND_DIST_DIR.is_dir():
+                rel_asset = req_path.lstrip("/")
+                if ".." not in Path(rel_asset).parts:
+                    asset_file = (FRONTEND_DIST_DIR / rel_asset).resolve()
+                    if asset_file.is_relative_to(FRONTEND_DIST_DIR.resolve()) and asset_file.is_file():
+                        ctype, _ = mimetypes.guess_type(asset_file.name)
+                        if asset_file.suffix == ".js":
+                            ctype = "application/javascript; charset=utf-8"
+                        elif asset_file.suffix == ".css":
+                            ctype = "text/css; charset=utf-8"
+                        self._send_bytes(asset_file.read_bytes(), ctype or "application/octet-stream")
+                        return
+            if req_path == "/styles.css" and (ui_root / "styles.css").is_file():
+                self._send_bytes((ui_root / "styles.css").read_bytes(), "text/css; charset=utf-8")
                 return
-            if req_path == "/app.js":
-                self._send_bytes((WEB_DIR / "app.js").read_bytes(), "application/javascript; charset=utf-8")
+            if req_path == "/app.js" and (ui_root / "app.js").is_file():
+                self._send_bytes((ui_root / "app.js").read_bytes(), "application/javascript; charset=utf-8")
                 return
 
             if req_path == "/api/status":
@@ -727,8 +766,10 @@ def make_handler(out_dir: Path):
                     return
 
                 metrics_path = target_out / "run_metrics.json"
+                stats_path = target_out / "run_stats.json"
                 summary_path = target_out / "collection_summary.json"
                 metrics = _load_json(metrics_path) if metrics_path.is_file() else {}
+                run_stats = _load_json(stats_path) if stats_path.is_file() else metrics
                 summary = _load_json(summary_path) if summary_path.is_file() else {}
 
                 papers = []
@@ -738,13 +779,22 @@ def make_handler(out_dir: Path):
                         if p_dir.is_dir() and not p_dir.name.startswith(".") and dossier_path.is_file():
                             papers.append(_load_json(dossier_path))
 
+                active_prov = resolve_provider(os.environ.get("PAPERAUDIT_MODEL"))
+                active_model = os.environ.get("PAPERAUDIT_MODEL") or (
+                    "gpt-4.1-mini" if active_prov == "openai" else os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+                )
+                has_key = bool(os.environ.get("OPENAI_API_KEY") if active_prov == "openai" else os.environ.get("GEMINI_API_KEY"))
+
                 self._send_json(
                     {
                         "run_id": req_run or "current",
                         "metrics": metrics,
+                        "run_stats": run_stats,
                         "collection_summary": summary,
                         "papers": papers,
-                        "has_api_key": bool(os.environ.get("GEMINI_API_KEY")),
+                        "has_api_key": has_key,
+                        "active_provider": active_prov,
+                        "active_model": active_model,
                     }
                 )
                 return
@@ -931,11 +981,11 @@ def make_handler(out_dir: Path):
                     )
 
                 dry_run = bool(payload.get("dry_run", False))
-                model_name = str(
-                    payload.get("model")
-                    or os.environ.get("PAPERAUDIT_MODEL")
-                    or os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
+                default_prov = resolve_provider(os.environ.get("PAPERAUDIT_MODEL"))
+                default_model = os.environ.get("PAPERAUDIT_MODEL") or (
+                    "gpt-4.1-mini" if default_prov == "openai" else os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
                 )
+                model_name = str(payload.get("model") or default_model)
                 use_cache = bool(payload.get("use_cache", False))
                 run_async = bool(payload.get("async", False))
 
@@ -959,7 +1009,8 @@ def make_handler(out_dir: Path):
                         dry_run=dry_run,
                         use_cache=use_cache,
                     )
-                    run_id = _archive_run(out_dir, source=source_label, mode="dry-run" if dry_run else f"gemini:{model_name}")
+                    prov_used = resolve_provider(model_name)
+                    run_id = _archive_run(out_dir, source=source_label, mode="dry-run" if dry_run else f"{prov_used}:{model_name}")
                     self._send_json({"ok": True, "metrics": meta, "run_id": run_id})
                 except Exception as exc:
                     self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -976,6 +1027,7 @@ def make_handler(out_dir: Path):
                     self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
                     return
                 shutil.rmtree(target, ignore_errors=True)
+                _sync_history_db(out_dir)
                 self._send_json({"ok": True, "deleted": run_id})
                 return
 

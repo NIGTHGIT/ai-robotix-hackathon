@@ -187,6 +187,7 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [dryRun, setDryRun] = useState(!hasApiKey);
   const [useCache, setUseCache] = useState(false);
+  const [autoStart, setAutoStart] = useState(true);
   const [prog, setProg] = useState<{ active: boolean; done: number; total: number; items: Record<string, FileStatus> }>({
     active: false, done: 0, total: 0, items: {},
   });
@@ -198,14 +199,17 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
 
   const busy = prog.active || scanning;
 
-  const scanSession = async (sessId: string) => {
+  const scanSession = async (sessId: string, autoLaunch = false) => {
     setScanning(true);
     try {
       const res = await fetch(`/api/scan?session=${encodeURIComponent(sessId)}`);
-      const json = await res.json();
-      if (!res.ok) { onToast(json.error || t("scan_error"), "error"); return; }
+      const json: ScanResult = await res.json();
+      if (!res.ok) { onToast((json as unknown as { error?: string }).error || t("scan_error"), "error"); return; }
       setScan(json);
       setExcluded(new Set());
+      if (autoLaunch && (json.valid_papers || 0) > 0) {
+        onStartRun(json.session, [], dryRun, useCache);
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : t("scan_error"), "error");
     } finally {
@@ -229,7 +233,7 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
           1,
         );
         setProg({ active: false, done: 1, total: 1, items: { [zf.name]: { status: "done" } } });
-        await scanSession(sessId);
+        await scanSession(sessId, autoStart);
       } catch (err) {
         setProg((p) => ({ ...p, active: false, items: { ...p.items, [zf.name]: { status: "failed", error: (err as Error).message } } }));
         onToast((err as Error).message, "error");
@@ -266,7 +270,7 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
     };
     await Promise.all([worker(), worker(), worker()]);
     setProg((p) => ({ ...p, active: false }));
-    await scanSession(sessId);
+    await scanSession(sessId, autoStart);
   };
 
   const visiblePapers = (scan?.papers || []).filter((p) => !excluded.has(p.id));
@@ -333,6 +337,12 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
               <Button variant="secondary" size="sm" disabled={busy} onClick={() => scanSession("sample")}>
                 <Sparkles className="size-4" /> {t("sample_btn")}
               </Button>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-4 text-xs text-muted-foreground">
+              <label className="flex cursor-pointer items-center gap-2">
+                <Switch checked={autoStart} onCheckedChange={setAutoStart} />
+                <span>Auditar al instante tras subir</span>
+              </label>
             </div>
             <input
               ref={folderRef}

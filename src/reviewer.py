@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import random
@@ -9,6 +10,8 @@ import re
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import Counter, deque
 from pathlib import Path
 from pydantic import BaseModel, Field
@@ -323,6 +326,228 @@ def _call_with_model_fallback(
             resp = _generate_with_backoff(client, telemetry=telemetry, est_tokens=est_tokens, model=fallback_model, **kwargs)
             return resp, fallback_model, True
         raise
+
+
+def resolve_provider(model_name: str | None = None) -> str:
+    """Resolve active LLM provider ('openai' or 'gemini') from env and model name."""
+    explicit = (os.environ.get("PAPERAUDIT_PROVIDER") or "").strip().lower()
+    if explicit in {"openai", "gemini"}:
+        return explicit
+    m = (model_name or "").strip().lower()
+    if m.startswith(("gpt-", "o1-", "o3-", "o4-")) and os.environ.get("OPENAI_API_KEY"):
+        return "openai"
+    if os.environ.get("OPENAI_API_KEY") and not os.environ.get("GEMINI_API_KEY"):
+        return "openai"
+    return "gemini"
+
+
+def _openai_chat_json(
+    prompt: str,
+    schema_cls: type[BaseModel],
+    model_name: str,
+    telemetry: dict[str, object],
+    est_tokens: int,
+) -> tuple[BaseModel, int, int]:
+    """Call OpenAI-compatible /chat/completions using stdlib urllib with retries, rate limit, and JSON schema."""
+    api_key = os.environ["OPENAI_API_KEY"]
+    base_url = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+    url = f"{base_url}/chat/completions"
+
+    schema_json = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
+    sys_msg = (
+        "You are a scientific peer reviewer. Respond ONLY with a single valid JSON object "
+        f"conforming strictly to this JSON Schema:\n{schema_json}"
+    )
+    payload = json.dumps(
+        {
+            "model": model_name,
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": prompt},
+            ],
+        }
+    ).encode("utf-8")
+
+    max_retries = max(0, int(os.environ.get("PAPERAUDIT_MAX_RETRIES", "5")))
+    base_delays = (2.0, 5.0, 10.0, 20.0, 35.0)
+    last_exc: Exception | None = None
+
+    for attempt in range(max_retries + 1):
+        wait_rl = _RATE_LIMITER.acquire(est_tokens=est_tokens)
+        if wait_rl > 0:
+            telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + wait_rl, 3)
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            content = raw["choices"][0]["message"]["content"]
+            usage = raw.get("usage") or {}
+            in_tok = int(usage.get("prompt_tokens") or 0)
+            out_tok = int(usage.get("completion_tokens") or 0)
+            return schema_cls.model_validate_json(content), in_tok, out_tok
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            wrapped = RuntimeError(f"HTTP {exc.code}: {err_body}")
+            cause, is_transient = classify_api_error(wrapped)
+            telemetry["last_error_cause"] = cause
+            if cause == "rate_limit":
+                telemetry["rate_limit_429_count"] = int(telemetry.get("rate_limit_429_count", 0)) + 1
+            if cause == "daily_quota_exhausted":
+                raise RuntimeError(f"Daily API quota exhausted ({err_body}).") from exc
+            if not is_transient or attempt >= max_retries:
+                raise wrapped from exc
+            last_exc = wrapped
+            ra = exc.headers.get("Retry-After") if exc.headers else None
+            delay = float(ra) if (ra and ra.replace(".", "", 1).isdigit()) else base_delays[min(attempt, len(base_delays) - 1)]
+            sleep_s = min(delay, 90.0) + random.uniform(0.25, 1.25)
+            telemetry["retries"] = int(telemetry.get("retries", 0)) + 1
+            telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + sleep_s, 3)
+            time.sleep(sleep_s)
+        except Exception as exc:
+            cause, is_transient = classify_api_error(exc)
+            telemetry["last_error_cause"] = cause
+            if not is_transient or attempt >= max_retries:
+                raise
+            last_exc = exc
+            sleep_s = base_delays[min(attempt, len(base_delays) - 1)] + random.uniform(0.25, 1.25)
+            telemetry["retries"] = int(telemetry.get("retries", 0)) + 1
+            telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + sleep_s, 3)
+            time.sleep(sleep_s)
+    raise last_exc  # pragma: no cover
+
+
+def review_paper_openai_with_usage(
+    paper_id: str,
+    chunks: list[EvidenceChunk],
+    assets: dict[str, list[str]],
+    model_name: str = "gpt-4.1-mini",
+    critic_model_name: str | None = None,
+    repair_invalid_citations: bool = False,
+) -> tuple[ReviewDossier, dict[str, object]]:
+    """Generate a structured ReviewDossier + adversarial critic pass via OpenAI Chat Completions."""
+    selected, ctx_meta = _select_context_chunks(chunks)
+    context_text = _format_chunks_for_prompt(selected)
+    est_tokens = max(1000, len(context_text) // 4)
+    telemetry: dict[str, object] = {
+        "retries": 0,
+        "retry_wait_seconds": 0.0,
+        "rate_limit_429_count": 0,
+        "last_error_cause": None,
+        "omitted_chunks": ctx_meta["omitted_chunks"],
+    }
+
+    prompt = f"""You are a rigorous scientific peer reviewer.
+Review paper `{paper_id}` using ONLY the indexed evidence fragments below.
+STRICT EVIDENCE RULES:
+- Do NOT use web search or external knowledge about peer reviews, replications, external errata, or retractions.
+- Only cite a correction/erratum if it is included in the paper's folder above; otherwise do not assume external corrections.
+
+Deterministic asset inspection:
+- Corrections found: {assets['corrections_found']}
+- CSV checks: {assets['csv_checks']}
+- Excel checks: {assets['excel_checks']}
+- R/Code checks: {assets['r_and_code_checks']}
+- Unreadable/Binary: {assets['unreadable_or_binary']}
+- Generic deterministic checks (PASS/FAIL/PROBLEM): {assets.get('generic_checks', [])}
+
+Requirements:
+1. Summary <= 150 words.
+2. Identify numbered main claims.
+3. For each claim, assign verdict: "Supported", "Partially supported", "Not supported", or "Cannot be assessed".
+4. Every citation MUST use an exact `chunk_id` from `[...]` above and an `evidence_quote` copied VERBATIM from that chunk. Never invent a citation.
+5. Check if any `correction` PDF contradicts or updates the main paper.
+6. Separate documented problems from missing information in `reporting_gaps`.
+7. {"A previous citation attempt failed deterministic grounding; repair citations using exact source substrings only." if repair_invalid_citations else "Do not cite text outside the indexed chunks."}
+
+Indexed Evidence Chunks:
+{context_text}
+"""
+    try:
+        dossier_obj, in_tok, out_tok = _openai_chat_json(prompt, ReviewDossier, model_name, telemetry, est_tokens)
+    except Exception as exc:
+        setattr(exc, "paper_telemetry", telemetry)
+        raise
+
+    dossier = ReviewDossier.model_validate(dossier_obj)
+
+    if not repair_invalid_citations:
+        critic_model = critic_model_name or os.environ.get("OPENAI_CRITIC_MODEL") or model_name
+        critic_prompt = f"""You are an adversarial methodological critic.
+Inspect this draft review of `{paper_id}` and the deterministic checks.
+Identify ONLY concrete methodological biases (selection, confounding, multiplicity, overfitting, generalizability) or overstated conclusions supported by the draft/checks.
+Draft summary: {dossier.summary}
+Deterministic checks: {assets.get('generic_checks', [])}
+"""
+        try:
+            critic_obj, c_in, c_out = _openai_chat_json(critic_prompt, CriticPassOutput, critic_model, telemetry, 1500)
+            in_tok += c_in
+            out_tok += c_out
+            critic_out = CriticPassOutput.model_validate(critic_obj)
+            for issue in critic_out.overstated_or_biased_issues[:3]:
+                if issue not in dossier.reporting_gaps.documented_problems:
+                    dossier.reporting_gaps.documented_problems.append(f"[Critic] {issue}")
+            for q in critic_out.extra_questions_for_authors[:2]:
+                if q not in dossier.questions_for_authors:
+                    dossier.questions_for_authors.append(q)
+        except Exception:
+            pass
+
+    # Approximate OpenAI mini pricing ($0.40/1M in, $1.60/1M out for gpt-4.1-mini; $0.15/$0.60 for 4o-mini)
+    if "4o-mini" in model_name:
+        cost_usd = round((in_tok * 0.15 + out_tok * 0.60) / 1_000_000.0, 6)
+    else:
+        cost_usd = round((in_tok * 0.40 + out_tok * 1.60) / 1_000_000.0, 6)
+
+    return dossier, {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cost_usd": cost_usd,
+        "model_used": model_name,
+        "fallback_used": False,
+        "retries": int(telemetry["retries"]),
+        "retry_wait_seconds": float(telemetry["retry_wait_seconds"]),
+        "rate_limit_429_count": int(telemetry["rate_limit_429_count"]),
+        "omitted_chunks": int(telemetry["omitted_chunks"]),
+        "omitted_files_sample": ctx_meta["omitted_files_sample"],
+    }
+
+
+def review_paper_llm_with_usage(
+    paper_id: str,
+    chunks: list[EvidenceChunk],
+    assets: dict[str, list[str]],
+    model_name: str = "gemini-3.5-flash-lite",
+    critic_model_name: str | None = None,
+    repair_invalid_citations: bool = False,
+) -> tuple[ReviewDossier, dict[str, object]]:
+    """Route review generation to OpenAI or Google Gemini based on env/model."""
+    if resolve_provider(model_name) == "openai":
+        return review_paper_openai_with_usage(
+            paper_id,
+            chunks,
+            assets,
+            model_name=model_name,
+            critic_model_name=critic_model_name,
+            repair_invalid_citations=repair_invalid_citations,
+        )
+    return review_paper_gemini_with_usage(
+        paper_id,
+        chunks,
+        assets,
+        model_name=model_name,
+        critic_model_name=critic_model_name,
+        repair_invalid_citations=repair_invalid_citations,
+    )
 
 
 def review_paper_gemini_with_usage(

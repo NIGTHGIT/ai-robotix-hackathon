@@ -21,8 +21,9 @@ from reviewer import (
     build_collection_summary,
     classify_api_error,
     render_dossier_markdown,
+    resolve_provider,
     review_paper_dry_run,
-    review_paper_gemini_with_usage,
+    review_paper_llm_with_usage,
 )
 from verifier import verify_dossier_grounding
 
@@ -144,7 +145,7 @@ def _process_single_paper(
         if use_dry_run:
             dossier = review_paper_dry_run(paper_id, chunks, assets)
         else:
-            dossier, g_usage = review_paper_gemini_with_usage(paper_id, chunks, assets, model_name=model_name)
+            dossier, g_usage = review_paper_llm_with_usage(paper_id, chunks, assets, model_name=model_name)
             usage["input_tokens"] = int(usage["input_tokens"]) + int(g_usage["input_tokens"])
             usage["output_tokens"] = int(usage["output_tokens"]) + int(g_usage["output_tokens"])
             usage["cost_usd"] = round(float(usage["cost_usd"]) + float(g_usage["cost_usd"]), 6)
@@ -197,7 +198,7 @@ def _process_single_paper(
     dossier, stats = verify_dossier_grounding(dossier, chunks_by_id)
     if not use_dry_run and stats["verified_citations"] < stats["total_citations"]:
         try:
-            retry, r_usage = review_paper_gemini_with_usage(
+            retry, r_usage = review_paper_llm_with_usage(
                 paper_id, chunks, assets, model_name=model_name, repair_invalid_citations=True
             )
             usage["input_tokens"] += int(r_usage["input_tokens"])
@@ -265,8 +266,12 @@ def run_pipeline(
     max_concurrency: int | None = None,
 ) -> dict[str, object]:
     """Index, review, ground-verify, and export dossiers for all papers concurrently."""
-    if not dry_run and not os.environ.get("GEMINI_API_KEY"):
-        raise RuntimeError("GEMINI_API_KEY is not set. Export GEMINI_API_KEY or pass --dry-run.")
+    provider = resolve_provider(model_name)
+    if not dry_run:
+        if provider == "openai" and not os.environ.get("OPENAI_API_KEY"):
+            raise RuntimeError("OPENAI_API_KEY is not set. Export OPENAI_API_KEY or pass --dry-run.")
+        if provider == "gemini" and not os.environ.get("GEMINI_API_KEY"):
+            raise RuntimeError("GEMINI_API_KEY is not set. Export GEMINI_API_KEY or pass --dry-run.")
 
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -372,9 +377,10 @@ def run_pipeline(
     (out_dir / "collection_summary.md").write_text("\n".join(collection_md) + "\n", encoding="utf-8")
 
     elapsed = round(time.perf_counter() - t0, 2)
+    prov_label = "OpenAI" if provider == "openai" else "Google Gemini"
     run_meta = {
-        "mode": "dry-run" if use_dry_run else f"gemini:{model_name}",
-        "provider": "Google Gemini" if not use_dry_run else None,
+        "mode": "dry-run" if use_dry_run else f"{provider}:{model_name}",
+        "provider": prov_label if not use_dry_run else None,
         "model": model_name if not use_dry_run else None,
         "concurrency": conc,
         "fallback_used": fallback_any,
@@ -439,7 +445,10 @@ def write_bench_report(meta: dict[str, object], dest_path: Path) -> None:
 
 def main() -> None:
     _load_dotenv()
-    default_model = os.environ.get("PAPERAUDIT_MODEL") or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    default_prov = resolve_provider(os.environ.get("PAPERAUDIT_MODEL"))
+    default_model = os.environ.get("PAPERAUDIT_MODEL") or (
+        "gpt-4.1-mini" if default_prov == "openai" else os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    )
     parser = argparse.ArgumentParser(description="PaperAudit — AI Robotix Scientific Paper Reviewer")
     parser.add_argument("--collection", type=Path, default=Path("data"), help="Collection directory")
     parser.add_argument("--out", type=Path, default=Path("outputs"), help="Output directory")
@@ -450,9 +459,14 @@ def main() -> None:
     parser.add_argument("--fetch-cited-data", action="store_true", help="Opt-in download of public cited accessions (off by default)")
     args = parser.parse_args()
 
-    if not args.dry_run and not os.environ.get("GEMINI_API_KEY"):
-        print("ERROR: GEMINI_API_KEY is not set. Export GEMINI_API_KEY or pass --dry-run.", file=sys.stderr)
-        sys.exit(1)
+    prov = resolve_provider(args.model)
+    if not args.dry_run:
+        if prov == "openai" and not os.environ.get("OPENAI_API_KEY"):
+            print("ERROR: OPENAI_API_KEY is not set. Export OPENAI_API_KEY or pass --dry-run.", file=sys.stderr)
+            sys.exit(1)
+        if prov == "gemini" and not os.environ.get("GEMINI_API_KEY"):
+            print("ERROR: GEMINI_API_KEY is not set. Export GEMINI_API_KEY or pass --dry-run.", file=sys.stderr)
+            sys.exit(1)
 
     meta = run_pipeline(
         args.collection,

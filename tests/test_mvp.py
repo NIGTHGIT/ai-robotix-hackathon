@@ -286,3 +286,15 @@ def test_error_classification_context_budget_and_no_fallback_cache(tmp_path: Pat
     assert "wall_time_seconds" not in usage  # per-paper usage dict has retries/omitted_chunks
     assert "retries" in usage
 
+
+def test_resolve_provider_openai_and_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reviewer import resolve_provider
+
+    monkeypatch.delenv("PAPERAUDIT_PROVIDER", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-test")
+    assert resolve_provider("gpt-4.1-mini") == "openai"
+    assert resolve_provider("gemini-3.5-flash-lite") == "gemini"
+    monkeypatch.setenv("PAPERAUDIT_PROVIDER", "openai")
+    assert resolve_provider("anything") == "openai"
+

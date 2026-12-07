@@ -112,12 +112,24 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
             aria-label={t("run_progress", { done: status?.completed_papers ?? 0, total: status?.total_papers ?? 0 })}
             className={finished ? "[&>[data-slot=progress-indicator]]:bg-emerald-500" : undefined}
           />
+          {status?.status_message && (
+            <div className="rounded-lg border bg-muted/40 px-3 py-2 text-xs font-medium text-foreground">
+              {status.status_message}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <Stat icon={Clock} label={t("run_time")} value={formatSeconds(status?.elapsed_seconds)} />
             <Stat icon={Cpu} label={t("run_tokens")} value={showTotals ? `${formatNumber(metrics.input_tokens)} / ${formatNumber(metrics.output_tokens)}` : "—"} />
             <Stat icon={CircleDollarSign} label={t("run_cost")} value={showTotals ? formatCost(metrics.cost_usd) : "—"} />
             <Stat icon={CheckCircle2} label={t("kpi_papers")} value={`${status?.completed_papers ?? 0} / ${status?.total_papers ?? 0}`} />
           </div>
+          {showTotals && (metrics.total_retries != null || metrics.retry_wait_seconds != null) && (
+            <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+              <Badge variant="outline">Reintentos: {metrics.total_retries ?? 0}</Badge>
+              <Badge variant="outline">Espera en reintentos/límite: {formatSeconds(metrics.retry_wait_seconds)}</Badge>
+              <Badge variant="outline">429s: {metrics.rate_limit_429_count ?? 0}</Badge>
+            </div>
+          )}
 
           {status?.last_error && (
             <Alert variant="destructive">

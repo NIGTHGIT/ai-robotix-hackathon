@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { makeT, type Lang } from "@/i18n";
-import type { Citation, DashboardData, EvidenceChunk, ToastKind } from "@/types";
+import type { Citation, DashboardData, EvidenceChunk, HistoryRun, ToastKind } from "@/types";
 import { AppShell } from "@/components/AppShell";
 import { EvidenceInspector } from "@/components/EvidenceInspector";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
@@ -20,17 +20,21 @@ import { MetricsView } from "@/views/MetricsView";
 type DashState = "loading" | "error" | "ready";
 
 export function App() {
-  const [hash, setHash] = useState(() => location.hash || "#/collection");
+  const [hash, setHash] = useState(() => location.hash || "#/upload");
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem("pa_lang") as Lang) || "es");
   const [theme, setTheme] = useState<"light" | "dark">(
     () => (localStorage.getItem("pa_theme") as "light" | "dark") || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
   );
-  const [data, setData] = useState<DashboardData | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string>("current");
+  const [dashboardCache, setDashboardCache] = useState<Record<string, DashboardData>>({});
+  const [historyRuns, setHistoryRuns] = useState<HistoryRun[]>([]);
   const [dashState, setDashState] = useState<DashState>("loading");
   const [chunksCache, setChunksCache] = useState<Record<string, Record<string, EvidenceChunk>>>({});
   const [inspector, setInspector] = useState<{ open: boolean; paperId: string; citations: Citation[]; idx: number }>({
     open: false, paperId: "", citations: [], idx: 0,
   });
+
+  const data = dashboardCache[activeRunId] || null;
 
   const t = useMemo(() => makeT(lang), [lang]);
 
@@ -40,18 +44,38 @@ export function App() {
     else toast(msg);
   }, []);
 
-  const refreshDashboard = useCallback(async () => {
+  const runQuery = useCallback((rid: string = activeRunId) => (rid && rid !== "current" ? `?run=${encodeURIComponent(rid)}` : ""), [activeRunId]);
+
+  const fetchHistory = useCallback(async () => {
+    try {
+      const res = await fetch("/api/history");
+      if (res.ok) {
+        const j = await res.json();
+        setHistoryRuns(j.runs || []);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshDashboard = useCallback(async (force = false, rid: string = activeRunId) => {
+    if (!force && dashboardCache[rid]) {
+      setDashState("ready");
+      return;
+    }
     setDashState((prev) => (prev === "ready" ? prev : "loading"));
     try {
-      const res = await fetch("/api/dashboard");
+      const q = rid && rid !== "current" ? `?run=${encodeURIComponent(rid)}` : "";
+      const res = await fetch(`/api/dashboard${q}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setData(await res.json());
+      const payload: DashboardData = await res.json();
+      setDashboardCache((prev) => ({ ...prev, [rid]: payload }));
       setDashState("ready");
     } catch (err) {
       console.error("dashboard fetch failed", err);
       setDashState("error");
     }
-  }, []);
+  }, [activeRunId, dashboardCache]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -64,12 +88,14 @@ export function App() {
   }, [lang]);
 
   useEffect(() => {
-    refreshDashboard();
-  }, [refreshDashboard]);
+    refreshDashboard(false, activeRunId);
+    fetchHistory();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const onHash = () => {
-      setHash(location.hash || "#/collection");
+      setHash(location.hash || "#/upload");
       setInspector((s) => ({ ...s, open: false }));
       window.scrollTo({ top: 0 });
     };
@@ -81,29 +107,49 @@ export function App() {
     return () => { window.removeEventListener("hashchange", onHash); window.removeEventListener("keydown", onEsc); };
   }, []);
 
-  // Refresh results when navigating to data views (a run may have finished elsewhere).
-  useEffect(() => {
-    if (!hash.match(/^#\/(collection|summary|metrics)/)) return;
-    if (dashState === "ready") refreshDashboard();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hash]);
-
   const ensureChunks = async (paperId: string) => {
-    if (chunksCache[paperId]) return;
+    const key = `${activeRunId}:${paperId}`;
+    if (chunksCache[key]) return;
     try {
-      const res = await fetch(`/api/chunks/${encodeURIComponent(paperId)}`);
+      const res = await fetch(`/api/chunks/${encodeURIComponent(paperId)}${runQuery()}`);
       if (res.ok) {
         const j = await res.json();
-        setChunksCache((prev) => ({ ...prev, [paperId]: j.chunks || {} }));
+        setChunksCache((prev) => ({ ...prev, [key]: j.chunks || {} }));
       }
     } catch (err) {
       console.error("chunks fetch failed", err);
     }
   };
 
-  const openPaper = async (paperId: string) => {
-    await ensureChunks(paperId);
+  const openPaper = (paperId: string) => {
+    void ensureChunks(paperId);
     location.hash = `#/paper/${encodeURIComponent(paperId)}`;
+  };
+
+  const selectHistoryRun = async (rid: string) => {
+    setActiveRunId(rid);
+    await refreshDashboard(false, rid);
+    const targetDash = dashboardCache[rid];
+    if (targetDash && targetDash.papers.length === 1) {
+      location.hash = `#/paper/${encodeURIComponent(targetDash.papers[0].paper_id)}`;
+    } else if (hash === "#/upload" || hash === "#/run") {
+      location.hash = "#/collection";
+    }
+  };
+
+  const deleteHistoryRun = async (rid: string) => {
+    await fetch("/api/history/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ run_id: rid }),
+    });
+    setDashboardCache((prev) => {
+      const next = { ...prev };
+      delete next[rid];
+      return next;
+    });
+    if (activeRunId === rid) setActiveRunId("current");
+    await fetchHistory();
   };
 
   const startRun = async (sessionId: string, excluded: string[], dryRun: boolean, useCache: boolean) => {
@@ -115,6 +161,12 @@ export function App() {
       });
       const json = await res.json();
       if (!res.ok) { showToast(json.error || "Error", "error"); return; }
+      setActiveRunId("current");
+      setDashboardCache((prev) => {
+        const next = { ...prev };
+        delete next.current;
+        return next;
+      });
       setChunksCache({});
       location.hash = "#/run";
     } catch (err) {
@@ -141,7 +193,7 @@ export function App() {
           <AlertTitle>{t("error_dashboard_title")}</AlertTitle>
           <AlertDescription>
             <p>{t("error_dashboard_body")}</p>
-            <Button size="sm" variant="outline" onClick={refreshDashboard} className="mt-2">
+            <Button size="sm" variant="outline" onClick={() => refreshDashboard(true)} className="mt-2">
               <RefreshCw className="size-4" /> {t("retry")}
             </Button>
           </AlertDescription>
@@ -163,7 +215,7 @@ export function App() {
       return <UploadView hasApiKey={data.has_api_key} t={t} onStartRun={startRun} onToast={showToast} />;
     }
     if (activeRoute === "run") {
-      return <RunView t={t} onOpenPaper={openPaper} onFinished={refreshDashboard} />;
+      return <RunView t={t} onOpenPaper={openPaper} onFinished={async () => { await refreshDashboard(true, "current"); await fetchHistory(); }} />;
     }
     if (activeRoute === "summary") {
       return <SummaryView data={data} t={t} onOpenPaper={openPaper} />;
@@ -205,6 +257,13 @@ export function App() {
       lang={lang}
       theme={theme}
       activeRoute={activeRoute}
+      activePaperId={paperId}
+      historyRuns={historyRuns}
+      activeRunId={activeRunId}
+      providerBadge={data?.active_provider ? `${data.active_provider}:${data.active_model || ""}` : undefined}
+      onSelectRun={selectHistoryRun}
+      onDeleteRun={deleteHistoryRun}
+      onNewAudit={() => { location.hash = "#/upload"; }}
       onToggleLang={() => setLang((l) => (l === "es" ? "en" : "es"))}
       onToggleTheme={() => setTheme((th) => (th === "dark" ? "light" : "dark"))}
     >
@@ -212,7 +271,7 @@ export function App() {
         title={t("error_view_title")}
         body={t("error_view_body")}
         retryLabel={t("retry")}
-        onRetry={() => { location.hash = "#/collection"; refreshDashboard(); }}
+        onRetry={() => { location.hash = "#/collection"; refreshDashboard(true); }}
       >
         {renderView()}
       </ErrorBoundary>
@@ -222,7 +281,7 @@ export function App() {
         paperId={inspector.paperId}
         citations={inspector.citations}
         initialIndex={inspector.idx}
-        chunks={chunksCache[inspector.paperId] || {}}
+        chunks={chunksCache[`${activeRunId}:${inspector.paperId}`] || {}}
         t={t}
         onClose={() => setInspector((s) => ({ ...s, open: false }))}
         onToast={showToast}
