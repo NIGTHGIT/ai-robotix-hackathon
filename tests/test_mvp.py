@@ -209,3 +209,11 @@ def test_generic_fraction_and_simplex_checks(tmp_path: Path) -> None:
     assert "disagrees with mut_pct=45.0%" in joined
     assert "sums to 0.990" in joined
 
+
+def test_missing_api_key_raises_without_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from main import run_pipeline
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        run_pipeline(tmp_path, tmp_path / "out", dry_run=False)
+

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import os
+import random
 import re
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -159,7 +161,7 @@ def _extract_usage(response: object) -> tuple[int, int]:
 
 
 def _generate_with_backoff(client: object, **kwargs: object) -> object:
-    """Call Gemini generate_content with exponential backoff on 429/503 transient errors."""
+    """Call Gemini generate_content with exponential backoff + jitter on 429/5xx transient errors."""
     delays = (2.0, 5.0, 10.0)
     last_exc: Exception | None = None
     for attempt in range(len(delays) + 1):
@@ -167,12 +169,35 @@ def _generate_with_backoff(client: object, **kwargs: object) -> object:
             return client.models.generate_content(**kwargs)  # type: ignore[attr-defined]
         except Exception as exc:
             msg = str(exc)
-            is_transient = any(code in msg for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
+            is_transient = any(code in msg for code in ("500", "502", "503", "504", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
             if not is_transient or attempt >= len(delays):
                 raise
             last_exc = exc
-            time.sleep(delays[attempt])
+            time.sleep(delays[attempt] + random.uniform(0.2, 1.2))
     raise last_exc  # pragma: no cover
+
+
+def _call_with_model_fallback(
+    client: object,
+    primary_model: str,
+    fallback_model: str | None,
+    **kwargs: object,
+) -> tuple[object, str, bool]:
+    """Call primary model; on 404/403 model-access error, switch to fallback_model and warn."""
+    try:
+        resp = _generate_with_backoff(client, model=primary_model, **kwargs)
+        return resp, primary_model, False
+    except Exception as exc:
+        msg = str(exc)
+        is_model_err = any(code in msg for code in ("404", "403", "NOT_FOUND", "PERMISSION_DENIED"))
+        if is_model_err and fallback_model and fallback_model != primary_model:
+            print(
+                f"WARNING: Primary model '{primary_model}' unavailable ({exc}); switching to fallback '{fallback_model}'.",
+                file=sys.stderr,
+            )
+            resp = _generate_with_backoff(client, model=fallback_model, **kwargs)
+            return resp, fallback_model, True
+        raise
 
 
 def review_paper_gemini_with_usage(
@@ -214,9 +239,11 @@ Requirements:
 Indexed Evidence Chunks:
 {context_text}
 """
-    response = _generate_with_backoff(
+    fallback_model = os.environ.get("PAPERAUDIT_FALLBACK_MODEL", "gemini-2.5-flash-lite")
+    response, model_used, fallback_used = _call_with_model_fallback(
         client,
-        model=model_name,
+        primary_model=model_name,
+        fallback_model=fallback_model,
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -262,7 +289,13 @@ Deterministic checks: {assets.get('generic_checks', [])}
 
     # Approximate Gemini Flash-Lite pricing ($0.075 / 1M input, $0.30 / 1M output)
     cost_usd = round((in_tok * 0.075 + out_tok * 0.30) / 1_000_000.0, 6)
-    return dossier, {"input_tokens": in_tok, "output_tokens": out_tok, "cost_usd": cost_usd}
+    return dossier, {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cost_usd": cost_usd,
+        "model_used": model_used,
+        "fallback_used": fallback_used,
+    }
 
 
 def review_paper_gemini(

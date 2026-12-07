@@ -90,7 +90,14 @@ def _process_single_paper(
         return dossier, stats, elapsed, {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "cached": 1}
 
     chunks: list[EvidenceChunk] = []
-    usage: dict[str, int | float] = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "cached": 0}
+    usage: dict[str, object] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost_usd": 0.0,
+        "cached": 0,
+        "model_used": "dry-run" if use_dry_run else model_name,
+        "fallback_used": False,
+    }
     assets: dict[str, list[str]] = {
         "corrections_found": [],
         "csv_checks": [],
@@ -108,9 +115,11 @@ def _process_single_paper(
             dossier = review_paper_dry_run(paper_id, chunks, assets)
         else:
             dossier, g_usage = review_paper_gemini_with_usage(paper_id, chunks, assets, model_name=model_name)
-            usage["input_tokens"] += int(g_usage["input_tokens"])
-            usage["output_tokens"] += int(g_usage["output_tokens"])
+            usage["input_tokens"] = int(usage["input_tokens"]) + int(g_usage["input_tokens"])
+            usage["output_tokens"] = int(usage["output_tokens"]) + int(g_usage["output_tokens"])
             usage["cost_usd"] = round(float(usage["cost_usd"]) + float(g_usage["cost_usd"]), 6)
+            usage["model_used"] = g_usage.get("model_used", model_name)
+            usage["fallback_used"] = bool(g_usage.get("fallback_used", False))
     except Exception as exc:
         chunks_by_id = {c.chunk_id: c for c in chunks}
         dossier = ReviewDossier(
@@ -185,7 +194,7 @@ async def _run_all_papers_async(
     use_dry_run: bool,
     use_cache: bool,
     max_concurrency: int = 2,
-) -> list[tuple[ReviewDossier, dict[str, float], float, dict[str, int | float]]]:
+) -> list[tuple[ReviewDossier, dict[str, float], float, dict[str, object]]]:
     sem = asyncio.Semaphore(max_concurrency)
 
     async def _worker(p_dir: Path):
@@ -203,15 +212,20 @@ def run_pipeline(
     model_name: str = "gemini-3.5-flash-lite",
     dry_run: bool = False,
     use_cache: bool = False,
+    max_concurrency: int | None = None,
 ) -> dict[str, object]:
     """Index, review, ground-verify, and export dossiers for all papers concurrently."""
+    if not dry_run and not os.environ.get("GEMINI_API_KEY"):
+        raise RuntimeError("GEMINI_API_KEY is not set. Export GEMINI_API_KEY or pass --dry-run.")
+
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
     paper_dirs = discover_paper_dirs(collection_dir)
 
-    use_dry_run = dry_run or not os.environ.get("GEMINI_API_KEY")
+    conc = max_concurrency or max(1, int(os.environ.get("PAPERAUDIT_CONCURRENCY", "2")))
+    use_dry_run = dry_run
     results = asyncio.run(
-        _run_all_papers_async(paper_dirs, out_dir, model_name, use_dry_run, use_cache)
+        _run_all_papers_async(paper_dirs, out_dir, model_name, use_dry_run, use_cache, max_concurrency=conc)
     )
 
     dossiers: list[ReviewDossier] = []
@@ -267,7 +281,7 @@ def run_pipeline(
 
 def main() -> None:
     _load_dotenv()
-    default_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    default_model = os.environ.get("PAPERAUDIT_MODEL") or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     parser = argparse.ArgumentParser(description="PaperAudit — AI Robotix Scientific Paper Reviewer")
     parser.add_argument("--collection", type=Path, default=Path("data"), help="Collection directory")
     parser.add_argument("--out", type=Path, default=Path("outputs"), help="Output directory")
@@ -275,6 +289,10 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Run offline without LLM API calls")
     parser.add_argument("--use-cache", action="store_true", help="Enable disk hash cache")
     args = parser.parse_args()
+
+    if not args.dry_run and not os.environ.get("GEMINI_API_KEY"):
+        print("ERROR: GEMINI_API_KEY is not set. Export GEMINI_API_KEY or pass --dry-run.", file=sys.stderr)
+        sys.exit(1)
 
     meta = run_pipeline(
         args.collection,
