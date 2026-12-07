@@ -85,11 +85,14 @@ Garantiza **cero citas inventadas**:
 - **Límite de resumen**: recorta `summary` limpiamente a `≤ 150` palabras.
 - **Métricas**: guarda `outputs/run_metrics.json` y `outputs/run_stats.json` con tiempos, tokens, costo y `grounding_rate`.
 
-### 7) Interfaz Web interactiva ([`src/web.py`](src/web.py) + [`web/index.html`](web/index.html))
-- Servidor HTTP en Python puro (`ThreadingHTTPServer`) sin dependencias frontend externas:
-  - `POST /api/upload`: sube un paper (`paper.pdf`, suplementos/corrections, CSV/Excel, código) a `uploads/<paper_id>/`.
-  - `POST /api/run`: ejecuta `run_pipeline` sobre `uploads/` o sobre `data/` (en modo live con Gemini o `--dry-run`).
-  - `GET /api/dashboard` y `GET /api/chunks/<paper_id>`: alimentan los KPIs, dossiers y el **Inspector de Evidencia** que resalta en amarillo la cita literal dentro del chunk original.
+### 7) Interfaz Web interactiva ([`src/web.py`](src/web.py) + [`web/`](web/index.html))
+- SPA 100% offline sin *build step* (`web/index.html`, `web/styles.css`, `web/app.js`) con modo claro/oscuro, interruptor **ES / EN**, rutas con hash (`#/upload`, `#/run`, `#/collection`, `#/paper/<id>`, `#/summary`, `#/metrics`) y atajos (`j`/`k` entre afirmaciones, `Esc` para cerrar el inspector):
+  - `POST /api/upload`: sube archivos individuales o un `.zip` (con extracción segura anti *zip-slip*) hacia `uploads/<paper_id>/`.
+  - `POST /api/run`: ejecuta `run_pipeline` sobre `uploads/` o `data/` (síncrono o en segundo plano con `async: true`).
+  - `GET /api/status`: estado en vivo por paper y porcentaje de avance (polling cada 1 s).
+  - `GET /api/file/<paper_id>/<ruta>`: sirve el PDF original para el visor embebido `#page=N` (protegido contra *path traversal*).
+  - `GET /api/export/<paper_id>.md|json` y `GET /api/export/collection.md|json`: descarga directa de informes.
+  - `GET /api/dashboard` y `GET /api/chunks/<paper_id>`: KPIs, dossiers y el **Inspector de Evidencia** con cita literal resaltada.
 
 ---
 

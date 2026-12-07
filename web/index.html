@@ -4,531 +4,58 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PaperAudit — AI Robotix Hackathon</title>
-  <style>
-    :root {
-      --bg: #0b1020;
-      --panel: #121933;
-      --panel-2: #182142;
-      --border: #273463;
-      --text: #e8eefc;
-      --muted: #9aa8d1;
-      --accent: #4f8cff;
-      --green: #22c55e;
-      --amber: #f59e0b;
-      --red: #ef4444;
-      --slate: #64748b;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    header {
-      padding: 18px 28px;
-      border-bottom: 1px solid var(--border);
-      background: linear-gradient(90deg, #0d142b, #141f46);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-    header h1 { margin: 0; font-size: 1.25rem; letter-spacing: 0.2px; }
-    header .sub { color: var(--muted); font-size: 0.85rem; }
-    .sub { color: var(--muted); font-size: 0.84rem; }
-    .runner-bar {
-      margin: 18px 28px 0;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
-    }
-    .runner-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-      gap: 12px;
-      align-items: end;
-      margin-top: 10px;
-    }
-    .field label {
-      display: block;
-      font-size: 0.76rem;
-      color: var(--muted);
-      margin-bottom: 4px;
-      text-transform: uppercase;
-      letter-spacing: 0.4px;
-    }
-    .field input[type="text"], .field select, .field input[type="file"] {
-      width: 100%;
-      padding: 8px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--panel-2);
-      color: var(--text);
-      font-size: 0.84rem;
-    }
-    .actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      align-items: center;
-      margin-top: 12px;
-    }
-    .btn {
-      padding: 9px 15px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--panel-2);
-      color: var(--text);
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 0.85rem;
-    }
-    .btn:hover { border-color: var(--accent); }
-    .btn-primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-    }
-    .btn-primary:disabled, .btn:disabled {
-      opacity: 0.55;
-      cursor: not-allowed;
-    }
-    .status-msg { font-size: 0.85rem; color: #93c5fd; }
-    .kpis {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-      gap: 12px;
-      padding: 16px 28px 0;
-    }
-    .kpi {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px;
-    }
-    .kpi .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
-    .kpi .val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
-    .layout {
-      display: grid;
-      grid-template-columns: 300px 1fr 380px;
-      gap: 16px;
-      padding: 18px 28px 28px;
-      min-height: calc(100vh - 240px);
-    }
-    @media (max-width: 1180px) {
-      .layout { grid-template-columns: 1fr; }
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
-      overflow: hidden;
-    }
-    .card h2 { margin: 0 0 12px; font-size: 1rem; color: #c7d7ff; }
-    .paper-item {
-      padding: 12px;
-      border-radius: 10px;
-      border: 1px solid transparent;
-      background: var(--panel-2);
-      margin-bottom: 10px;
-      cursor: pointer;
-      transition: 0.15s ease;
-    }
-    .paper-item:hover { border-color: var(--accent); }
-    .paper-item.active { border-color: var(--accent); background: #1d2a57; }
-    .paper-title { font-weight: 600; font-size: 0.9rem; word-break: break-word; }
-    .paper-meta { display: flex; justify-content: space-between; margin-top: 6px; font-size: 0.78rem; color: var(--muted); }
-    .badge {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 0.73rem;
-      font-weight: 600;
-    }
-    .b-supported, .b-accept { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(34,197,94,0.35); }
-    .b-partial, .b-minor { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
-    .b-not, .b-reject { background: rgba(239,68,68,0.16); color: #f87171; border: 1px solid rgba(239,68,68,0.35); }
-    .b-cannot, .b-major { background: rgba(100,116,139,0.22); color: #cbd5e1; border: 1px solid rgba(100,116,139,0.4); }
-    .section-block { margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
-    .section-block:last-child { border-bottom: none; }
-    .claim-box {
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      margin-bottom: 10px;
-    }
-    .cit-btn {
-      display: block;
-      width: 100%;
-      text-align: left;
-      margin-top: 8px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      border: 1px solid #2b3f7a;
-      background: #101733;
-      color: var(--text);
-      cursor: pointer;
-      font-size: 0.82rem;
-    }
-    .cit-btn:hover { border-color: var(--accent); background: #141e44; }
-    .cit-loc { color: #7db0ff; font-weight: 600; font-family: ui-monospace, monospace; font-size: 0.76rem; }
-    .chunk-viewer {
-      background: #0b0f22;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px;
-      font-size: 0.85rem;
-      white-space: pre-wrap;
-      max-height: 62vh;
-      overflow-y: auto;
-    }
-    mark {
-      background: rgba(245, 158, 11, 0.35);
-      color: #fff7d6;
-      padding: 1px 3px;
-      border-radius: 4px;
-    }
-    ul { margin: 6px 0 0 18px; padding: 0; }
-    li { margin-bottom: 4px; font-size: 0.88rem; }
-    .tab-btn {
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      color: var(--muted);
-      padding: 6px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-size: 0.84rem;
-    }
-    .tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-  </style>
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header>
-    <div>
-      <h1>PaperAudit — AI Robotix Hackathon</h1>
-      <div class="sub">Sube un paper con sus datos/código, ejecuta la auditoría e inspecciona cada cita verificada</div>
+  <header class="topbar">
+    <a class="brand" href="#/collection" aria-label="PaperAudit Home">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+        <polyline points="14 2 14 8 20 8"/>
+        <path d="m9 15 2 2 4-4"/>
+      </svg>
+      <span>PaperAudit</span>
+    </a>
+
+    <nav class="nav-links" id="main-nav" aria-label="Primary navigation">
+      <a class="nav-link" href="#/upload" data-route="upload" data-i18n="nav_upload">Subir</a>
+      <a class="nav-link" href="#/run" data-route="run" data-i18n="nav_run">Ejecución</a>
+      <a class="nav-link" href="#/collection" data-route="collection" data-i18n="nav_collection">Panorama</a>
+      <a class="nav-link" href="#/summary" data-route="summary" data-i18n="nav_summary">Resumen</a>
+      <a class="nav-link" href="#/metrics" data-route="metrics" data-i18n="nav_metrics">Métricas</a>
+    </nav>
+
+    <div class="topbar-controls">
+      <button class="btn btn-sm" id="lang-toggle" type="button" aria-label="Toggle language">ES / EN</button>
+      <button class="btn btn-sm" id="theme-toggle" type="button" aria-label="Toggle dark mode">Tema</button>
     </div>
-    <div id="run-badge" class="badge b-supported">Cargando...</div>
   </header>
 
-  <section class="runner-bar">
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-      <strong style="color:#c7d7ff;">Cargar Paper y Ejecutar Auditoría</strong>
-      <span id="uploaded-list" class="sub">Papers subidos: ninguno</span>
-    </div>
-
-    <div class="runner-grid">
-      <div class="field">
-        <label>ID del Paper</label>
-        <input type="text" id="paper-id" placeholder="ej: mi_paper_2026" value="custom_paper_01" />
-      </div>
-      <div class="field">
-        <label>Paper Principal (.pdf)</label>
-        <input type="file" id="paper-pdf" accept=".pdf" />
-      </div>
-      <div class="field">
-        <label>Suplementos / Correction (.pdf)</label>
-        <input type="file" id="supplements-files" accept=".pdf" multiple />
-      </div>
-      <div class="field">
-        <label>Datos (.csv, .xlsx, .xls)</label>
-        <input type="file" id="data-files" accept=".csv,.xlsx,.xls" multiple />
-      </div>
-      <div class="field">
-        <label>Código (.py, .R, .sh)</label>
-        <input type="file" id="code-files" accept=".py,.r,.R,.sh" multiple />
-      </div>
-    </div>
-
-    <div class="actions">
-      <button class="btn" id="btn-upload" onclick="uploadPaper()">1. Subir Paper</button>
-
-      <div style="display:flex;align-items:center;gap:8px;margin-left:8px;">
-        <label class="sub" for="run-source">Colección a auditar:</label>
-        <select id="run-source" style="padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);">
-          <option value="uploads">Papers Subidos (uploads/)</option>
-          <option value="data">Colección de Prueba (data/ - 5 papers)</option>
-        </select>
-      </div>
-
-      <label class="sub" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-        <input type="checkbox" id="dry-run-toggle" />
-        Modo offline (--dry-run)
-      </label>
-
-      <button class="btn btn-primary" id="btn-run" onclick="runAudit()">2. Iniciar Auditoría</button>
-      <span id="status-msg" class="status-msg"></span>
-    </div>
-  </section>
-
-  <section class="kpis" id="kpis"></section>
-
-  <main class="layout">
-    <aside class="card">
-      <h2>Papers en la Colección</h2>
-      <div id="paper-list"></div>
-      <div style="margin-top:16px;">
-        <button class="tab-btn active" id="btn-collection" onclick="showCollection()">Ver Resumen de Colección</button>
-      </div>
-    </aside>
-
-    <section class="card" id="main-panel">
-      <div id="dossier-view">Sube un paper o selecciona uno para ver su Review Dossier.</div>
-    </section>
-
-    <aside class="card">
-      <h2>Inspector de Evidencia (Chunk Original)</h2>
-      <div id="evidence-meta" class="sub" style="margin-bottom:10px;">Haz clic en cualquier cita verificada para inspeccionar el texto original exacto.</div>
-      <div id="chunk-viewer" class="chunk-viewer">Sin cita seleccionada.</div>
-    </aside>
+  <main class="container" id="app" tabindex="-1">
+    <div class="card"><div class="skeleton" style="width:45%;"></div><div class="skeleton" style="margin-top:12px;"></div></div>
   </main>
 
-  <script>
-    let DATA = null;
-    let CHUNKS_CACHE = {};
-    let ACTIVE_PAPER = null;
+  <div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
+  <aside class="drawer" id="evidence-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px;">
+      <strong id="drawer-title" data-i18n="inspector_title">Inspector de evidencia</strong>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button class="btn btn-sm" id="cit-prev" type="button" aria-label="Previous citation">&larr;</button>
+        <span id="cit-counter" style="font-size:0.8rem;color:var(--muted);">1 / 1</span>
+        <button class="btn btn-sm" id="cit-next" type="button" aria-label="Next citation">&rarr;</button>
+        <button class="btn btn-sm" id="drawer-close" type="button" aria-label="Close inspector">&times;</button>
+      </div>
+    </div>
+    <div id="drawer-body"></div>
+  </aside>
 
-    function badgeClass(text) {
-      const t = (text || "").toLowerCase();
-      if (t.includes("partially") || t.includes("minor")) return "b-partial";
-      if (t.includes("not supported") || t.includes("reject")) return "b-not";
-      if (t.includes("cannot") || t.includes("major")) return "b-cannot";
-      return "b-supported";
-    }
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-    function escapeHtml(s) {
-      return (s || "").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-    }
+  <footer class="disclaimer-bar">
+    <span data-i18n="disclaimer">Los veredictos son apoyo a la revisión humana.</span>
+    <span>Atajos: <code>j</code>/<code>k</code> afirmaciones · <code>Esc</code> cerrar inspector</span>
+  </footer>
 
-    async function uploadPaper() {
-      const status = document.getElementById("status-msg");
-      const btn = document.getElementById("btn-upload");
-      const paperId = document.getElementById("paper-id").value.trim() || "custom_paper_01";
-      const form = new FormData();
-      form.append("paper_id", paperId);
-
-      const mainPdf = document.getElementById("paper-pdf").files[0];
-      if (mainPdf) form.append("paper_pdf", mainPdf);
-      for (const f of document.getElementById("supplements-files").files) form.append("supplements", f);
-      for (const f of document.getElementById("data-files").files) form.append("data_files", f);
-      for (const f of document.getElementById("code-files").files) form.append("code_files", f);
-
-      btn.disabled = true;
-      status.textContent = "Subiendo archivos...";
-      try {
-        const res = await fetch("/api/upload", { method: "POST", body: form });
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "Error al subir");
-        status.textContent = `Subido '${json.paper_id}': ${json.saved_files.join(", ")}`;
-        document.getElementById("run-source").value = "uploads";
-        await loadDashboard(false);
-      } catch (err) {
-        status.textContent = `Error: ${err.message}`;
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    async function runAudit() {
-      const status = document.getElementById("status-msg");
-      const btn = document.getElementById("btn-run");
-      const source = document.getElementById("run-source").value;
-      const dryRun = document.getElementById("dry-run-toggle").checked;
-
-      btn.disabled = true;
-      status.textContent = `Ejecutando PaperAudit sobre '${source}/'... esto puede tardar 10-35s.`;
-      try {
-        const res = await fetch("/api/run", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ source, dry_run: dryRun, use_cache: false }),
-        });
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "Error en ejecución");
-        CHUNKS_CACHE = {};
-        status.textContent = `Auditoría completada en ${json.metrics.elapsed_seconds}s (${json.metrics.papers_count} papers, costo $${json.metrics.cost_usd}).`;
-        await loadDashboard(true);
-      } catch (err) {
-        status.textContent = `Error: ${err.message}`;
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    async function loadDashboard(selectFirst = true) {
-      const res = await fetch("/api/dashboard");
-      DATA = await res.json();
-      const ups = DATA.uploaded_papers || [];
-      document.getElementById("uploaded-list").textContent =
-        ups.length ? `Papers subidos (${ups.length}): ${ups.join(", ")}` : "Papers subidos: ninguno (puedes usar la colección de prueba)";
-      renderKPIs();
-      renderPaperList();
-      if (selectFirst && DATA.papers && DATA.papers.length > 0) {
-        selectPaper(DATA.papers[0].paper_id);
-      }
-    }
-
-    function renderKPIs() {
-      const m = DATA.metrics || {};
-      const stats = m.grounding_stats || {};
-      let totalCit = 0, verCit = 0;
-      Object.values(stats).forEach(s => {
-        totalCit += s.total_citations || 0;
-        verCit += s.verified_citations || 0;
-      });
-      const rate = totalCit ? ((verCit / totalCit) * 100).toFixed(1) + "%" : "100%";
-
-      document.getElementById("run-badge").textContent = m.mode || (DATA.has_api_key ? "Gemini listo" : "Modo offline");
-      document.getElementById("kpis").innerHTML = `
-        <div class="kpi"><div class="label">Papers Revisados</div><div class="val">${m.papers_count ?? DATA.papers.length}</div></div>
-        <div class="kpi"><div class="label">Tiempo Total</div><div class="val">${m.elapsed_seconds ?? "-"}s</div></div>
-        <div class="kpi"><div class="label">Citas Verificadas</div><div class="val">${verCit} / ${totalCit} (${rate})</div></div>
-        <div class="kpi"><div class="label">Tokens / Costo</div><div class="val" style="font-size:1rem;">${(m.input_tokens ?? 0) + (m.output_tokens ?? 0)} tok · $${m.cost_usd ?? 0}</div></div>
-      `;
-    }
-
-    function renderPaperList() {
-      const stats = (DATA.metrics && DATA.metrics.grounding_stats) || {};
-      const html = (DATA.papers || []).map(p => {
-        const s = stats[p.paper_id] || {};
-        const gRate = s.total_citations ? Math.round((s.verified_citations / s.total_citations) * 100) + "%" : "N/A";
-        const active = ACTIVE_PAPER === p.paper_id ? "active" : "";
-        return `
-          <div class="paper-item ${active}" onclick="selectPaper('${escapeHtml(p.paper_id)}')">
-            <div class="paper-title">${escapeHtml(p.paper_id)}</div>
-            <div class="paper-meta">
-              <span class="badge ${badgeClass(p.recommendation)}">${escapeHtml(p.recommendation)}</span>
-              <span>Grounding: <b>${gRate}</b></span>
-            </div>
-          </div>
-        `;
-      }).join("");
-      document.getElementById("paper-list").innerHTML = html || '<div class="sub">Sin resultados aún.</div>';
-    }
-
-    async function selectPaper(paperId) {
-      ACTIVE_PAPER = paperId;
-      renderPaperList();
-      const paper = DATA.papers.find(p => p.paper_id === paperId);
-      if (!paper) return;
-
-      if (!CHUNKS_CACHE[paperId]) {
-        const res = await fetch(`/api/chunks/${encodeURIComponent(paperId)}`);
-        const json = await res.json();
-        CHUNKS_CACHE[paperId] = json.chunks || {};
-      }
-
-      const claimsHtml = (paper.evidence_check || []).map(c => {
-        const citsHtml = (c.citations || []).map(cit => `
-          <button class="cit-btn" onclick='inspectCitation("${escapeHtml(paperId)}", ${JSON.stringify(cit.chunk_id)}, ${JSON.stringify(cit.evidence_quote)}, ${JSON.stringify(cit.location)})'>
-            <div class="cit-loc">[VERIFIED] ${escapeHtml(cit.chunk_id)} · ${escapeHtml(cit.location)}</div>
-            <div style="margin-top:4px;">"${escapeHtml(cit.evidence_quote)}"</div>
-          </button>
-        `).join("") || `<div class="sub" style="margin-top:6px;">Sin citas verificadas.</div>`;
-
-        return `
-          <div class="claim-box">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <strong>Claim ${c.claim_number}</strong>
-              <span class="badge ${badgeClass(c.verdict)}">${escapeHtml(c.verdict)}</span>
-            </div>
-            <div style="margin-top:6px;">${escapeHtml(c.claim_text)}</div>
-            <div class="sub" style="margin-top:6px;">${escapeHtml(c.rationale)}</div>
-            ${citsHtml}
-          </div>
-        `;
-      }).join("");
-
-      const dc = paper.data_and_code_check || {};
-      const rg = paper.reporting_gaps || {};
-
-      document.getElementById("dossier-view").innerHTML = `
-        <div class="section-block">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-            <h2 style="margin:0;font-size:1.15rem;">${escapeHtml(paper.paper_id)}</h2>
-            <span class="badge ${badgeClass(paper.recommendation)}">${escapeHtml(paper.recommendation)} (${escapeHtml(paper.confidence)})</span>
-          </div>
-          <p style="margin-top:10px;">${escapeHtml(paper.summary)}</p>
-          <p class="sub">${escapeHtml(paper.recommendation_rationale)}</p>
-        </div>
-
-        <div class="section-block">
-          <h2>Verificación de Evidencias (Haz clic en una cita para ver el origen)</h2>
-          ${claimsHtml}
-        </div>
-
-        <div class="section-block">
-          <h2>Verificación de Datos y Código</h2>
-          <div><b>Verificado:</b></div>
-          <ul>${(dc.verified || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
-          <div style="margin-top:8px;"><b>Fallido:</b></div>
-          <ul>${(dc.failed || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
-          <div style="margin-top:8px;"><b>No ejecutable:</b></div>
-          <ul>${(dc.could_not_run || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
-        </div>
-
-        <div class="section-block">
-          <h2>Problemas de Documentación y Preguntas</h2>
-          <div><b>Problema encontrado:</b></div>
-          <ul>${(rg.documented_problems || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
-          <div style="margin-top:8px;"><b>Información que falta:</b></div>
-          <ul>${(rg.missing_information || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguna</li>"}</ul>
-          <div style="margin-top:8px;"><b>Preguntas para los autores:</b></div>
-          <ul>${(paper.questions_for_authors || []).map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>
-        </div>
-      `;
-    }
-
-    function inspectCitation(paperId, chunkId, quote, location) {
-      const chunk = (CHUNKS_CACHE[paperId] || {})[chunkId];
-      document.getElementById("evidence-meta").innerHTML =
-        `<b>${escapeHtml(chunkId)}</b><br/>Ubicación: ${escapeHtml(location)}`;
-      if (!chunk) {
-        document.getElementById("chunk-viewer").textContent = "Chunk no encontrado.";
-        return;
-      }
-      const raw = escapeHtml(chunk.text);
-      const qEsc = escapeHtml(quote);
-      const idx = raw.toLowerCase().indexOf(qEsc.toLowerCase());
-      if (idx !== -1) {
-        const before = raw.slice(0, idx);
-        const match = raw.slice(idx, idx + qEsc.length);
-        const after = raw.slice(idx + qEsc.length);
-        document.getElementById("chunk-viewer").innerHTML = `${before}<mark>${match}</mark>${after}`;
-      } else {
-        document.getElementById("chunk-viewer").textContent = chunk.text;
-      }
-    }
-
-    function showCollection() {
-      ACTIVE_PAPER = null;
-      renderPaperList();
-      const cs = DATA.collection_summary || {};
-      document.getElementById("dossier-view").innerHTML = `
-        <h2>Collection Summary: ${escapeHtml(cs.collection_name || "Collection")}</h2>
-        <p>${escapeHtml(cs.overall_notes || "")}</p>
-        <div class="section-block">
-          <h2>Resultados Contradictorios</h2>
-          <ul>${(cs.conflicting_findings || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
-        </div>
-        <div class="section-block">
-          <h2>Datos Compartidos</h2>
-          <ul>${(cs.shared_data_studies || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
-        </div>
-        <div class="section-block">
-          <h2>Evidencia Adicional Necesaria</h2>
-          <ul>${(cs.further_evidence_needed || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguna</li>"}</ul>
-        </div>
-      `;
-    }
-
-    loadDashboard(true);
-  </script>
+  <script src="/app.js"></script>
 </body>
 </html>
