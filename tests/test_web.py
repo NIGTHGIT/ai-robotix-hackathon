@@ -225,6 +225,27 @@ def test_history_list_switch_and_delete(web_server: str) -> None:
     assert del_res["deleted"] == run_id
 
 
+def test_eval_center_run_history_and_export(web_server: str) -> None:
+    req = urllib.request.Request(
+        f"{web_server}/api/eval/run",
+        data=json.dumps({"target_speed_s": 10.0}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    res = json.loads(_OPENER.open(req).read().decode("utf-8"))
+    assert res["ok"] is True
+    ev = res["evaluation"]
+    assert len(ev["criteria"]) == 7
+    assert sum(c["weight"] for c in ev["criteria"]) == 100.0
+    assert abs(ev["total_score"] - sum(c["score"] for c in ev["criteria"])) < 0.05
+
+    hist = json.loads(_OPENER.open(f"{web_server}/api/eval/history").read().decode("utf-8"))
+    assert any(r["eval_id"] == ev["eval_id"] for r in hist["runs"])
+
+    md = _OPENER.open(f"{web_server}/api/eval/export/{ev['eval_id']}.md").read().decode("utf-8")
+    assert "PaperAudit Evaluation Center Report" in md
+
+
 def test_history_meta_uses_run_metrics_totals(tmp_path: Path) -> None:
     out_dir = tmp_path / "outputs"
     paper_out = out_dir / "p1"

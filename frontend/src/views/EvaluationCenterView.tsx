@@ -1,0 +1,554 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileText,
+  Loader2,
+  Play,
+  Printer,
+  ShieldCheck,
+  XCircle,
+} from "lucide-react";
+import type { Lang } from "@/i18n";
+import type { OnToast } from "@/types";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+
+export interface EvalSubtest {
+  test_id: string;
+  criterion_id: string;
+  name: string;
+  description: string;
+  internal_weight: number;
+  expected: string;
+  obtained: string;
+  status: "PASS" | "FAIL" | "PARTIAL" | "NOT_RUN" | "BLOCKED";
+  score: number;
+  max_score: number;
+  evidence: string;
+  duration_ms: number;
+  subjective_rubric?: boolean;
+}
+
+export interface EvalCriterion {
+  id: string;
+  name_es: string;
+  name_en: string;
+  weight: number;
+  description_es: string;
+  description_en: string;
+  score: number;
+  pct: number;
+  status: string;
+  tests_count: number;
+  passed_count: number;
+  failed_count: number;
+  not_run_count: number;
+}
+
+export interface EvalRunRecord {
+  eval_id: string;
+  created_at: number;
+  created_at_iso: string;
+  duration_seconds: number;
+  provider: string;
+  model: string;
+  target_speed_s: number;
+  total_score: number;
+  max_score: number;
+  pass_rate_pct: number;
+  coverage_pct: number;
+  completeness: "Complete" | "Provisional";
+  total_tests: number;
+  executed_count: number;
+  passed_count: number;
+  partial_count: number;
+  failed_count: number;
+  not_run_count: number;
+  criteria: EvalCriterion[];
+  tests: EvalSubtest[];
+}
+
+interface Props {
+  lang: Lang;
+  onToast: OnToast;
+}
+
+function statusBadge(status: string) {
+  if (status === "PASS") return <Badge className="bg-emerald-600 text-white">PASS</Badge>;
+  if (status === "PARTIAL") return <Badge className="bg-amber-600 text-white">PARTIAL</Badge>;
+  if (status === "FAIL") return <Badge variant="destructive">FAIL</Badge>;
+  return <Badge variant="secondary">{status}</Badge>;
+}
+
+function RadarChart({ criteria, lang }: { criteria: EvalCriterion[]; lang: Lang }) {
+  const size = 290;
+  const cx = size / 2;
+  const cy = size / 2;
+  const r = 98;
+  const n = criteria.length || 7;
+  const pts = criteria.map((c, i) => {
+    const angle = (Math.PI * 2 * i) / n - Math.PI / 2;
+    const ratio = Math.max(0, Math.min(1, (c.pct || 0) / 100));
+    const x = cx + Math.cos(angle) * r * ratio;
+    const y = cy + Math.sin(angle) * r * ratio;
+    const lx = cx + Math.cos(angle) * (r + 22);
+    const ly = cy + Math.sin(angle) * (r + 22);
+    return { x, y, lx, ly, angle, c };
+  });
+
+  const rings = [0.25, 0.5, 0.75, 1.0];
+  return (
+    <svg viewBox={`0 0 ${size} ${size}`} className="mx-auto w-full max-w-[300px]" role="img" aria-label="Radar chart of 7 evaluation criteria">
+      {rings.map((ring) => {
+        const ringPts = Array.from({ length: n }, (_, i) => {
+          const a = (Math.PI * 2 * i) / n - Math.PI / 2;
+          return `${cx + Math.cos(a) * r * ring},${cy + Math.sin(a) * r * ring}`;
+        }).join(" ");
+        return <polygon key={ring} points={ringPts} fill="none" stroke="currentColor" className="text-border" strokeWidth="1" />;
+      })}
+      {pts.map((p, i) => {
+        const ax = cx + Math.cos(p.angle) * r;
+        const ay = cy + Math.sin(p.angle) * r;
+        const shortName = (lang === "es" ? p.c.name_es : p.c.name_en).split(" ").slice(0, 2).join(" ");
+        return (
+          <g key={i}>
+            <line x1={cx} y1={cy} x2={ax} y2={ay} stroke="currentColor" className="text-border" strokeWidth="1" />
+            <text
+              x={p.lx}
+              y={p.ly}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              className="fill-muted-foreground text-[9px] font-medium"
+            >
+              {shortName}
+            </text>
+          </g>
+        );
+      })}
+      <polygon
+        points={pts.map((p) => `${p.x},${p.y}`).join(" ")}
+        fill="currentColor"
+        className="text-primary/25 stroke-primary"
+        strokeWidth="2"
+      />
+      {pts.map((p, i) => (
+        <circle key={i} cx={p.x} cy={p.y} r="3.5" className="fill-primary" />
+      ))}
+    </svg>
+  );
+}
+
+function TrendChart({ runs }: { runs: EvalRunRecord[] }) {
+  const ordered = [...runs].slice(0, 10).reverse();
+  if (ordered.length < 2) {
+    return (
+      <p className="text-xs text-muted-foreground">
+        Ejecuta al menos 2 evaluaciones para visualizar la evolución histórica de puntuación.
+      </p>
+    );
+  }
+  const w = 360;
+  const h = 110;
+  const pad = 18;
+  const pts = ordered.map((r, i) => {
+    const x = pad + (i / (ordered.length - 1)) * (w - pad * 2);
+    const y = h - pad - (Math.max(0, Math.min(100, r.total_score)) / 100) * (h - pad * 2);
+    return { x, y, r };
+  });
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="w-full max-w-md" role="img" aria-label="Score history chart">
+      <line x1={pad} y1={h - pad} x2={w - pad} y2={h - pad} stroke="currentColor" className="text-border" />
+      <polyline
+        fill="none"
+        stroke="currentColor"
+        className="text-primary"
+        strokeWidth="2"
+        points={pts.map((p) => `${p.x},${p.y}`).join(" ")}
+      />
+      {pts.map((p) => (
+        <g key={p.r.eval_id}>
+          <circle cx={p.x} cy={p.y} r="3.5" className="fill-primary" />
+          <text x={p.x} y={p.y - 8} textAnchor="middle" className="fill-foreground text-[9px] font-semibold">
+            {p.r.total_score}
+          </text>
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+export function EvaluationCenterView({ lang, onToast }: Props) {
+  const [runs, setRuns] = useState<EvalRunRecord[]>([]);
+  const [selectedId, setSelectedId] = useState<string>("");
+  const [running, setRunning] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [targetSpeed, setTargetSpeed] = useState("5.0");
+  const [critFilter, setCritFilter] = useState("ALL");
+  const [statusFilter, setStatusFilter] = useState("ALL");
+  const [activeCriterionId, setActiveCriterionId] = useState<string>("dossier_quality");
+
+  const loadHistory = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch("/api/eval/history");
+      if (res.ok) {
+        const j = await res.json();
+        const list: EvalRunRecord[] = j.runs || [];
+        setRuns(list);
+        if (list.length && !selectedId) setSelectedId(list[0].eval_id);
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Error loading evaluation history", "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [onToast, selectedId]);
+
+  useEffect(() => {
+    void loadHistory();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const runEval = async () => {
+    setRunning(true);
+    try {
+      const res = await fetch("/api/eval/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_speed_s: Number(targetSpeed) || 5.0 }),
+      });
+      const j = await res.json();
+      if (!res.ok) {
+        onToast(j.error || "Evaluation failed", "error");
+        return;
+      }
+      const rec: EvalRunRecord = j.evaluation;
+      setRuns((prev) => [rec, ...prev]);
+      setSelectedId(rec.eval_id);
+      onToast(
+        lang === "es"
+          ? `Evaluación completada: ${rec.total_score}/100 (${rec.completeness})`
+          : `Evaluation finished: ${rec.total_score}/100 (${rec.completeness})`,
+        "success",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Error running evaluation", "error");
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const activeRun = useMemo(
+    () => runs.find((r) => r.eval_id === selectedId) || runs[0] || null,
+    [runs, selectedId],
+  );
+
+  const filteredTests = useMemo(() => {
+    if (!activeRun) return [];
+    return activeRun.tests.filter((t) => {
+      if (critFilter !== "ALL" && t.criterion_id !== critFilter) return false;
+      if (statusFilter !== "ALL" && t.status !== statusFilter) return false;
+      return true;
+    });
+  }, [activeRun, critFilter, statusFilter]);
+
+  const activeCriterion = useMemo(() => {
+    if (!activeRun) return null;
+    return activeRun.criteria.find((c) => c.id === activeCriterionId) || activeRun.criteria[0] || null;
+  }, [activeRun, activeCriterionId]);
+
+  const criterionTests = useMemo(() => {
+    if (!activeRun || !activeCriterion) return [];
+    return activeRun.tests.filter((t) => t.criterion_id === activeCriterion.id);
+  }, [activeRun, activeCriterion]);
+
+  return (
+    <div className="space-y-5">
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <CardTitle className="text-xl">Evaluation Center</CardTitle>
+              {activeRun && (
+                <Badge variant={activeRun.completeness === "Complete" ? "default" : "outline"}>
+                  {activeRun.completeness} ({activeRun.coverage_pct}%)
+                </Badge>
+              )}
+            </div>
+            <CardDescription>
+              {lang === "es"
+                ? "Evaluación real y verificable según la rúbrica oficial del AI Robotix Hackathon 2026 (100 puntos)."
+                : "Real evidence-based benchmark against official AI Robotix Hackathon 2026 weights (100 points)."}
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 no-print">
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <span>{lang === "es" ? "Meta velocidad (s):" : "Speed target (s):"}</span>
+              <Input
+                type="number"
+                step="0.5"
+                min="0.5"
+                value={targetSpeed}
+                onChange={(e) => setTargetSpeed(e.target.value)}
+                className="h-8 w-20 text-xs"
+              />
+            </label>
+            <Button onClick={runEval} disabled={running}>
+              {running ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
+              {running ? (lang === "es" ? "Ejecutando..." : "Running...") : (lang === "es" ? "Ejecutar evaluación" : "Run evaluation")}
+            </Button>
+            {activeRun && (
+              <>
+                <Button variant="outline" size="sm" asChild>
+                  <a href={`/api/eval/export/${encodeURIComponent(activeRun.eval_id)}.json`}>
+                    <Download className="size-3.5" /> JSON
+                  </a>
+                </Button>
+                <Button variant="outline" size="sm" asChild>
+                  <a href={`/api/eval/export/${encodeURIComponent(activeRun.eval_id)}.md`}>
+                    <FileText className="size-3.5" /> MD
+                  </a>
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => window.print()}>
+                  <Printer className="size-3.5" /> PDF
+                </Button>
+              </>
+            )}
+          </div>
+        </CardHeader>
+      </Card>
+
+      {loading && !activeRun ? (
+        <Card className="p-8 text-center text-sm text-muted-foreground">Cargando historial de evaluaciones...</Card>
+      ) : !activeRun ? (
+        <Card className="p-8 text-center">
+          <p className="text-sm font-medium">Aún no hay evaluaciones ejecutadas.</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Haz clic en "Ejecutar evaluación" para correr la batería real sobre fixtures controlados y telemetría.
+          </p>
+        </Card>
+      ) : (
+        <>
+          {/* Summary KPIs */}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">Puntuación total</div>
+              <div className="mt-1 text-2xl font-bold text-primary">{activeRun.total_score} <span className="text-xs font-normal text-muted-foreground">/ 100</span></div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">% Aprobadas</div>
+              <div className="mt-1 text-2xl font-bold">{activeRun.pass_rate_pct}%</div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">Ejecutadas</div>
+              <div className="mt-1 text-2xl font-bold">{activeRun.executed_count} / {activeRun.total_tests}</div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">Fallidas</div>
+              <div className="mt-1 text-2xl font-bold text-rose-600">{activeRun.failed_count}</div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">No ejec. / Bloq.</div>
+              <div className="mt-1 text-2xl font-bold text-amber-600">{activeRun.not_run_count}</div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">Cobertura</div>
+              <div className="mt-1 text-2xl font-bold">{activeRun.coverage_pct}%</div>
+            </Card>
+          </div>
+
+          {/* Radar + Bar chart */}
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Gráfico Radar por Criterio</CardTitle>
+                <CardDescription>Porcentaje alcanzado respecto al peso oficial de cada criterio.</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <RadarChart criteria={activeRun.criteria} lang={lang} />
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Puntuación Obtenida vs Máxima</CardTitle>
+                <CardDescription>Haz clic en un criterio para ver sus subpruebas y recomendaciones.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-2.5">
+                {activeRun.criteria.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setActiveCriterionId(c.id)}
+                    className={`w-full rounded-lg border p-2.5 text-left transition-colors ${
+                      activeCriterion?.id === c.id ? "border-primary bg-accent/50" : "hover:bg-muted/50"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs font-medium">
+                      <span>{lang === "es" ? c.name_es : c.name_en}</span>
+                      <span className="font-mono">{c.score} / {c.weight} ({c.pct}%)</span>
+                    </div>
+                    <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-muted">
+                      <div className="h-full bg-primary transition-all" style={{ width: `${Math.min(100, c.pct)}%` }} />
+                    </div>
+                  </button>
+                ))}
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* Criterion Detail + History */}
+          <div className="grid gap-4 lg:grid-cols-3">
+            {activeCriterion && (
+              <Card className="lg:col-span-2">
+                <CardHeader>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <CardTitle className="text-base">
+                      {lang === "es" ? activeCriterion.name_es : activeCriterion.name_en} ({activeCriterion.score} / {activeCriterion.weight} pts)
+                    </CardTitle>
+                    {statusBadge(activeCriterion.status)}
+                  </div>
+                  <CardDescription>{lang === "es" ? activeCriterion.description_es : activeCriterion.description_en}</CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  {criterionTests.map((t) => (
+                    <div key={t.test_id} className="rounded-lg border p-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold">{t.name}</span>
+                        <div className="flex items-center gap-1.5">
+                          {t.subjective_rubric && <Badge variant="outline">Rúbrica explícita</Badge>}
+                          {statusBadge(t.status)}
+                          <span className="font-mono">{t.score}/{t.max_score}</span>
+                        </div>
+                      </div>
+                      <p className="mt-1 text-muted-foreground">{t.description}</p>
+                      <div className="mt-1.5 grid gap-1 sm:grid-cols-2">
+                        <div><strong>Esperado:</strong> {t.expected}</div>
+                        <div><strong>Obtenido:</strong> {t.obtained}</div>
+                      </div>
+                      <div className="mt-1 text-[11px] text-muted-foreground"><strong>Evidencia:</strong> {t.evidence}</div>
+                    </div>
+                  ))}
+                  {(activeCriterion.not_run_count > 0 || activeCriterion.failed_count > 0) && (
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
+                      <strong>Recomendación:</strong>{" "}
+                      {activeCriterion.not_run_count > 0
+                        ? "Ejecuta una auditoría real (con API key activa, sin --dry-run) para medir telemetría de tokens, costos y tiempos reales en outputs/run_stats.json."
+                        : "Revisa las subpruebas fallidas arriba y corrige el módulo correspondiente antes de re-evaluar."}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            )}
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Historial y Evolución</CardTitle>
+                <CardDescription>Persiste en outputs/.db/eval_history.json</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <TrendChart runs={runs} />
+                <div className="max-h-64 space-y-1.5 overflow-y-auto">
+                  {runs.map((r) => (
+                    <button
+                      key={r.eval_id}
+                      type="button"
+                      onClick={() => setSelectedId(r.eval_id)}
+                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-2 text-left text-xs ${
+                        r.eval_id === activeRun.eval_id ? "border-primary bg-accent/50" : "hover:bg-muted/50"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold">{r.eval_id}</div>
+                        <div className="text-[11px] text-muted-foreground">{r.completeness} · {r.created_at_iso}</div>
+                      </div>
+                      <span className="ml-2 font-mono font-bold">{r.total_score}</span>
+                    </button>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* Full Tests Table */}
+          <Card>
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+              <div>
+                <CardTitle className="text-base">Panel completo de pruebas ({filteredTests.length})</CardTitle>
+                <CardDescription>Última ejecución: {activeRun.created_at_iso} ({activeRun.duration_seconds}s)</CardDescription>
+              </div>
+              <div className="flex flex-wrap gap-2 no-print">
+                <Select value={critFilter} onValueChange={setCritFilter}>
+                  <SelectTrigger className="h-8 w-44 text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="ALL">Todos los criterios</SelectItem>
+                    {activeRun.criteria.map((c) => (
+                      <SelectItem key={c.id} value={c.id}>{lang === "es" ? c.name_es : c.name_en}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Select value={statusFilter} onValueChange={setStatusFilter}>
+                  <SelectTrigger className="h-8 w-36 text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="ALL">Todos los estados</SelectItem>
+                    <SelectItem value="PASS">PASS</SelectItem>
+                    <SelectItem value="PARTIAL">PARTIAL</SelectItem>
+                    <SelectItem value="FAIL">FAIL</SelectItem>
+                    <SelectItem value="NOT_RUN">NOT_RUN</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </CardHeader>
+            <CardContent className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b bg-muted/40">
+                  <tr>
+                    <th className="px-3 py-2 font-semibold">Prueba</th>
+                    <th className="px-3 py-2 font-semibold">Criterio</th>
+                    <th className="px-3 py-2 font-semibold">Resultado</th>
+                    <th className="px-3 py-2 font-semibold">Puntuación</th>
+                    <th className="px-3 py-2 font-semibold">Duración</th>
+                    <th className="px-3 py-2 font-semibold">Evidencia</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {filteredTests.map((t) => (
+                    <tr key={t.test_id} className="hover:bg-muted/30">
+                      <td className="px-3 py-2 font-medium">
+                        <div className="flex items-center gap-1.5">
+                          {t.status === "PASS" ? <CheckCircle2 className="size-3.5 text-emerald-600 shrink-0" /> :
+                           t.status === "FAIL" ? <XCircle className="size-3.5 text-rose-600 shrink-0" /> :
+                           t.status === "PARTIAL" ? <AlertTriangle className="size-3.5 text-amber-600 shrink-0" /> :
+                           <Activity className="size-3.5 text-muted-foreground shrink-0" />}
+                          <span>{t.name}</span>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 text-muted-foreground">{t.criterion_id}</td>
+                      <td className="px-3 py-2">{statusBadge(t.status)}</td>
+                      <td className="px-3 py-2 font-mono">{t.score} / {t.max_score}</td>
+                      <td className="px-3 py-2 font-mono">{t.duration_ms} ms</td>
+                      <td className="max-w-xs truncate px-3 py-2 text-muted-foreground" title={`${t.obtained} | ${t.evidence}`}>
+                        {t.obtained}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="mt-3 flex items-center gap-2 text-[11px] text-muted-foreground">
+                <ShieldCheck className="size-3.5 text-primary" />
+                <span>NOT_RUN y BLOCKED reciben 0 puntos. Las pruebas marcadas como Rúbrica explícita evalúan estructura y legibilidad documentada.</span>
+              </div>
+            </CardContent>
+          </Card>
+        </>
+      )}
+    </div>
+  );
+}
+

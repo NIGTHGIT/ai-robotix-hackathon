@@ -39,6 +39,7 @@ ALLOWED_EXTS = {
 ALLOWED_NAMES = {"DESCRIPTION", "LICENSE", "README"}
 
 sys.path.insert(0, str(PROJECT_DIR / "src"))
+from eval_center import get_eval_run, list_eval_runs, render_eval_markdown, run_evaluation_suite
 from indexer import discover_paper_dirs
 from main import _load_dotenv, run_pipeline
 from reviewer import resolve_provider
@@ -719,6 +720,31 @@ def make_handler(out_dir: Path):
                         self._send_bytes(asset_file.read_bytes(), ctype or "application/octet-stream")
                         return
 
+            if req_path == "/api/eval/history":
+                self._send_json({"runs": list_eval_runs(out_dir)})
+                return
+
+            if req_path.startswith("/api/eval/export/"):
+                target_name = req_path[len("/api/eval/export/") :].strip("/")
+                if "." in target_name:
+                    eid, ext = target_name.rsplit(".", 1)
+                    rec = get_eval_run(out_dir, eid)
+                    if rec is not None and ext in ("json", "md"):
+                        if ext == "json":
+                            body_bytes = json.dumps(rec, ensure_ascii=False, indent=2).encode("utf-8")
+                            ctype = "application/json; charset=utf-8"
+                        else:
+                            body_bytes = render_eval_markdown(rec).encode("utf-8")
+                            ctype = "text/markdown; charset=utf-8"
+                        self._send_bytes(
+                            body_bytes,
+                            ctype,
+                            extra_headers={"Content-Disposition": f'attachment; filename="{eid}.{ext}"'},
+                        )
+                        return
+                self._send_json({"error": "Evaluation export not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+
             if req_path == "/api/status":
                 with RUN_STATE_LOCK:
                     snapshot = dict(RUN_STATE)
@@ -1048,6 +1074,19 @@ def make_handler(out_dir: Path):
                 shutil.rmtree(target, ignore_errors=True)
                 _sync_history_db(out_dir)
                 self._send_json({"ok": True, "deleted": run_id})
+                return
+
+            if req_path == "/api/eval/run":
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except json.JSONDecodeError:
+                    payload = {}
+                target_speed = float(payload.get("target_speed_s") or 5.0)
+                try:
+                    rec = run_evaluation_suite(out_dir=out_dir, target_speed_s=target_speed)
+                    self._send_json({"ok": True, "evaluation": rec})
+                except Exception as exc:
+                    self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
 
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)

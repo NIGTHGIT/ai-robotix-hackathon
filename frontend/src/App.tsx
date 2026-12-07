@@ -16,16 +16,40 @@ import { CollectionView } from "@/views/CollectionView";
 import { DossierView } from "@/views/DossierView";
 import { SummaryView } from "@/views/SummaryView";
 import { MetricsView } from "@/views/MetricsView";
+import { EvaluationCenterView } from "@/views/EvaluationCenterView";
 
 type DashState = "loading" | "error" | "ready";
 
+interface ParsedHash {
+  route: string;
+  paperId: string | null;
+  runParam: string | null;
+}
+
+/** Parses `#/route/param?run=...` without relying on the browser URL object. */
+function parseHash(rawHash: string): ParsedHash {
+  const raw = (rawHash || "#/upload").replace(/^#\/?/, "");
+  const [pathPart, queryPart = ""] = raw.split("?");
+  const segments = pathPart.split("/").filter(Boolean);
+  const route = segments[0] || "upload";
+  const paperId = route === "paper" && segments[1] ? decodeURIComponent(segments.slice(1).join("/")) : null;
+  const params = new URLSearchParams(queryPart);
+  return {
+    route: route === "inicio" ? "upload" : route,
+    paperId,
+    runParam: params.get("run"),
+  };
+}
+
 export function App() {
-  const [hash, setHash] = useState(() => location.hash || "#/upload");
+  const initialHash = location.hash || "#/upload";
+  const [hash, setHash] = useState(initialHash);
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem("pa_lang") as Lang) || "es");
   const [theme, setTheme] = useState<"light" | "dark">(
     () => (localStorage.getItem("pa_theme") as "light" | "dark") || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
   );
-  const [activeRunId, setActiveRunId] = useState<string>("current");
+  const [activeRunId, setActiveRunId] = useState<string>(() => parseHash(initialHash).runParam || "current");
+
   const [dashboardCache, setDashboardCache] = useState<Record<string, DashboardData>>({});
   const [historyRuns, setHistoryRuns] = useState<HistoryRun[]>([]);
   const [dashState, setDashState] = useState<DashState>("loading");
@@ -45,6 +69,12 @@ export function App() {
   }, []);
 
   const runQuery = useCallback((rid: string = activeRunId) => (rid && rid !== "current" ? `?run=${encodeURIComponent(rid)}` : ""), [activeRunId]);
+
+  /** Keeps every result route tied to the audit the user is looking at. */
+  const withRun = useCallback(
+    (path: string, rid: string = activeRunId) => (rid && rid !== "current" ? `${path}?run=${encodeURIComponent(rid)}` : path),
+    [activeRunId],
+  );
 
   const fetchDashboardPayload = useCallback(async (rid: string): Promise<DashboardData> => {
     const q = rid && rid !== "current" ? `?run=${encodeURIComponent(rid)}` : "";
@@ -118,7 +148,10 @@ export function App() {
 
   useEffect(() => {
     const onHash = () => {
-      setHash(location.hash || "#/upload");
+      const next = location.hash || "#/upload";
+      const parsed = parseHash(next);
+      setHash(next);
+      setActiveRunId(parsed.runParam || "current");
       setInspector((s) => ({ ...s, open: false }));
       window.scrollTo({ top: 0 });
     };
@@ -149,7 +182,7 @@ export function App() {
     if (!dashboardCache[activeRunId]) {
       void refreshDashboard(true, activeRunId);
     }
-    location.hash = `#/paper/${encodeURIComponent(paperId)}`;
+    location.hash = withRun(`#/paper/${encodeURIComponent(paperId)}`);
   };
 
   const selectHistoryRun = async (rid: string) => {
@@ -158,10 +191,13 @@ export function App() {
       targetDash = await refreshDashboard(true, rid);
     }
     setActiveRunId(rid);
+    const parsed = parseHash(hash);
     if (targetDash && targetDash.papers.length === 1) {
-      location.hash = `#/paper/${encodeURIComponent(targetDash.papers[0].paper_id)}`;
-    } else if (hash === "#/upload" || hash === "#/run") {
-      location.hash = "#/collection";
+      location.hash = withRun(`#/paper/${encodeURIComponent(targetDash.papers[0].paper_id)}`, rid);
+    } else if (["collection", "summary", "metrics"].includes(parsed.route)) {
+      location.hash = withRun(`#/${parsed.route}`, rid);
+    } else {
+      location.hash = withRun("#/collection", rid);
     }
   };
 
@@ -176,7 +212,13 @@ export function App() {
       delete next[rid];
       return next;
     });
-    if (activeRunId === rid) setActiveRunId("current");
+    if (activeRunId === rid) {
+      setActiveRunId("current");
+      const parsed = parseHash(location.hash);
+      if (parsed.runParam === rid) {
+        location.hash = parsed.route === "paper" ? "#/collection" : `#/${parsed.route}`;
+      }
+    }
     await fetchHistory();
   };
 
@@ -202,9 +244,9 @@ export function App() {
     }
   };
 
-  const rawRoute = hash.replace("#/", "").split("/")[0] || "upload";
-  const activeRoute = hash.startsWith("#/paper/") ? "collection" : rawRoute === "inicio" ? "upload" : rawRoute;
-  const paperId = hash.startsWith("#/paper/") ? decodeURIComponent(hash.slice("#/paper/".length)) : null;
+  const parsedHash = parseHash(hash);
+  const activeRoute = parsedHash.paperId ? "collection" : parsedHash.route;
+  const paperId = parsedHash.paperId;
   const activePaper = paperId ? (data?.papers || []).find((p) => p.paper_id === paperId) : null;
   const activePaperStat = paperId ? data?.metrics?.per_paper?.[paperId] : undefined;
 
@@ -216,8 +258,11 @@ export function App() {
   }, [hash, activeRoute, activePaper, t]);
 
   const renderView = () => {
+    if (activeRoute === "eval") {
+      return <EvaluationCenterView lang={lang} onToast={showToast} />;
+    }
     if (activeRoute === "run") {
-      return <RunView t={t} onOpenPaper={openPaper} onFinished={async () => { await refreshDashboard(true, "current"); await fetchHistory(); }} />;
+      return <RunView t={t} onOpenPaper={openPaper} onFinished={async () => { await refreshDashboard(true, "current"); await fetchHistory(); }} runId={activeRunId} dashboard={data} />;
     }
     if (activeRoute === "upload") {
       return <UploadView hasApiKey={data ? data.has_api_key : true} t={t} onStartRun={startRun} onToast={showToast} />;
@@ -269,7 +314,7 @@ export function App() {
         <DossierView
           paper={activePaper}
           t={t}
-          onBack={() => { location.hash = "#/collection"; }}
+          onBack={() => { location.hash = withRun("#/collection"); }}
           onInspect={async (citations, idx) => {
             await ensureChunks(paperId);
             setInspector({ open: true, paperId, citations, idx });
