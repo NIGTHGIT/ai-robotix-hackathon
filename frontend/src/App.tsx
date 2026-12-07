@@ -186,6 +186,12 @@ export function App() {
   }, [hash, activeRoute, activePaper, t]);
 
   const renderView = () => {
+    if (activeRoute === "run") {
+      return <RunView t={t} onOpenPaper={openPaper} onFinished={async () => { await refreshDashboard(true, "current"); await fetchHistory(); }} />;
+    }
+    if (activeRoute === "upload") {
+      return <UploadView hasApiKey={Boolean(data?.has_api_key)} t={t} onStartRun={startRun} onToast={showToast} />;
+    }
     if (dashState === "error" && !data) {
       return (
         <Alert variant="destructive">
@@ -210,12 +216,6 @@ export function App() {
           <Skeleton className="h-72 rounded-xl" />
         </div>
       );
-    }
-    if (activeRoute === "upload") {
-      return <UploadView hasApiKey={data.has_api_key} t={t} onStartRun={startRun} onToast={showToast} />;
-    }
-    if (activeRoute === "run") {
-      return <RunView t={t} onOpenPaper={openPaper} onFinished={async () => { await refreshDashboard(true, "current"); await fetchHistory(); }} />;
     }
     if (activeRoute === "summary") {
       return <SummaryView data={data} t={t} onOpenPaper={openPaper} />;
