@@ -346,6 +346,16 @@
     }
   }
 
+  function runSubnav(active) {
+    return `
+      <div class="no-print" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;">
+        <a class="pill ${active === "coleccion" ? "active" : ""}" href="#/coleccion" style="text-decoration:none;">${esc(t("nav_collection"))}</a>
+        <a class="pill ${active === "resumen" ? "active" : ""}" href="#/resumen" style="text-decoration:none;">${esc(t("nav_summary"))}</a>
+        <a class="pill ${active === "metricas" ? "active" : ""}" href="#/metricas" style="text-decoration:none;">${esc(t("nav_metrics"))}</a>
+      </div>
+    `;
+  }
+
   function setActiveNav(key) {
     document.querySelectorAll(".nav-link").forEach((a) => {
       a.classList.toggle("active", a.getAttribute("data-route") === key);
@@ -713,6 +723,7 @@
     });
 
     document.getElementById("app").innerHTML = `
+      ${runSubnav("coleccion")}
       <p style="font-family:var(--font-serif);font-style:italic;color:var(--muted);margin:0 0 14px;">“${esc(t("tagline"))}”</p>
       <div class="kpi-grid">
         <div class="card"><div class="kpi-label">${esc(t("kpi_papers"))}</div><div class="kpi-value">${papers.length}</div></div>
@@ -1028,6 +1039,7 @@
     const papers = data.papers || [];
 
     document.getElementById("app").innerHTML = `
+      ${runSubnav("resumen")}
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:16px;">
         <h1 class="editorial" style="margin:0;">${esc(t("nav_summary"))}</h1>
         <div style="display:flex;gap:8px;">
@@ -1083,6 +1095,7 @@
     const stats = m.grounding_stats || {};
 
     document.getElementById("app").innerHTML = `
+      ${runSubnav("metricas")}
       <div class="kpi-grid">
         <div class="card"><div class="kpi-label">Modelo</div><div class="kpi-value" style="font-size:1rem;">${esc(m.model || m.mode || "-")}</div></div>
         <div class="card"><div class="kpi-label">Proveedor</div><div class="kpi-value" style="font-size:1rem;">${esc(m.provider || "Offline")}</div></div>
@@ -1114,7 +1127,7 @@
   function route() {
     clearInterval(STATE.statusTimer);
     closeInspector();
-    const h = location.hash || "#/coleccion";
+    const h = location.hash || "#/inicio";
     if (h === "#/inicio" || h === "#/upload") renderInicio();
     else if (h === "#/ejecucion" || h === "#/run") renderEjecucion();
     else if (h === "#/resumen" || h === "#/summary") renderResumen();
