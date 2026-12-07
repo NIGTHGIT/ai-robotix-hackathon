@@ -231,18 +231,36 @@ def run_pipeline(
     dossiers: list[ReviewDossier] = []
     grounding_stats: dict[str, dict[str, float]] = {}
     per_paper_seconds: dict[str, float] = {}
+    per_paper: dict[str, dict[str, object]] = {}
     total_in_tokens = 0
     total_out_tokens = 0
     total_cost = 0.0
     cache_hits = 0
+    fallback_any = False
 
     for dossier, stats, p_sec, usage in results:
         dossiers.append(dossier)
         grounding_stats[dossier.paper_id] = stats
         per_paper_seconds[dossier.paper_id] = p_sec
-        total_in_tokens += int(usage["input_tokens"])
-        total_out_tokens += int(usage["output_tokens"])
-        total_cost += float(usage["cost_usd"])
+        p_in = int(usage["input_tokens"])
+        p_out = int(usage["output_tokens"])
+        p_cost = float(usage["cost_usd"])
+        p_fb = bool(usage.get("fallback_used", False))
+        fallback_any = fallback_any or p_fb
+        per_paper[dossier.paper_id] = {
+            "elapsed_seconds": p_sec,
+            "input_tokens": p_in,
+            "output_tokens": p_out,
+            "cost_usd": p_cost,
+            "model": usage.get("model_used", model_name),
+            "fallback_used": p_fb,
+            "verified_citations": int(stats.get("verified_citations", 0)),
+            "total_citations": int(stats.get("total_citations", 0)),
+            "grounding_rate": stats.get("grounding_rate", 1.0),
+        }
+        total_in_tokens += p_in
+        total_out_tokens += p_out
+        total_cost += p_cost
         cache_hits += int(usage.get("cached", 0))
 
     summary = build_collection_summary(collection_dir.name, dossiers)
@@ -264,10 +282,13 @@ def run_pipeline(
         "mode": "dry-run" if use_dry_run else f"gemini:{model_name}",
         "provider": "Google Gemini" if not use_dry_run else None,
         "model": model_name if not use_dry_run else None,
+        "fallback_used": fallback_any,
         "papers_count": len(dossiers),
         "cache_hits": cache_hits,
         "elapsed_seconds": elapsed,
+        "sum_paper_seconds": round(sum(per_paper_seconds.values()), 3),
         "per_paper_seconds": per_paper_seconds,
+        "per_paper": per_paper,
         "input_tokens": total_in_tokens,
         "output_tokens": total_out_tokens,
         "cost_usd": round(total_cost, 6),
@@ -279,6 +300,44 @@ def run_pipeline(
     return run_meta
 
 
+def write_bench_report(meta: dict[str, object], dest_path: Path) -> None:
+    """Write measured per-paper benchmark table, averages, and totals to RUN_DETAILS.md."""
+    from datetime import datetime, timezone
+
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    per_paper: dict[str, dict[str, object]] = meta.get("per_paper", {})  # type: ignore[assignment]
+    n = max(len(per_paper), 1)
+    lines = [
+        f"# Run details (measured {now_str})",
+        "",
+        f"- **Mode / Model**: `{meta.get('mode')}` (fallback used: `{meta.get('fallback_used')}`)",
+        f"- **Provider**: {meta.get('provider') or 'Offline'}",
+        "- **Pricing assumption (estimated USD)**: `$0.075 / 1M` input tokens, `$0.30 / 1M` output tokens (Gemini Flash-Lite)",
+        f"- **Wall-clock collection time (measured)**: **{meta.get('elapsed_seconds')} s**",
+        f"- **Sum of per-paper times (measured)**: **{meta.get('sum_paper_seconds')} s**",
+        "",
+        "| Paper | Time (s) [measured] | Input tokens [measured] | Output tokens [measured] | Cost USD [estimated] | Model | Verified / Total citations [measured] |",
+        "| :--- | :---: | :---: | :---: | :---: | :--- | :---: |",
+    ]
+    for pid, row in per_paper.items():
+        lines.append(
+            f"| `{pid}` | {row['elapsed_seconds']} | {row['input_tokens']} | {row['output_tokens']} | "
+            f"${row['cost_usd']:.6f} | `{row['model']}` | {row['verified_citations']}/{row['total_citations']} |"
+        )
+    avg_sec = round(float(meta.get("sum_paper_seconds", 0.0)) / n, 2)
+    avg_in = round(int(meta.get("input_tokens", 0)) / n, 1)
+    avg_out = round(int(meta.get("output_tokens", 0)) / n, 1)
+    avg_cost = float(meta.get("cost_usd", 0.0)) / n
+    tot_ver = sum(int(r["verified_citations"]) for r in per_paper.values())
+    tot_cit = sum(int(r["total_citations"]) for r in per_paper.values())
+    lines.append(f"| **Average** | **{avg_sec}** | **{avg_in}** | **{avg_out}** | **${avg_cost:.6f}** | — | — |")
+    lines.append(
+        f"| **Total** | **{meta.get('elapsed_seconds')} (wall)** | **{meta.get('input_tokens')}** | "
+        f"**{meta.get('output_tokens')}** | **${float(meta.get('cost_usd', 0.0)):.6f}** | — | **{tot_ver}/{tot_cit}** |"
+    )
+    dest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main() -> None:
     _load_dotenv()
     default_model = os.environ.get("PAPERAUDIT_MODEL") or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -288,6 +347,7 @@ def main() -> None:
     parser.add_argument("--model", type=str, default=default_model, help="Gemini model")
     parser.add_argument("--dry-run", action="store_true", help="Run offline without LLM API calls")
     parser.add_argument("--use-cache", action="store_true", help="Enable disk hash cache")
+    parser.add_argument("--bench", action="store_true", help="Sequential no-cache benchmark and update RUN_DETAILS.md")
     args = parser.parse_args()
 
     if not args.dry_run and not os.environ.get("GEMINI_API_KEY"):
@@ -299,8 +359,11 @@ def main() -> None:
         args.out,
         model_name=args.model,
         dry_run=args.dry_run,
-        use_cache=args.use_cache,
+        use_cache=False if args.bench else args.use_cache,
+        max_concurrency=1 if args.bench else None,
     )
+    if args.bench:
+        write_bench_report(meta, Path(__file__).resolve().parent.parent / "RUN_DETAILS.md")
     print(json.dumps(meta, indent=2))
 
 

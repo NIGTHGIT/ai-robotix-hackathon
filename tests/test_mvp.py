@@ -120,6 +120,7 @@ def test_meigs_golden_checks_and_citations(tmp_path: Path) -> None:
             target.symlink_to(original)
     meta = run_pipeline(collection, tmp_path / "outputs", dry_run=True)
     assert meta["papers_count"] == 1
+    assert "01_Meigs_2008_Type_2_Diabetes" in meta["per_paper"]
     paper_out = tmp_path / "outputs" / "01_Meigs_2008_Type_2_Diabetes"
     assert (paper_out / "report.md").is_file()
     assert (paper_out / "report.json").is_file()
@@ -240,6 +241,9 @@ def test_synthetic_end_to_end_pdf_csv_code(tmp_path: Path) -> None:
     out = tmp_path / "outputs"
     meta = run_pipeline(col, out, dry_run=True)
     assert meta["papers_count"] == 1
+    assert "Synthetic_ML_Paper" in meta["per_paper"]
+    assert "input_tokens" in meta["per_paper"]["Synthetic_ML_Paper"]
+    assert "verified_citations" in meta["per_paper"]["Synthetic_ML_Paper"]
     assert (out / "Synthetic_ML_Paper" / "report.md").is_file()
     assert (out / "collection_summary.md").is_file()
     assert (out / "run_stats.json").is_file()
