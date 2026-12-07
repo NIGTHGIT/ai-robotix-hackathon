@@ -137,6 +137,173 @@ _CATEGORY_ALIASES: dict[str, str] = {
     "unknown": "insufficient_info",
 }
 
+_VERIFICATION_CATEGORY_ALIASES: dict[str, str] = {
+    "structural": "structural",
+    "structure": "structural",
+    "integrity": "structural",
+    "data_structure": "structural",
+    "quantitative": "quantitative",
+    "quant": "quantitative",
+    "numeric": "quantitative",
+    "numerical": "quantitative",
+    "methodological": "methodological",
+    "methodology": "methodological",
+    "methods": "methodological",
+    "computational": "computational",
+    "computation": "computational",
+    "code": "computational",
+    "reproduction": "computational",
+}
+
+_VERIFICATION_STATUS_ALIASES: dict[str, str] = {
+    "execution_error": "execution_error",
+    "error": "execution_error",
+    "failed_to_run": "execution_error",
+    "timeout": "execution_error",
+    "satisfactory": "satisfactory",
+    "pass": "satisfactory",
+    "passed": "satisfactory",
+    "verified": "satisfactory",
+    "ok": "satisfactory",
+    "success": "satisfactory",
+    "discrepancy": "discrepancy",
+    "fail": "discrepancy",
+    "failed": "discrepancy",
+    "problem": "discrepancy",
+    "mismatch": "discrepancy",
+    "inconclusive": "inconclusive",
+    "check": "inconclusive",
+    "uncertain": "inconclusive",
+    "unresolved": "inconclusive",
+    "not_performed": "not_performed",
+    "unassessed": "not_performed",
+    "unassessed_check": "not_performed",
+    "not_run": "not_performed",
+    "skipped": "not_performed",
+    "missing": "not_performed",
+}
+
+_FINDING_TYPE_ALIASES: dict[str, str] = {
+    "confirmed_error": "confirmed_error",
+    "confirmed_arithmetic_error": "confirmed_error",
+    "error": "confirmed_error",
+    "confirmed_contradiction": "confirmed_contradiction",
+    "contradiction": "confirmed_contradiction",
+    "apparent_discrepancy": "apparent_discrepancy",
+    "discrepancy": "apparent_discrepancy",
+    "methodological_limitation": "methodological_limitation",
+    "methodological": "methodological_limitation",
+    "limitation": "methodological_limitation",
+    "missing_information": "missing_information",
+    "missing_info": "missing_information",
+    "not_reproducible": "not_reproducible",
+    "non_reproducible": "not_reproducible",
+    "unreproducible": "not_reproducible",
+    "insufficient_evidence": "insufficient_evidence",
+    "cannot_be_assessed": "insufficient_evidence",
+    "insufficient": "insufficient_evidence",
+}
+
+_COMPARABILITY_ALIASES: dict[str, str] = {
+    "not_equivalent": "not_equivalent",
+    "not_equivalent_metric": "not_equivalent",
+    "different_metric": "not_equivalent",
+    "incomparable": "not_equivalent",
+    "different": "not_equivalent",
+    "not_applicable": "not_applicable",
+    "not_relevant": "not_applicable",
+    "na": "not_applicable",
+    "equivalent": "equivalent",
+    "comparable": "equivalent",
+    "same": "equivalent",
+    "uncertain": "uncertain",
+    "unknown": "uncertain",
+    "not_established": "uncertain",
+    "unverified": "uncertain",
+}
+
+_METRIC_STATUS_ALIASES: dict[str, str] = {
+    "consistent": "consistent",
+    "verified": "consistent",
+    "match": "consistent",
+    "matches": "consistent",
+    "not_comparable": "not_comparable",
+    "incomparable": "not_comparable",
+    "discrepancy": "discrepancy",
+    "mismatch": "discrepancy",
+    "different": "discrepancy",
+    "inconclusive": "inconclusive",
+    "uncertain": "inconclusive",
+    "unknown": "inconclusive",
+}
+
+_SAMPLE_ASSESSMENT_ALIASES: dict[str, str] = {
+    "confirmed_contradiction": "confirmed_contradiction",
+    "contradiction": "confirmed_contradiction",
+    "different_populations": "different_populations",
+    "different_population": "different_populations",
+    "subcohort": "different_populations",
+    "subcohorts": "different_populations",
+    "apparent_discrepancy": "apparent_discrepancy",
+    "discrepancy": "apparent_discrepancy",
+    "consistent": "consistent",
+    "explained": "consistent",
+    "insufficient_info": "insufficient_info",
+    "insufficient_information": "insufficient_info",
+    "insufficient_evidence": "insufficient_info",
+    "unknown": "insufficient_info",
+}
+
+_ECON_TYPE_ALIASES: dict[str, str] = {
+    "cost_effectiveness": "cost_effectiveness",
+    "cost_effectiveness_analysis": "cost_effectiveness",
+    "cost_effective": "cost_effectiveness",
+    "cea": "cost_effectiveness",
+    "cost_utility": "cost_utility",
+    "cost_utility_analysis": "cost_utility",
+    "cua": "cost_utility",
+    "qaly": "cost_utility",
+    "cost_benefit": "cost_benefit",
+    "cost_benefit_analysis": "cost_benefit",
+    "cba": "cost_benefit",
+    "cost_comparison": "cost_comparison",
+    "comparison_of_costs": "cost_comparison",
+    "intervention_cost": "intervention_cost",
+    "cost_estimate": "intervention_cost",
+    "price_estimate": "intervention_cost",
+    "not_an_economic_analysis": "not_an_economic_analysis",
+    "none": "not_an_economic_analysis",
+    "unclear": "unclear",
+}
+
+_ECON_ASSESSMENT_ALIASES: dict[str, str] = {
+    "not_supported": "not_supported",
+    "unsupported": "not_supported",
+    "not_demonstrated": "not_supported",
+    "supported": "supported",
+    "demonstrated": "supported",
+    "partially_supported": "partially_supported",
+    "partial": "partially_supported",
+    "cannot_be_assessed": "cannot_be_assessed",
+    "insufficient": "cannot_be_assessed",
+    "unknown": "cannot_be_assessed",
+}
+
+_RECOVERY_STATUS_ALIASES: dict[str, str] = {
+    "not_needed": "not_needed",
+    "not_required": "not_needed",
+    "evidence_found": "evidence_found",
+    "found": "evidence_found",
+    "recovered": "evidence_found",
+    "no_evidence": "no_evidence",
+    "not_found": "no_evidence",
+    "none": "no_evidence",
+    "insufficient_evidence": "insufficient_evidence",
+    "insufficient": "insufficient_evidence",
+    "not_searched": "not_searched",
+    "pending": "not_searched",
+}
+
 
 VerdictType = Literal[
     "Supported",
@@ -191,10 +358,358 @@ class Citation(BaseModel):
     line_start: int | None = None
     line_end: int | None = None
     why_relevant: str | None = None
+    normalized_quote: str | None = None
+    evidence_type: Literal["pdf_text", "tabular_data", "code", "supplement", "unknown"] | None = None
+    claim_relation: Literal["supports", "partially_supports", "contradicts", "irrelevant", "insufficient", "unlocated"] | None = None
+    validation_result: Literal[
+        "located_relevant",
+        "located_irrelevant",
+        "contradicts_claim",
+        "incomplete_quote",
+        "missing_citation",
+        "insufficient_evidence",
+    ] | None = None
     verified: bool = Field(
         default=False,
         description="True only if deterministic grounding check confirmed chunk_id and quote",
     )
+
+
+VerificationCategory = Literal["structural", "quantitative", "methodological", "computational"]
+VerificationStatus = Literal["satisfactory", "discrepancy", "inconclusive", "not_performed", "execution_error"]
+FindingType = Literal[
+    "confirmed_error",
+    "confirmed_contradiction",
+    "apparent_discrepancy",
+    "methodological_limitation",
+    "missing_information",
+    "not_reproducible",
+    "insufficient_evidence",
+]
+ComparabilityStatus = Literal["equivalent", "not_equivalent", "uncertain", "not_applicable"]
+MetricStatus = Literal["consistent", "discrepancy", "not_comparable", "inconclusive"]
+SampleAssessment = Literal[
+    "consistent",
+    "different_populations",
+    "apparent_discrepancy",
+    "confirmed_contradiction",
+    "insufficient_info",
+]
+EconomicAnalysisType = Literal[
+    "intervention_cost",
+    "cost_comparison",
+    "cost_benefit",
+    "cost_effectiveness",
+    "cost_utility",
+    "not_an_economic_analysis",
+    "unclear",
+]
+EconomicAssessment = Literal["supported", "partially_supported", "not_supported", "cannot_be_assessed"]
+RecoveryStatus = Literal["not_needed", "evidence_found", "no_evidence", "insufficient_evidence", "not_searched"]
+
+
+class MetricSpec(BaseModel):
+    """The dimensions that must match before two values can be called the same metric."""
+
+    metric_name: str = ""
+    value: str = ""
+    definition: str = ""
+    unit: str = ""
+    denominator: str = ""
+    population: str = ""
+    inclusion_criteria: str = ""
+    calculation_method: str = ""
+    aggregation_level: str = ""
+    confidence_interval: str = ""
+    source_location: str = ""
+
+
+class MetricComparison(BaseModel):
+    """Auditable comparison of a published metric against a recomputed or second published value."""
+
+    comparison_id: str = ""
+    published: MetricSpec = Field(default_factory=MetricSpec)
+    recomputed: MetricSpec = Field(default_factory=MetricSpec)
+    comparability: ComparabilityStatus = "uncertain"
+    comparability_reason: str = ""
+    differences: list[str] = Field(default_factory=list)
+    status: MetricStatus = "inconclusive"
+    explanation: str = ""
+    citations: list[Citation] = Field(default_factory=list)
+
+    @field_validator("comparability", mode="before")
+    @classmethod
+    def _normalize_comparability(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _COMPARABILITY_ALIASES,
+            ("equivalent", "not_equivalent", "uncertain", "not_applicable"),
+            default="uncertain",
+        )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _normalize_status(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _METRIC_STATUS_ALIASES,
+            ("consistent", "discrepancy", "not_comparable", "inconclusive"),
+            default="inconclusive",
+        )
+
+
+class VerificationRecord(BaseModel):
+    """One inspectable verification result, classified by verification family."""
+
+    check_id: str = ""
+    category: VerificationCategory = "quantitative"
+    status: VerificationStatus = "inconclusive"
+    description: str = ""
+    method: str = ""
+    source: str = ""
+    details: str = ""
+    metric_comparison_id: str | None = None
+    finding_type: FindingType | None = None
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _normalize_category(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _VERIFICATION_CATEGORY_ALIASES,
+            ("structural", "quantitative", "methodological", "computational"),
+            default="quantitative",
+        )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _normalize_status(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _VERIFICATION_STATUS_ALIASES,
+            ("satisfactory", "discrepancy", "inconclusive", "not_performed", "execution_error"),
+            default="inconclusive",
+        )
+
+    @field_validator("finding_type", mode="before")
+    @classmethod
+    def _normalize_finding_type(cls, value: object) -> object:
+        if value is None or value == "":
+            return None
+        return _coerce_choice(
+            value,
+            _FINDING_TYPE_ALIASES,
+            (
+                "confirmed_error",
+                "confirmed_contradiction",
+                "apparent_discrepancy",
+                "methodological_limitation",
+                "missing_information",
+                "not_reproducible",
+                "insufficient_evidence",
+            ),
+            default="insufficient_evidence",
+        )
+
+
+class VerificationSummary(BaseModel):
+    """Counts derived deterministically from the verification register."""
+
+    total: int = 0
+    executed: int = 0
+    satisfactory: int = 0
+    discrepancies: int = 0
+    inconclusive: int = 0
+    not_performed: int = 0
+    execution_errors: int = 0
+    by_category: dict[str, dict[str, int]] = Field(default_factory=dict)
+
+
+class VerificationRegister(BaseModel):
+    """Complete, individually inspectable verification ledger."""
+
+    records: list[VerificationRecord] = Field(default_factory=list)
+    summary: VerificationSummary = Field(default_factory=VerificationSummary)
+
+
+class SampleSizeInvestigation(BaseModel):
+    """Investigation of one reported sample size and the population/analysis it belongs to."""
+
+    investigation_id: str = ""
+    population: str = ""
+    sample_size: str = ""
+    location: str = ""
+    analysis_use: str = ""
+    exclusions: str = ""
+    subcohort: str = ""
+    assessment: SampleAssessment = "insufficient_info"
+    explanation: str = ""
+    citations: list[Citation] = Field(default_factory=list)
+
+    @field_validator("assessment", mode="before")
+    @classmethod
+    def _normalize_assessment(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _SAMPLE_ASSESSMENT_ALIASES,
+            (
+                "consistent",
+                "different_populations",
+                "apparent_discrepancy",
+                "confirmed_contradiction",
+                "insufficient_info",
+            ),
+            default="insufficient_info",
+        )
+
+
+class EconomicAnalysisItem(BaseModel):
+    """Economic claim classification; a price estimate is not a cost-effectiveness analysis."""
+
+    analysis_id: str = ""
+    claimed_type: EconomicAnalysisType = "unclear"
+    evidence_quote: str = ""
+    citations: list[Citation] = Field(default_factory=list)
+    components_present: list[str] = Field(default_factory=list)
+    assessment: EconomicAssessment = "cannot_be_assessed"
+    explanation: str = ""
+
+    @field_validator("claimed_type", mode="before")
+    @classmethod
+    def _normalize_claimed_type(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _ECON_TYPE_ALIASES,
+            (
+                "intervention_cost",
+                "cost_comparison",
+                "cost_benefit",
+                "cost_effectiveness",
+                "cost_utility",
+                "not_an_economic_analysis",
+                "unclear",
+            ),
+            default="unclear",
+        )
+
+    @field_validator("assessment", mode="before")
+    @classmethod
+    def _normalize_assessment(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _ECON_ASSESSMENT_ALIASES,
+            ("supported", "partially_supported", "not_supported", "cannot_be_assessed"),
+            default="cannot_be_assessed",
+        )
+
+
+class Finding(BaseModel):
+    """Classified finding. Methodological limitations are never presented as scientific errors."""
+
+    finding_id: str = ""
+    finding_type: FindingType = "insufficient_evidence"
+    statement: str = ""
+    evidence_source: str = ""
+    locations: list[str] = Field(default_factory=list)
+    citations: list[Citation] = Field(default_factory=list)
+    severity: Literal["high", "medium", "low"] = "medium"
+    confidence: ConfidenceType = "Medium"
+    explanation: str = ""
+    recommended_action: str = ""
+    origin: Literal["deterministic", "reviewer"] = "reviewer"
+
+    @field_validator("finding_type", mode="before")
+    @classmethod
+    def _normalize_finding_type(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _FINDING_TYPE_ALIASES,
+            (
+                "confirmed_error",
+                "confirmed_contradiction",
+                "apparent_discrepancy",
+                "methodological_limitation",
+                "missing_information",
+                "not_reproducible",
+                "insufficient_evidence",
+            ),
+            default="insufficient_evidence",
+        )
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _normalize_severity(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            {"high": "high", "medium": "medium", "moderate": "medium", "low": "low"},
+            ("high", "medium", "low"),
+            default="medium",
+        )
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _normalize_confidence(cls, value: object) -> object:
+        return _coerce_choice(value, _CONFIDENCE_ALIASES, ("High", "Medium", "Low"), default="Medium")
+
+
+class EvidenceRecovery(BaseModel):
+    """Audit trail for the second evidence search on an unresolved claim."""
+
+    claim_id: str = ""
+    claim_text: str = ""
+    outcome: RecoveryStatus = "not_searched"
+    searched_scope: list[str] = Field(default_factory=list)
+    candidate_citations: list[Citation] = Field(default_factory=list)
+    verdict_before: VerdictType = "Cannot be assessed"
+    verdict_after: VerdictType = "Cannot be assessed"
+    explanation: str = ""
+
+    @field_validator("outcome", mode="before")
+    @classmethod
+    def _normalize_outcome(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _RECOVERY_STATUS_ALIASES,
+            ("not_needed", "evidence_found", "no_evidence", "insufficient_evidence", "not_searched"),
+            default="not_searched",
+        )
+
+    @field_validator("verdict_before", "verdict_after", mode="before")
+    @classmethod
+    def _normalize_verdict(cls, value: object) -> object:
+        return _coerce_choice(value, _VERDICT_ALIASES, ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), default="Cannot be assessed")
+
+
+class ClaimRecoveryItem(BaseModel):
+    """LLM answer to a targeted evidence-recovery request for one unresolved claim."""
+
+    claim_id: str = ""
+    claim_number: int | None = None
+    verdict: VerdictType = "Cannot be assessed"
+    rationale: str = ""
+    citations: list[Citation] = Field(default_factory=list)
+    outcome: RecoveryStatus = "insufficient_evidence"
+
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def _normalize_verdict(cls, value: object) -> object:
+        return _coerce_choice(value, _VERDICT_ALIASES, ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), default="Cannot be assessed")
+
+    @field_validator("outcome", mode="before")
+    @classmethod
+    def _normalize_outcome(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _RECOVERY_STATUS_ALIASES,
+            ("not_needed", "evidence_found", "no_evidence", "insufficient_evidence", "not_searched"),
+            default="insufficient_evidence",
+        )
+
+
+class ClaimRecoveryOutput(BaseModel):
+    """Structured output of the targeted evidence-recovery pass."""
+
+    claims: list[ClaimRecoveryItem] = Field(default_factory=list)
 
 
 class SubClaimCheck(BaseModel):
@@ -222,11 +737,23 @@ class ClaimCheck(BaseModel):
     rationale: str
     subclaims: list[SubClaimCheck] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
+    recovery_status: RecoveryStatus = "not_needed"
+    recovery_note: str | None = None
 
     @field_validator("verdict", mode="before")
     @classmethod
     def _normalize_verdict(cls, value: object) -> object:
         return _coerce_choice(value, _VERDICT_ALIASES, ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), default="Cannot be assessed")
+
+    @field_validator("recovery_status", mode="before")
+    @classmethod
+    def _normalize_recovery_status(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _RECOVERY_STATUS_ALIASES,
+            ("not_needed", "evidence_found", "no_evidence", "insufficient_evidence", "not_searched"),
+            default="not_needed",
+        )
 
 
 class QuantitativeCheck(BaseModel):
@@ -240,11 +767,43 @@ class QuantitativeCheck(BaseModel):
     difference: str
     conclusion: str
     status: Literal["verified", "discrepancy", "not_reproducible"] = "verified"
+    category: VerificationCategory = "quantitative"
+    comparison_id: str | None = None
+    metric_definition: str = ""
+    unit: str = ""
+    denominator: str = ""
+    population: str = ""
+    inclusion_criteria: str = ""
+    calculation_method: str = ""
+    aggregation_level: str = ""
+    confidence_interval: str = ""
+    comparability: ComparabilityStatus = "uncertain"
+    comparability_reason: str = ""
 
     @field_validator("status", mode="before")
     @classmethod
     def _normalize_status(cls, value: object) -> object:
         return _coerce_choice(value, _QUANT_STATUS_ALIASES, ("verified", "discrepancy", "not_reproducible"), default="not_reproducible")
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _normalize_category(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _VERIFICATION_CATEGORY_ALIASES,
+            ("structural", "quantitative", "methodological", "computational"),
+            default="quantitative",
+        )
+
+    @field_validator("comparability", mode="before")
+    @classmethod
+    def _normalize_comparability(cls, value: object) -> object:
+        return _coerce_choice(
+            value,
+            _COMPARABILITY_ALIASES,
+            ("equivalent", "not_equivalent", "uncertain", "not_applicable"),
+            default="uncertain",
+        )
 
 
 class DataCodeCheck(BaseModel):
@@ -326,6 +885,12 @@ class ReviewDossier(BaseModel):
     weaknesses: list[str] = Field(default_factory=list)
     audit_limitations: list[str] = Field(default_factory=list)
     audit_status: Literal["complete", "contingency"] = "complete"
+    verification_register: VerificationRegister = Field(default_factory=VerificationRegister)
+    metric_comparisons: list[MetricComparison] = Field(default_factory=list)
+    sample_size_investigations: list[SampleSizeInvestigation] = Field(default_factory=list)
+    economic_analysis: list[EconomicAnalysisItem] = Field(default_factory=list)
+    findings: list[Finding] = Field(default_factory=list)
+    evidence_recovery: list[EvidenceRecovery] = Field(default_factory=list)
 
     @field_validator("recommendation", mode="before")
     @classmethod
@@ -365,4 +930,8 @@ class CollectionSummary(BaseModel):
     shared_data_studies: list[str] = Field(default_factory=list)
     further_evidence_needed: list[str] = Field(default_factory=list)
     overall_notes: str = ""
+    comparability_notes: list[str] = Field(default_factory=list)
+    verification_overview: dict[str, int] = Field(default_factory=dict)
+    finding_overview: dict[str, int] = Field(default_factory=dict)
+    economic_analysis_notes: list[str] = Field(default_factory=list)
 

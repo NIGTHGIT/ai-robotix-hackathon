@@ -33,6 +33,31 @@ export interface EvalSubtest {
   evidence: string;
   duration_ms: number;
   subjective_rubric?: boolean;
+  test_nature?: "scientific_capability" | "structural_check";
+}
+
+export interface BenchmarkIntegrity {
+  version: string;
+  date: string;
+  duration_ms: number;
+  documents_evaluated: number;
+  unseen_pct: number;
+  disciplines: string[];
+  reference_claims_count: number;
+  manually_verified_citations: number;
+  adversarial_total: number;
+  adversarial_passed: number;
+  adversarial_cases: { case: string; passed: boolean; verdict: string }[];
+  metrics: {
+    precision: number;
+    recall: number;
+    f1_score: number;
+    verdict_accuracy: number;
+    citation_accuracy: number;
+    page_accuracy: number;
+    abstention_accuracy: number;
+    confusion: { tp: number; fp: number; tn: number; fn: number };
+  };
 }
 
 export interface EvalCriterion {
@@ -72,6 +97,7 @@ export interface EvalRunRecord {
   not_run_count: number;
   criteria: EvalCriterion[];
   tests: EvalSubtest[];
+  benchmark_integrity?: BenchmarkIntegrity;
 }
 
 interface Props {
@@ -475,6 +501,79 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
               </CardContent>
             </Card>
           </div>
+
+          {/* Benchmark Integrity */}
+          {activeRun.benchmark_integrity && (
+            <Card>
+              <CardHeader>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="text-base">Benchmark Integrity</CardTitle>
+                    <CardDescription>
+                      Benchmark independiente (documentos no vistos en desarrollo) · v{activeRun.benchmark_integrity.version} · {activeRun.benchmark_integrity.date}
+                    </CardDescription>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Badge variant="outline">Independiente: {activeRun.benchmark_integrity.unseen_pct}% no vistos</Badge>
+                    <Badge variant="secondary">Adversariales: {activeRun.benchmark_integrity.adversarial_passed}/{activeRun.benchmark_integrity.adversarial_total}</Badge>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Documentos</div>
+                    <div className="mt-0.5 text-lg font-bold">{activeRun.benchmark_integrity.documents_evaluated}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Afirmaciones ref.</div>
+                    <div className="mt-0.5 text-lg font-bold">{activeRun.benchmark_integrity.reference_claims_count}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Citas ground-truth</div>
+                    <div className="mt-0.5 text-lg font-bold">{activeRun.benchmark_integrity.manually_verified_citations}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Precision</div>
+                    <div className="mt-0.5 text-lg font-bold text-primary">{(activeRun.benchmark_integrity.metrics.precision * 100).toFixed(1)}%</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Recall</div>
+                    <div className="mt-0.5 text-lg font-bold text-primary">{(activeRun.benchmark_integrity.metrics.recall * 100).toFixed(1)}%</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">F1-score</div>
+                    <div className="mt-0.5 text-lg font-bold text-primary">{(activeRun.benchmark_integrity.metrics.f1_score * 100).toFixed(1)}%</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Abstención</div>
+                    <div className="mt-0.5 text-lg font-bold">{(activeRun.benchmark_integrity.metrics.abstention_accuracy * 100).toFixed(1)}%</div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="font-semibold text-muted-foreground">Disciplinas:</span>
+                  {activeRun.benchmark_integrity.disciplines.map((d) => (
+                    <Badge key={d} variant="outline">{d}</Badge>
+                  ))}
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  {activeRun.benchmark_integrity.adversarial_cases.map((ac) => (
+                    <div key={ac.case} className="rounded-lg border p-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-medium">{ac.case}</span>
+                        <Badge className={ac.passed ? "bg-emerald-600 text-white" : "bg-rose-600 text-white"}>
+                          {ac.passed ? "PASS" : "FAIL"}
+                        </Badge>
+                      </div>
+                      <div className="mt-1 text-[11px] text-muted-foreground">{ac.verdict}</div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          )}
 
           {/* Full Tests Table */}
           <Card>

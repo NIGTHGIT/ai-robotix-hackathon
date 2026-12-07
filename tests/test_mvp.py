@@ -440,6 +440,57 @@ def test_global_collection_synthesis_sections_and_all_verdicts() -> None:
     assert len(cs.further_evidence_needed) == 2
 
 
+def test_irrelevant_quote_rejection_and_independent_benchmark() -> None:
+    from eval_benchmark import run_independent_benchmark
+    from models import Citation, ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier
+    from verifier import verify_dossier_grounding
+
+    ch = EvidenceChunk(
+        chunk_id="doc::p1::c0",
+        paper_id="doc",
+        source_file="paper.pdf",
+        source_type="pdf",
+        page=1,
+        section="Acknowledgments",
+        text="Funding was provided by National Grant 42.",
+    )
+    dos = ReviewDossier(
+        paper_id="doc",
+        summary="s",
+        main_claims=["Treatment reduced cardiovascular mortality by 35%."],
+        evidence_check=[
+            ClaimCheck(
+                claim_number=1,
+                claim_text="Treatment reduced cardiovascular mortality by 35%.",
+                verdict="Supported",
+                rationale="Irrelevant citation test",
+                citations=[
+                    Citation(
+                        chunk_id="doc::p1::c0",
+                        source_file="paper.pdf",
+                        location="p1",
+                        evidence_quote="Funding was provided by National Grant 42.",
+                    )
+                ],
+            )
+        ],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(),
+        questions_for_authors=["Q?"],
+        recommendation="Minor revision",
+        confidence="Low",
+        recommendation_rationale="r",
+    )
+    verified, stats = verify_dossier_grounding(dos, {"doc::p1::c0": ch})
+    assert stats["verified_citations"] == 0.0
+    assert verified.evidence_check[0].verdict == "Cannot be assessed"
+
+    indep = run_independent_benchmark()
+    assert indep["documents_evaluated"] == 6
+    assert indep["adversarial_passed"] == indep["adversarial_total"]
+    assert indep["metrics"]["f1_score"] >= 0.85
+
+
 
 def test_enum_normalization_accepts_llm_variants() -> None:
     from models import ClaimCheck, QuantitativeCheck, ReviewDossier, DataCodeCheck, ReportingGaps

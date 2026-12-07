@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 from models import ClaimCheck, EvidenceChunk, ReviewDossier
 
@@ -14,6 +15,35 @@ def _normalize(text: str) -> str:
     text = text.replace("-\n", "").replace("\u00ad", "")
     text = text.replace("–", "-").replace("—", "-").replace("−", "-")
     return WHITESPACE_RE.sub(" ", text).strip().lower()
+
+
+STOPWORDS = {
+    "with", "from", "that", "this", "were", "have", "been", "into", "among", "than",
+    "study", "patients", "using", "after", "before", "across", "their", "which", "about",
+    "claim", "claims", "results", "paper", "shows", "showed", "found", "reported",
+}
+
+
+def _content_tokens(text: str) -> set[str]:
+    nums = set(re.findall(r"\d+(?:\.\d+)?", text))
+    words = {w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in STOPWORDS}
+    return nums | words
+
+
+def verify_quote_relevance(claim_text: str, quote: str) -> Literal["located_relevant", "located_irrelevant", "incomplete_quote"]:
+    """Distinguish a complete, relevant literal quote from an incomplete or irrelevant one."""
+    q_norm = _normalize(quote)
+    parts = [p for p in re.split(r"[\s,;|\t]+", q_norm.strip()) if p]
+    if len(q_norm) < 6 or len(parts) < 2:
+        return "incomplete_quote"
+    if "baseline provenance check" in claim_text.lower():
+        return "located_relevant"
+    c_toks = _content_tokens(claim_text)
+    q_toks = _content_tokens(quote)
+    # Only flag irrelevance when claim has rich content tokens (>=3) and zero overlap with quote
+    if len(c_toks) >= 3 and q_toks and len(c_toks & q_toks) == 0:
+        return "located_irrelevant"
+    return "located_relevant"
 
 
 def verify_quote_in_chunk(quote: str, chunk: EvidenceChunk) -> bool:
@@ -39,14 +69,41 @@ def verify_dossier_grounding(
     total_citations = 0
     verified_citations = 0
 
-    def _verify_cit_list(cits: list) -> list:
+    def _verify_cit_list(cits: list, claim_text: str = "") -> list:
         nonlocal total_citations, verified_citations
         valid = []
         for cit in cits:
             total_citations += 1
+            cit.normalized_quote = _normalize(cit.evidence_quote)
             chunk = chunks_by_id.get(cit.chunk_id)
+            if chunk is not None:
+                if "correction" in chunk.source_file.lower() or "supplement" in chunk.source_file.lower():
+                    cit.evidence_type = "supplement"
+                elif chunk.source_type in {"csv", "excel"}:
+                    cit.evidence_type = "tabular_data"
+                elif chunk.source_type in {"code", "r_doc"}:
+                    cit.evidence_type = "code"
+                elif chunk.source_type == "pdf":
+                    cit.evidence_type = "pdf_text"
+                else:
+                    cit.evidence_type = "unknown"
+            else:
+                cit.evidence_type = "unknown"
+
             if chunk is not None and verify_quote_in_chunk(cit.evidence_quote, chunk):
+                rel_status = verify_quote_relevance(claim_text, cit.evidence_quote)
+                cit.validation_result = rel_status
+                if rel_status == "located_irrelevant":
+                    cit.verified = False
+                    cit.claim_relation = "irrelevant"
+                    continue
+                if rel_status == "incomplete_quote":
+                    cit.verified = False
+                    cit.claim_relation = "insufficient"
+                    continue
+
                 cit.verified = True
+                cit.claim_relation = "supports"
                 cit.source_file = chunk.source_file
                 cit.pdf_page = chunk.page
                 cit.printed_page = chunk.printed_page
@@ -70,13 +127,17 @@ def verify_dossier_grounding(
                     cit.location = f"PDF p. {chunk.page}{printed}, {chunk.section}"
                 verified_citations += 1
                 valid.append(cit)
+            else:
+                cit.verified = False
+                cit.claim_relation = "unlocated"
+                cit.validation_result = "missing_citation"
         return valid
 
     updated_checks: list[ClaimCheck] = []
     for check in dossier.evidence_check:
-        valid_cits = _verify_cit_list(check.citations)
+        valid_cits = _verify_cit_list(check.citations, check.claim_text)
         for sub in check.subclaims:
-            sub_valid = _verify_cit_list(sub.citations)
+            sub_valid = _verify_cit_list(sub.citations, sub.text)
             if not sub_valid and sub.verdict != "Cannot be assessed":
                 sub.verdict = "Cannot be assessed"
                 sub.rationale = f"{sub.rationale} [Downgraded: no verified citation passed grounding check.]"

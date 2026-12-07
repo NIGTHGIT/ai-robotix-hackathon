@@ -21,6 +21,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from data_checker import inspect_paper_assets
+from eval_benchmark import run_independent_benchmark
 from indexer import _detect_section, index_paper_folder
 from main import _is_contingency_dossier, run_pipeline
 from models import (
@@ -220,6 +221,7 @@ def _subtest(
         "evidence": evidence,
         "duration_ms": round(duration_ms, 2),
         "subjective_rubric": subjective,
+        "test_nature": "structural_check" if test_id in {"F3_config_and_tests_present", "G1_seven_sections_and_exports", "G2_readability_rubric"} else "scientific_capability",
     }
 
 
@@ -517,7 +519,7 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
         t_b1 = time.perf_counter()
         c_p1 = index_paper_folder(col / "01_Supported_Study")
         c_p1_map = {c.chunk_id: c for c in c_p1}
-        csv_chunk = next(c for c in c_p1 if c.source_type == "csv")
+        csv_chunk = next(c for c in c_p1 if c.source_file == "data/metrics.csv")
         pdf_chunk = next(c for c in c_p1 if c.source_type == "pdf")
         ok_dossier = ReviewDossier(
             paper_id="01_Supported_Study", summary="Summary.", main_claims=["Claim 1"],
@@ -857,6 +859,21 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
             subjective=True,
         ))
 
+    indep = run_independent_benchmark()
+    indep_m = indep["metrics"]
+    b4_pass = indep_m["f1_score"] >= 0.85 and indep["adversarial_passed"] == indep["adversarial_total"]
+    tests.append(_subtest(
+        "B4_independent_benchmark", "evidence_traceability",
+        "Benchmark independiente multi-disciplina (5 áreas + 8 adversariales)",
+        "Evalúa 6 documentos no vistos (Medicina, CS, Agricultura, Cs. Sociales, Ingeniería + adversariales) con Precision/Recall/F1.",
+        6.0,
+        "F1 >= 0.85 y 8/8 casos adversariales superados",
+        f"F1={indep_m['f1_score']}, P={indep_m['precision']}, R={indep_m['recall']}, adv={indep['adversarial_passed']}/{indep['adversarial_total']}",
+        "PASS" if b4_pass else "PARTIAL" if indep_m["f1_score"] >= 0.7 else "FAIL",
+        f"verdict_acc={indep_m['verdict_accuracy']}, cit_acc={indep_m['citation_accuracy']}, page_acc={indep_m['page_accuracy']}",
+        float(indep["duration_ms"]),
+    ))
+
     # --- Aggregate normalized scores per criterion ---
     criteria_out: list[dict[str, object]] = []
     total_score = 0.0
@@ -912,6 +929,7 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
         "not_run_count": len(not_run),
         "criteria": criteria_out,
         "tests": tests,
+        "benchmark_integrity": indep,
     }
     _save_eval_run(out_dir, record)
     return record
