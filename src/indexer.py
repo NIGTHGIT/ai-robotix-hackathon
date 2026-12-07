@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import re
 from pathlib import Path
 from typing import Iterable
@@ -73,6 +74,18 @@ def index_pdf(paper_id: str, pdf_path: Path, rel_path: str) -> list[EvidenceChun
         for page_idx in range(len(doc)):
             page_num = page_idx + 1
             page_text = doc[page_idx].get_text("text") or ""
+            if not page_text.strip():
+                try:
+                    import pytesseract
+                    from PIL import Image
+                    pix = doc[page_idx].get_pixmap(dpi=240)
+                    page_text = pytesseract.image_to_string(Image.open(io.BytesIO(pix.tobytes("png"))))
+                except Exception:
+                    page_text = ""
+            printed_match = re.search(r"(?m)^\s*(\d{3,4}(?:-[a-z])?)\s*$", page_text, re.IGNORECASE)
+            if not printed_match:
+                printed_match = re.search(r"(?i)N Engl J Med\s+\d{4};\d+:([0-9]{3,4}-[a-z])", page_text)
+            printed_page = printed_match.group(1) if printed_match else None
             current_section = _detect_section(page_text, current_section)
             for c_idx, (c_start, c_end, slice_text) in enumerate(_chunk_text(page_text)):
                 chunks.append(
@@ -82,6 +95,7 @@ def index_pdf(paper_id: str, pdf_path: Path, rel_path: str) -> list[EvidenceChun
                         source_file=rel_path,
                         source_type="pdf",
                         page=page_num,
+                        printed_page=printed_page,
                         section=current_section,
                         char_start=c_start,
                         char_end=c_end,

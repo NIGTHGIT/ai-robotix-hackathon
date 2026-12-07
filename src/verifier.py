@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from difflib import SequenceMatcher
 
 from models import ClaimCheck, EvidenceChunk, ReviewDossier
 
@@ -17,20 +16,12 @@ def _normalize(text: str) -> str:
 
 
 def verify_quote_in_chunk(quote: str, chunk: EvidenceChunk) -> bool:
-    """Return True if quote is a verbatim (or >=0.92 normalized) match inside chunk.text."""
+    """Return True only if quote is a normalized literal substring of chunk.text."""
     q_norm = _normalize(quote)
     t_norm = _normalize(chunk.text)
-    if not q_norm or len(q_norm) < 8:
+    if not q_norm:
         return False
-    if q_norm in t_norm:
-        return True
-    # Sliding-window fallback only for minor PDF extraction whitespace/punctuation diffs
-    if len(q_norm) <= len(t_norm):
-        matcher = SequenceMatcher(None, q_norm, t_norm)
-        match = matcher.find_longest_match(0, len(q_norm), 0, len(t_norm))
-        if match.size / len(q_norm) >= 0.90:
-            return True
-    return False
+    return q_norm in t_norm
 
 
 def verify_dossier_grounding(
@@ -55,6 +46,27 @@ def verify_dossier_grounding(
             chunk = chunks_by_id.get(cit.chunk_id)
             if chunk is not None and verify_quote_in_chunk(cit.evidence_quote, chunk):
                 cit.verified = True
+                cit.source_file = chunk.source_file
+                cit.pdf_page = chunk.page
+                cit.printed_page = chunk.printed_page
+                if chunk.source_type in {"csv", "excel"}:
+                    cit.figure_table = cit.figure_table or chunk.source_file.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                elif chunk.source_type == "pdf" and not cit.figure_table:
+                    label = re.search(r"(?i)\b(?:figure|fig\.|table)\s+\d+[a-z]?", chunk.text)
+                    cit.figure_table = label.group(0) if label else "not identified"
+                cit.line_start = chunk.line_start
+                cit.line_end = chunk.line_end
+                if chunk.source_type in {"csv", "code", "r_doc"} and chunk.line_start is not None:
+                    source_lines = chunk.text.splitlines()
+                    quote_lines = [_normalize(line) for line in cit.evidence_quote.splitlines() if _normalize(line)]
+                    exact_start = next((idx for idx in range(len(source_lines)) if quote_lines and idx + len(quote_lines) <= len(source_lines) and all(_normalize(source_lines[idx + offset]) == quote_line for offset, quote_line in enumerate(quote_lines))), None)
+                    if exact_start is not None:
+                        cit.line_start = chunk.line_start + exact_start
+                        cit.line_end = cit.line_start + len(quote_lines) - 1
+                        cit.location = f"{chunk.source_file}:L{cit.line_start}" if cit.line_start == cit.line_end else f"{chunk.source_file}:L{cit.line_start}-L{cit.line_end}"
+                elif chunk.page is not None:
+                    printed = f", printed p. {chunk.printed_page}" if chunk.printed_page else ""
+                    cit.location = f"PDF p. {chunk.page}{printed}, {chunk.section}"
                 verified_citations += 1
                 valid_cits.append(cit)
 

@@ -1,8 +1,11 @@
-"""Single-command CLI entrypoint for the AI Robotix Scientific Paper Reviewer."""
+"""Single-command async CLI entrypoint for PaperAudit (AI Robotix Hackathon)."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import copy
+import hashlib
 import json
 import os
 import sys
@@ -13,11 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from data_checker import inspect_paper_assets
 from indexer import discover_paper_dirs, index_paper_folder
+from models import ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier
 from reviewer import (
     build_collection_summary,
     render_dossier_markdown,
     review_paper_dry_run,
-    review_paper_gemini,
+    review_paper_gemini_with_usage,
 )
 from verifier import verify_dossier_grounding
 
@@ -39,83 +43,248 @@ def _load_dotenv() -> None:
                 os.environ.setdefault(key, val)
 
 
+def _hash_paper_dir(paper_dir: Path, model_name: str, use_dry_run: bool) -> str:
+    """Compute a deterministic content hash for a paper folder + mode/model."""
+    h = hashlib.sha256()
+    h.update(f"mode={'dry' if use_dry_run else model_name}".encode("utf-8"))
+    for p in sorted(paper_dir.rglob("*")):
+        if not p.is_file() or "__pycache__" in p.parts:
+            continue
+        rel = p.relative_to(paper_dir).as_posix()
+        st = p.stat()
+        h.update(f"{rel}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _clamp_summary_150_words(summary: str) -> str:
+    """Ensure summary is strictly <= 150 words without discarding it."""
+    words = summary.split()
+    if len(words) <= 150:
+        return summary
+    clipped = " ".join(words[:150])
+    last_period = clipped.rfind(".")
+    if last_period > len(clipped) // 2:
+        return clipped[: last_period + 1]
+    return clipped + "..."
+
+
+def _process_single_paper(
+    paper_dir: Path,
+    out_dir: Path,
+    model_name: str,
+    use_dry_run: bool,
+    use_cache: bool,
+) -> tuple[ReviewDossier, dict[str, float], float, dict[str, int | float]]:
+    """Index, inspect, review, verify, cache, and export one paper."""
+    paper_started = time.perf_counter()
+    paper_id = paper_dir.name
+    cache_dir = out_dir / ".cache"
+    cache_key = _hash_paper_dir(paper_dir, model_name, use_dry_run)
+    cache_file = cache_dir / f"{paper_id}_{cache_key}.json"
+
+    if use_cache and cache_file.is_file():
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        dossier = ReviewDossier.model_validate(cached["dossier"])
+        stats = cached["stats"]
+        elapsed = round(time.perf_counter() - paper_started, 3)
+        return dossier, stats, elapsed, {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "cached": 1}
+
+    chunks: list[EvidenceChunk] = []
+    usage: dict[str, int | float] = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "cached": 0}
+    assets: dict[str, list[str]] = {
+        "corrections_found": [],
+        "csv_checks": [],
+        "excel_checks": [],
+        "r_and_code_checks": [],
+        "unreadable_or_binary": [],
+        "generic_checks": [],
+        "golden_findings": [],
+    }
+    try:
+        chunks = index_paper_folder(paper_dir)
+        chunks_by_id = {c.chunk_id: c for c in chunks}
+        assets = inspect_paper_assets(paper_dir)
+        if use_dry_run:
+            dossier = review_paper_dry_run(paper_id, chunks, assets)
+        else:
+            dossier, g_usage = review_paper_gemini_with_usage(paper_id, chunks, assets, model_name=model_name)
+            usage["input_tokens"] += int(g_usage["input_tokens"])
+            usage["output_tokens"] += int(g_usage["output_tokens"])
+            usage["cost_usd"] = round(float(usage["cost_usd"]) + float(g_usage["cost_usd"]), 6)
+    except Exception as exc:
+        chunks_by_id = {c.chunk_id: c for c in chunks}
+        dossier = ReviewDossier(
+            paper_id=paper_id,
+            summary="Audit failed before evidence review; conclusions cannot be assessed.",
+            main_claims=["No claims could be assessed because paper processing failed."],
+            evidence_check=[
+                ClaimCheck(
+                    claim_number=1,
+                    claim_text="Paper processing status",
+                    verdict="Cannot be assessed",
+                    rationale=f"Processing error: {type(exc).__name__}: {exc}",
+                    citations=[],
+                )
+            ],
+            data_and_code_check=DataCodeCheck(could_not_run=[f"Paper processing error: {type(exc).__name__}: {exc}"]),
+            reporting_gaps=ReportingGaps(missing_information=["Paper processing failed; inspect run metrics and source files."]),
+            questions_for_authors=["Please provide readable source files and confirm the paper folder is complete."],
+            recommendation="Major revision",
+            confidence="Low",
+            recommendation_rationale="Low-confidence fallback because ingestion/review failed.",
+        )
+
+    candidate = copy.deepcopy(dossier)
+    dossier, stats = verify_dossier_grounding(dossier, chunks_by_id)
+    if not use_dry_run and stats["verified_citations"] < stats["total_citations"]:
+        try:
+            retry, r_usage = review_paper_gemini_with_usage(
+                paper_id, chunks, assets, model_name=model_name, repair_invalid_citations=True
+            )
+            usage["input_tokens"] += int(r_usage["input_tokens"])
+            usage["output_tokens"] += int(r_usage["output_tokens"])
+            usage["cost_usd"] = round(float(usage["cost_usd"]) + float(r_usage["cost_usd"]), 6)
+            retry, retry_stats = verify_dossier_grounding(retry, chunks_by_id)
+            if retry_stats["verified_citations"] > stats["verified_citations"]:
+                dossier, stats = retry, retry_stats
+            elif stats["verified_citations"] == 0:
+                dossier, stats = verify_dossier_grounding(candidate, chunks_by_id)
+        except Exception:
+            pass
+
+    dossier.summary = _clamp_summary_150_words(dossier.summary)
+
+    paper_out = out_dir / paper_id
+    paper_out.mkdir(parents=True, exist_ok=True)
+    (paper_out / "chunks.jsonl").write_text(
+        "\n".join(c.model_dump_json() for c in chunks),
+        encoding="utf-8",
+    )
+    dossier_json = dossier.model_dump_json(indent=2)
+    markdown = render_dossier_markdown(dossier)
+    (paper_out / "dossier.json").write_text(dossier_json, encoding="utf-8")
+    (paper_out / "dossier.md").write_text(markdown, encoding="utf-8")
+    (paper_out / "report.md").write_text(markdown, encoding="utf-8")
+    (paper_out / "report.json").write_text(dossier_json, encoding="utf-8")
+
+    if use_cache:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(
+            json.dumps({"dossier": dossier.model_dump(), "stats": stats}, indent=2),
+            encoding="utf-8",
+        )
+
+    elapsed = round(time.perf_counter() - paper_started, 3)
+    return dossier, stats, elapsed, usage
+
+
+async def _run_all_papers_async(
+    paper_dirs: list[Path],
+    out_dir: Path,
+    model_name: str,
+    use_dry_run: bool,
+    use_cache: bool,
+    max_concurrency: int = 5,
+) -> list[tuple[ReviewDossier, dict[str, float], float, dict[str, int | float]]]:
+    sem = asyncio.Semaphore(max_concurrency)
+
+    async def _worker(p_dir: Path):
+        async with sem:
+            return await asyncio.to_thread(
+                _process_single_paper, p_dir, out_dir, model_name, use_dry_run, use_cache
+            )
+
+    return await asyncio.gather(*(_worker(p) for p in paper_dirs))
+
+
 def run_pipeline(
     collection_dir: Path,
     out_dir: Path,
     model_name: str = "gemini-3.5-flash-lite",
     dry_run: bool = False,
+    use_cache: bool = True,
 ) -> dict[str, object]:
-    """Index, review, ground-verify, and export dossiers for all papers in a collection."""
+    """Index, review, ground-verify, and export dossiers for all papers concurrently."""
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
     paper_dirs = discover_paper_dirs(collection_dir)
-    if not paper_dirs:
-        raise FileNotFoundError(f"No paper directories found under {collection_dir}")
 
     use_dry_run = dry_run or not os.environ.get("GEMINI_API_KEY")
-    dossiers = []
-    grounding_stats = {}
+    results = asyncio.run(
+        _run_all_papers_async(paper_dirs, out_dir, model_name, use_dry_run, use_cache)
+    )
 
-    for paper_dir in paper_dirs:
-        paper_id = paper_dir.name
-        chunks = index_paper_folder(paper_dir)
-        chunks_by_id = {c.chunk_id: c for c in chunks}
-        assets = inspect_paper_assets(paper_dir)
+    dossiers: list[ReviewDossier] = []
+    grounding_stats: dict[str, dict[str, float]] = {}
+    per_paper_seconds: dict[str, float] = {}
+    total_in_tokens = 0
+    total_out_tokens = 0
+    total_cost = 0.0
+    cache_hits = 0
 
-        if use_dry_run:
-            dossier = review_paper_dry_run(paper_id, chunks, assets)
-        else:
-            dossier = review_paper_gemini(paper_id, chunks, assets, model_name=model_name)
-
-        dossier, stats = verify_dossier_grounding(dossier, chunks_by_id)
+    for dossier, stats, p_sec, usage in results:
         dossiers.append(dossier)
-        grounding_stats[paper_id] = stats
-
-        paper_out = out_dir / paper_id
-        paper_out.mkdir(parents=True, exist_ok=True)
-        (paper_out / "chunks.jsonl").write_text(
-            "\n".join(c.model_dump_json() for c in chunks),
-            encoding="utf-8",
-        )
-        (paper_out / "dossier.json").write_text(
-            dossier.model_dump_json(indent=2),
-            encoding="utf-8",
-        )
-        (paper_out / "dossier.md").write_text(
-            render_dossier_markdown(dossier),
-            encoding="utf-8",
-        )
+        grounding_stats[dossier.paper_id] = stats
+        per_paper_seconds[dossier.paper_id] = p_sec
+        total_in_tokens += int(usage["input_tokens"])
+        total_out_tokens += int(usage["output_tokens"])
+        total_cost += float(usage["cost_usd"])
+        cache_hits += int(usage.get("cached", 0))
 
     summary = build_collection_summary(collection_dir.name, dossiers)
-    (out_dir / "collection_summary.json").write_text(
-        summary.model_dump_json(indent=2),
-        encoding="utf-8",
-    )
+    (out_dir / "collection_summary.json").write_text(summary.model_dump_json(indent=2), encoding="utf-8")
+
+    collection_md = ["# Collection Summary", "", f"Papers reviewed: {len(dossiers)}", "", "## Conflicting findings"]
+    collection_md.extend(f"- {x}" for x in summary.conflicting_findings)
+    if not summary.conflicting_findings:
+        collection_md.append("- No cross-paper contradiction was established from available reports.")
+    collection_md.extend(["", "## Shared data"])
+    collection_md.extend(f"- {x}" for x in summary.shared_data_studies)
+    if not summary.shared_data_studies:
+        collection_md.append("- No explicit shared cohort or accession identifier was found in the verified claim citations.")
+    collection_md.extend(["", "## Further evidence needed", *(f"- {x}" for x in summary.further_evidence_needed)])
+    (out_dir / "collection_summary.md").write_text("\n".join(collection_md) + "\n", encoding="utf-8")
 
     elapsed = round(time.perf_counter() - t0, 2)
     run_meta = {
         "mode": "dry-run" if use_dry_run else f"gemini:{model_name}",
+        "provider": "Google Gemini" if not use_dry_run else None,
+        "model": model_name if not use_dry_run else None,
         "papers_count": len(dossiers),
+        "cache_hits": cache_hits,
         "elapsed_seconds": elapsed,
+        "per_paper_seconds": per_paper_seconds,
+        "input_tokens": total_in_tokens,
+        "output_tokens": total_out_tokens,
+        "cost_usd": round(total_cost, 6),
         "grounding_stats": grounding_stats,
     }
-    (out_dir / "run_metrics.json").write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
+    meta_json = json.dumps(run_meta, indent=2)
+    (out_dir / "run_metrics.json").write_text(meta_json, encoding="utf-8")
+    (out_dir / "run_stats.json").write_text(meta_json, encoding="utf-8")
     return run_meta
 
 
 def main() -> None:
     _load_dotenv()
-    parser = argparse.ArgumentParser(description="AI Robotix Scientific Paper Reviewer MVP")
+    default_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    parser = argparse.ArgumentParser(description="PaperAudit — AI Robotix Scientific Paper Reviewer")
     parser.add_argument("--collection", type=Path, default=Path("data"), help="Collection directory")
     parser.add_argument("--out", type=Path, default=Path("outputs"), help="Output directory")
-    parser.add_argument("--model", type=str, default="gemini-3.5-flash-lite", help="Gemini model")
+    parser.add_argument("--model", type=str, default=default_model, help="Gemini model")
     parser.add_argument("--dry-run", action="store_true", help="Run offline without LLM API calls")
+    parser.add_argument("--no-cache", action="store_true", help="Disable disk hash cache")
     args = parser.parse_args()
 
-    meta = run_pipeline(args.collection, args.out, model_name=args.model, dry_run=args.dry_run)
+    meta = run_pipeline(
+        args.collection,
+        args.out,
+        model_name=args.model,
+        dry_run=args.dry_run,
+        use_cache=not args.no_cache,
+    )
     print(json.dumps(meta, indent=2))
 
 
 if __name__ == "__main__":
     main()
-

@@ -36,3 +36,11 @@ Luego abre `http://127.0.0.1:8765` en tu navegador.
 pytest -v
 ```
 
+
+## Meigs golden case and one-command run
+
+Install the pinned Python dependencies with `pip install -r requirements.txt`, then run `make run COLLECTION=./collection`. In this workspace, `collection` points to the locally supplied `data/` tree; input collections are git-ignored and must be provided separately in another checkout. Reports are written to `outputs/<paper_id>/report.md|json`; collection synthesis and measured run metadata are at `outputs/collection_summary.md|json` and `outputs/run_metrics.json`.
+
+The locally supplied Meigs input includes the article, official correction, Figure 1B counts CSV, and Table 3 discrimination CSV. The supplementary appendix is unavailable; participant-level data are controlled access and no analysis code is included. The offline run marks those gaps as unassessed. Its deterministic checks recalculate Figure 1B totals/likelihood ratios, flag the Table 2 THADA percentage and the 4% vs 4.1% discrepancy, distinguish the explained 2434/2377 figure populations, and apply the correction notice to Figure 1A.
+
+The citation verifier accepts only normalized literal substrings; approximate string similarity is rejected. Model citations are checked against indexed chunks and dropped/downgraded if they fail. See `FAILURE.md`, `RUN_DETAILS.md`, and `VIDEO_SCRIPT.md`.

@@ -31,6 +31,7 @@ class EvidenceChunk(BaseModel):
     source_file: str
     source_type: Literal["pdf", "csv", "excel", "text", "r_doc", "code"]
     page: int | None = None
+    printed_page: str | None = None
     section: str = "Unknown"
     char_start: int | None = None
     char_end: int | None = None
@@ -50,6 +51,11 @@ class Citation(BaseModel):
     evidence_quote: str = Field(
         description="Verbatim substring from the cited chunk supporting the assessment"
     )
+    pdf_page: int | None = None
+    printed_page: str | None = None
+    figure_table: str | None = None
+    line_start: int | None = None
+    line_end: int | None = None
     verified: bool = Field(
         default=False,
         description="True only if deterministic grounding check confirmed chunk_id and quote",

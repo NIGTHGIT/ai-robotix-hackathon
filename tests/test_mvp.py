@@ -76,3 +76,110 @@ def test_verifier_drops_fabricated_citations_and_downgrades() -> None:
     assert stats["verified_citations"] == 1.0
     assert stats["total_citations"] == 2.0
 
+
+
+def test_verifier_rejects_approximate_quote_even_when_most_words_match() -> None:
+    from verifier import verify_quote_in_chunk
+
+    chunk = EvidenceChunk(
+        chunk_id="paper::paper.pdf::p1::c0",
+        paper_id="paper",
+        source_file="paper.pdf",
+        source_type="pdf",
+        page=1,
+        text="The observed result was 41 cases among 605 participants.",
+    )
+    assert verify_quote_in_chunk("The observed result was 41 cases among 605 patients.", chunk) is False
+    assert verify_quote_in_chunk("The observed result was 41 cases among 605 participant.", chunk) is False
+    assert verify_quote_in_chunk("observed result was 41 cases among 605 participants", chunk) is True
+    assert verify_quote_in_chunk("41 cases", chunk) is True
+
+
+def test_meigs_golden_checks_and_citations(tmp_path: Path) -> None:
+    from main import run_pipeline
+
+    repo = Path(__file__).resolve().parents[1]
+    source = repo / "data" / "AI_Robotix_Hackathon_Papers" / "01_Meigs_2008_Type_2_Diabetes"
+    collection = tmp_path / "collection"
+    paper = collection / source.name
+    paper.mkdir(parents=True)
+    for original in source.rglob("*"):
+        if original.is_dir():
+            (paper / original.relative_to(source)).mkdir(parents=True, exist_ok=True)
+        elif original.is_file():
+            target = paper / original.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(original)
+    meta = run_pipeline(collection, tmp_path / "outputs", dry_run=True)
+    assert meta["papers_count"] == 1
+    paper_out = tmp_path / "outputs" / "01_Meigs_2008_Type_2_Diabetes"
+    assert (paper_out / "report.md").is_file()
+    assert (paper_out / "report.json").is_file()
+    import json
+    dossier = json.loads((paper_out / "report.json").read_text())
+    text = "\n".join(dossier["data_and_code_check"]["verified"] + dossier["data_and_code_check"]["failed"])
+    rationales = "\n".join(c["rationale"] for c in dossier["evidence_check"])
+    assert "positive likelihood ratios 0.62/1.04/1.73" in rationales
+    assert "255 cases and 2434 participants" in text
+    assert any("Table 2 reports an inconsistent THADA" in c["claim_text"] for c in dossier["evidence_check"])
+    assert all(cit["verified"] for check in dossier["evidence_check"] for cit in check["citations"])
+    assert any("Supplementary appendix is unavailable" in x for x in dossier["data_and_code_check"]["could_not_run"])
+    assert any("controlled access" in x.lower() for x in dossier["data_and_code_check"]["could_not_run"])
+
+
+def test_pipeline_writes_fallback_for_broken_paper(tmp_path: Path) -> None:
+    from main import run_pipeline
+
+    collection = tmp_path / "input"
+    broken = collection / "broken-paper"
+    broken.mkdir(parents=True)
+    (broken / "paper.pdf").write_bytes(b"not a pdf")
+    run_pipeline(collection, tmp_path / "out", dry_run=True)
+    assert (tmp_path / "out" / "broken-paper" / "report.md").exists()
+    import json
+    dossier = json.loads((tmp_path / "out" / "broken-paper" / "report.json").read_text())
+    assert dossier["evidence_check"][0]["verdict"] == "Cannot be assessed"
+
+
+def test_generic_data_checker_and_code_sandbox(tmp_path: Path) -> None:
+    from data_checker import inspect_paper_assets
+
+    paper = tmp_path / "synthetic_paper"
+    (paper / "data").mkdir(parents=True)
+    (paper / "code").mkdir(parents=True)
+    (paper / "data" / "metrics.csv").write_text(
+        "group,cases,total,pct_rate,or_est,ci_lower,ci_upper\n"
+        "A,10,100,142.0,1.50,1.60,2.10\n"
+        "B,30,100,30.0,1.10,0.90,1.40\n",
+        encoding="utf-8",
+    )
+    (paper / "code" / "reproduce.py").write_text("print('reproduced=ok')\n", encoding="utf-8")
+
+    report = inspect_paper_assets(paper)
+    joined = "\n".join(report["generic_checks"])
+    assert "out-of-range percentage 142.0" in joined
+    assert "outside CI [1.6, 2.1]" in joined
+    assert "chi2=" in joined
+    assert "code/reproduce.py:L1 executed cleanly" in joined
+
+
+def test_summary_clamp_and_disk_cache(tmp_path: Path) -> None:
+    from main import _clamp_summary_150_words, run_pipeline
+
+    long_summary = " ".join(["word"] * 200)
+    clamped = _clamp_summary_150_words(long_summary)
+    assert len(clamped.split()) <= 150
+
+    collection = tmp_path / "coll"
+    paper = collection / "p1"
+    paper.mkdir(parents=True)
+    (paper / "README.md").write_text("Simple study with 50 participants.", encoding="utf-8")
+
+    out_dir = tmp_path / "out"
+    meta1 = run_pipeline(collection, out_dir, dry_run=True, use_cache=True)
+    meta2 = run_pipeline(collection, out_dir, dry_run=True, use_cache=True)
+    assert meta1["cache_hits"] == 0
+    assert meta2["cache_hits"] == 1
+    assert (out_dir / "run_stats.json").is_file()
+    assert (out_dir / "collection_summary.md").is_file()
+
