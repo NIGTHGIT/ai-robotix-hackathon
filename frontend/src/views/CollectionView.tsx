@@ -56,7 +56,7 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
       contingencyIds.add(p.paper_id);
     }
   });
-  const failed = m.papers_failed ?? contingencyIds.size;
+  const failed = Math.max(m.papers_failed ?? 0, contingencyIds.size);
   const completed = m.papers_completed ?? Math.max(papers.length - failed, 0);
   const hasContingency = failed > 0;
 
@@ -72,7 +72,12 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
 
   const filtered = papers.filter((p) => {
     if (q && !p.paper_id.toLowerCase().includes(q.toLowerCase())) return false;
-    if (rec !== "all" && p.recommendation !== rec) return false;
+    if (rec === "contingency") {
+      if (!contingencyIds.has(p.paper_id)) return false;
+    } else if (rec !== "all") {
+      // A contingency dossier carries a fallback recommendation; never match it as a real verdict.
+      if (contingencyIds.has(p.paper_id) || p.recommendation !== rec) return false;
+    }
     if (verdict !== "all" && !safeArray(p.evidence_check).some((c) => c.verdict === verdict)) return false;
     return true;
   });
@@ -166,6 +171,7 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
                 {(["Accept", "Minor revision", "Major revision", "Reject"] as const).map((r) => (
                   <SelectItem key={r} value={r}>{t(recommendationKey(r))}</SelectItem>
                 ))}
+                {hasContingency && <SelectItem value="contingency">{t("contingency_badge_short")}</SelectItem>}
               </SelectContent>
             </Select>
             <Select value={verdict} onValueChange={setVerdict}>

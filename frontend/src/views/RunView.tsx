@@ -91,7 +91,7 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
   const activeIdx = activeStageIndex(status?.stage);
   const metrics = dash?.metrics || {};
   const showTotals = finished && (metrics.input_tokens != null || metrics.cost_usd != null);
-  const failedCount = metrics.papers_failed ?? Object.values(metrics.per_paper || {}).filter((v) => v.status === "contingency").length;
+  const failedCount = Math.max(metrics.papers_failed ?? 0, Object.values(metrics.per_paper || {}).filter((v) => v.status === "contingency").length);
   const totalCount = metrics.papers_count ?? (papers.length || status?.total_papers || 0);
   const completedCount = metrics.papers_completed ?? Math.max(totalCount - failedCount, 0);
 

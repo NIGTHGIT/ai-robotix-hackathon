@@ -53,7 +53,7 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
       contingencyIds.add(p.paper_id);
     }
   });
-  const failed = data.metrics?.papers_failed ?? contingencyIds.size;
+  const failed = Math.max(data.metrics?.papers_failed ?? 0, contingencyIds.size);
   const hasContingency = failed > 0;
 
   // Derive a paper x paper adjacency from the free-text shared-data items.

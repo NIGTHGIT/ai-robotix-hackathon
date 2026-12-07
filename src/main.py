@@ -432,22 +432,34 @@ def write_bench_report(meta: dict[str, object], dest_path: Path) -> None:
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     per_paper: dict[str, dict[str, object]] = meta.get("per_paper", {})  # type: ignore[assignment]
     n = max(len(per_paper), 1)
+    provider = str(meta.get("provider") or "Offline")
+    model_name = str(meta.get("model") or "")
+    is_openai = "openai" in provider.lower() or model_name.startswith(("gpt-", "o1-", "o3-", "o4-"))
+    pricing = (
+        "`$0.40 / 1M` input tokens, `$1.60 / 1M` output tokens (OpenAI gpt-4.1-mini)"
+        if is_openai
+        else "`$0.075 / 1M` input tokens, `$0.30 / 1M` output tokens (Gemini Flash-Lite)"
+    )
+    completed = int(meta.get("papers_completed", len(per_paper) - sum(1 for r in per_paper.values() if r.get("status") == "contingency")) or 0)
+    failed = int(meta.get("papers_failed", sum(1 for r in per_paper.values() if r.get("status") == "contingency")) or 0)
     lines = [
         f"# Run details (measured {now_str})",
         "",
         f"- **Mode / Model**: `{meta.get('mode')}` (fallback used: `{meta.get('fallback_used')}`)",
-        f"- **Provider**: {meta.get('provider') or 'Offline'}",
-        "- **Pricing assumption (estimated USD)**: `$0.075 / 1M` input tokens, `$0.30 / 1M` output tokens (Gemini Flash-Lite)",
+        f"- **Provider**: {provider}",
+        f"- **Pricing assumption (estimated USD)**: {pricing}",
         f"- **Wall-clock collection time (measured)**: **{meta.get('elapsed_seconds')} s**",
         f"- **Sum of per-paper times (measured)**: **{meta.get('sum_paper_seconds')} s**",
+        f"- **Papers completed**: **{completed} / {len(per_paper)}** (technical failures: **{failed}**)",
         "",
-        "| Paper | Time (s) [measured] | Input tokens [measured] | Output tokens [measured] | Cost USD [estimated] | Model | Verified / Total citations [measured] |",
-        "| :--- | :---: | :---: | :---: | :---: | :--- | :---: |",
+        "| Paper | Status | Time (s) [measured] | Input tokens [measured] | Output tokens [measured] | Cost USD [estimated] | Model | Verified / Total citations [measured] |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :--- | :---: |",
     ]
     for pid, row in per_paper.items():
+        status = str(row.get("status") or "ok")
         lines.append(
-            f"| `{pid}` | {row['elapsed_seconds']} | {row['input_tokens']} | {row['output_tokens']} | "
-            f"${row['cost_usd']:.6f} | `{row['model']}` | {row['verified_citations']}/{row['total_citations']} |"
+            f"| `{pid}` | {status} | {row['elapsed_seconds']} | {row['input_tokens']} | {row['output_tokens']} | "
+            f"${float(row['cost_usd']):.6f} | `{row['model']}` | {row['verified_citations']}/{row['total_citations']} |"
         )
     avg_sec = round(float(meta.get("sum_paper_seconds", 0.0)) / n, 2)
     avg_in = round(int(meta.get("input_tokens", 0)) / n, 1)
@@ -455,11 +467,27 @@ def write_bench_report(meta: dict[str, object], dest_path: Path) -> None:
     avg_cost = float(meta.get("cost_usd", 0.0)) / n
     tot_ver = sum(int(r["verified_citations"]) for r in per_paper.values())
     tot_cit = sum(int(r["total_citations"]) for r in per_paper.values())
-    lines.append(f"| **Average** | **{avg_sec}** | **{avg_in}** | **{avg_out}** | **${avg_cost:.6f}** | — | — |")
+    lines.append(f"| **Average** | — | **{avg_sec}** | **{avg_in}** | **{avg_out}** | **${avg_cost:.6f}** | — | — |")
     lines.append(
-        f"| **Total** | **{meta.get('elapsed_seconds')} (wall)** | **{meta.get('input_tokens')}** | "
+        f"| **Total** | — | **{meta.get('elapsed_seconds')} (wall)** | **{meta.get('input_tokens')}** | "
         f"**{meta.get('output_tokens')}** | **${float(meta.get('cost_usd', 0.0)):.6f}** | — | **{tot_ver}/{tot_cit}** |"
     )
+    if failed:
+        lines.extend(
+            [
+                "",
+                f"> **Nota de honestidad:** {failed} paper(s) con estado `contingency` fallaron antes de revisar la evidencia. "
+                "No reciben recomendación editorial y no cuentan como papers completados.",
+            ]
+        )
+        if any(
+            str(r.get("status")) == "contingency" and int(r.get("input_tokens", 0) or 0) == 0
+            for r in per_paper.values()
+        ):
+            lines.append(
+                "> Los papers `contingency` con 0 tokens provienen de una ejecución anterior a la corrección "
+                "de contabilidad; las ejecuciones actuales conservan los tokens y el costo del intento fallido."
+            )
     dest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

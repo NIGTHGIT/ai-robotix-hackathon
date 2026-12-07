@@ -20,7 +20,7 @@ export function MetricsView({ data, t, onOpenPaper }: Props) {
   const perPaperStats = m.per_paper || {};
   const stats = m.grounding_stats || {};
   const paperIds = Array.from(new Set([...Object.keys(perPaper), ...Object.keys(stats), ...Object.keys(perPaperStats)])).sort();
-  const failedCount = m.papers_failed ?? Object.values(perPaperStats).filter((v) => v.status === "contingency").length;
+  const failedCount = Math.max(m.papers_failed ?? 0, Object.values(perPaperStats).filter((v) => v.status === "contingency").length);
   const totalCount = m.papers_count ?? paperIds.length;
   const completedCount = m.papers_completed ?? Math.max(totalCount - failedCount, 0);
 

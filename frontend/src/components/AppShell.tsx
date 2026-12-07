@@ -123,7 +123,9 @@ export function AppShell({
                   )}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="line-clamp-2 text-xs font-semibold leading-snug">{run.title || run.source}</div>
+                    <div className="line-clamp-2 text-xs font-semibold leading-snug">
+                      {lang === "en" ? (run.title || run.source).replace(/^Colección\b/, "Collection") : (run.title || run.source)}
+                    </div>
                     <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
                       <span className={run.papers_failed ? "font-medium text-amber-700 dark:text-amber-300" : undefined}>
                         {run.papers_failed

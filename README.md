@@ -67,7 +67,7 @@ No delega la aritmética al LLM; ejecuta comprobaciones en Python puro:
 
 ### 4) Selección BM25, Revisión y Crítica Adversarial ([`src/reviewer.py`](src/reviewer.py))
 - **`_select_context_chunks` + `_bm25_score`**: prioriza automáticamente fe de erratas (`correction*`), datos/código, primeras páginas (`Abstract`/introducción) y ordena el resto del PDF mediante un score tipo **BM25** sobre términos de evidencia (`table`, `figure`, `ci`, `p<`, `odds`, `ratio`, `limitation`, `bias`, etc.).
-- **`review_paper_gemini_with_usage`**: llama a `google-genai` (`gemini-3.5-flash-lite` por defecto, con búsqueda web deshabilitada) pidiendo salida estructurada `ReviewDossier` + los hallazgos deterministas de `data_checker.py`. Extrae tokens reales de `response.usage_metadata` y calcula `cost_usd`.
+- **`review_paper_llm_with_usage`**: llama al proveedor activo (OpenAI `gpt-4.1-mini` por defecto si `OPENAI_API_KEY` está presente; Google Gemini como alternativa) con búsqueda web deshabilitada, pidiendo salida estructurada `ReviewDossier` + los hallazgos deterministas de `data_checker.py`. En OpenAI usa JSON mode y valida localmente; si el esquema falla, reintenta con el error de validación como instrucción de reparación. Extrae tokens reales de `usage` y calcula `cost_usd`, conservando el consumo incluso cuando la respuesta es rechazada.
 - **Segunda pasada de Revisor-Crítico (`CriticPassOutput`)**: evalúa el borrador en busca de sesgos metodológicos (selección, confusión, multiplicidad, sobreajuste, generalización) o afirmaciones sobrestimadas, añadiendo hallazgos `[Critic]` a `reporting_gaps` y nuevas preguntas a `questions_for_authors`.
 - **`review_paper_dry_run`**: modo determinista offline para pruebas sin API key.
 - **`build_collection_summary`**: cruza afirmaciones entre papers para detectar posibles desacuerdos numéricos y entidades/cohortes compartidas.
@@ -107,9 +107,12 @@ Las claves se leen únicamente desde variables de entorno (nunca en el repositor
 
 | Variable | Valor por defecto | Proveedor / Modelo exacto | Uso |
 | :--- | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | *(obligatoria sin `--dry-run`)* | Google Gemini API | Autenticación del SDK `google-genai` |
-| `PAPERAUDIT_MODEL` | `gemini-3.5-flash-lite` | Google Gemini (`models/gemini-3.5-flash-lite`) | Extracción, veredictos y crítica |
-| `PAPERAUDIT_FALLBACK_MODEL` | `gemini-2.5-flash-lite` | Google Gemini (`models/gemini-2.5-flash-lite`) | Respaldo automático ante `404`/`403` |
+| `OPENAI_API_KEY` | *(obligatoria sin `--dry-run` si usas OpenAI)* | OpenAI API | Autenticación de `/chat/completions` (ruta principal) |
+| `PAPERAUDIT_PROVIDER` | auto | `openai` o `gemini` | Fuerza el proveedor si hay ambas claves |
+| `PAPERAUDIT_MODEL` | `gpt-4.1-mini` si hay `OPENAI_API_KEY` | OpenAI (`gpt-4.1-mini`) | Extracción, veredictos y crítica |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Endpoint compatible con OpenAI | Proxy o gateway opcional |
+| `GEMINI_API_KEY` | — | Google Gemini API | Alternativa (`PAPERAUDIT_PROVIDER=gemini`) |
+| `PAPERAUDIT_FALLBACK_MODEL` | `gemini-2.5-flash-lite` | Google Gemini | Respaldo automático en la ruta Gemini ante `404`/`403` |
 | `PAPERAUDIT_CONCURRENCY` | `2` | Local (`asyncio`) | Papers concurrentes (respeta límites RPM) |
 
 ---
@@ -120,8 +123,10 @@ Las claves se leen únicamente desde variables de entorno (nunca en el repositor
 
 ### Instalación y ejecución en un comando
 ```bash
-pip install -r requirements.txt && export GEMINI_API_KEY="tu_clave" && make run COLLECTION=./collection
+pip install -r requirements.txt && export OPENAI_API_KEY="tu_clave" && make run COLLECTION=./collection
 ```
+
+> Para usar Google Gemini en su lugar: `export GEMINI_API_KEY="tu_clave" PAPERAUDIT_MODEL="gemini-3.5-flash-lite"`.
 
 ### Otros comandos útiles
 ```bash
