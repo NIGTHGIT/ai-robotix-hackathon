@@ -139,6 +139,7 @@ def _select_context_chunks(
     max_chars: int = 42000,
 ) -> tuple[list[EvidenceChunk], dict[str, object]]:
     """Balance context across corrections, tabular/code summaries, early PDF pages, and BM25 Results/Methods chunks."""
+    chunks = sorted(chunks, key=lambda c: (c.source_file, c.page or 0, c.line_start or 0, c.chunk_id))
     corrections = [c for c in chunks if "correction" in c.source_file.lower()][:3]
     non_pdf_all = [c for c in chunks if c.source_type != "pdf"]
     non_pdf_priority = sorted(
@@ -443,7 +444,10 @@ def _openai_chat_json(
         payload = json.dumps(
             {
                 "model": model_name,
-                "temperature": 0.1,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "seed": 42,
+                "max_tokens": 6000,
                 "response_format": {"type": "json_object"},
                 "messages": messages,
             }
@@ -727,7 +731,8 @@ def review_paper_gemini_with_usage(
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=ReviewDossier,
-                temperature=0.1,
+                temperature=0.0,
+                top_p=1.0,
             ),
         )
     except Exception as exc:
@@ -759,7 +764,8 @@ Deterministic checks: {assets.get('generic_checks', [])}
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=CriticPassOutput,
-                    temperature=0.1,
+                    temperature=0.0,
+                    top_p=1.0,
                 ),
             )
             c_in, c_out = _extract_usage(critic_resp)
@@ -908,7 +914,8 @@ def recover_claims_gemini_with_usage(
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=ClaimRecoveryOutput,
-                temperature=0.1,
+                temperature=0.0,
+                top_p=1.0,
             ),
         )
     except Exception as exc:

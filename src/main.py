@@ -10,13 +10,14 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from data_checker import inspect_paper_assets
 from indexer import discover_paper_dirs, index_paper_folder
-from models import ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier
+from models import ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier, RunManifest
 from reviewer import (
     build_collection_summary,
     classify_api_error,
@@ -25,6 +26,14 @@ from reviewer import (
     resolve_provider,
     review_paper_dry_run,
     review_paper_llm_with_usage,
+)
+from stability import (
+    LLM_DETERMINISTIC_CONFIG,
+    PROMPT_VERSION,
+    build_canonical_claim_registry,
+    classify_run_kind,
+    compute_chunks_hash,
+    compute_documents_hash,
 )
 from verifier import verify_dossier_grounding
 
@@ -219,17 +228,24 @@ def _process_single_paper(
             usage["output_tokens"] += int(r_usage["output_tokens"])
             usage["cost_usd"] = round(float(usage["cost_usd"]) + float(r_usage["cost_usd"]), 6)
             retry, retry_stats = verify_dossier_grounding(retry, chunks_by_id)
-            if retry_stats["verified_citations"] > stats["verified_citations"]:
+            cur_verified_claims = sum(1 for c in dossier.evidence_check if c.verdict == "Verified")
+            retry_verified_claims = sum(1 for c in retry.evidence_check if c.verdict == "Verified")
+            if retry_stats["verified_citations"] > stats["verified_citations"] and retry_verified_claims >= cur_verified_claims:
                 dossier, stats = retry, retry_stats
             elif stats["verified_citations"] == 0:
                 dossier, stats = verify_dossier_grounding(candidate, chunks_by_id)
         except Exception:
             pass
 
+    canonical_records = build_canonical_claim_registry(paper_id, dossier)
     dossier.summary = _clamp_summary_150_words(dossier.summary)
 
     paper_out = out_dir / paper_id
     paper_out.mkdir(parents=True, exist_ok=True)
+    (paper_out / "canonical_claims.json").write_text(
+        json.dumps([r.model_dump() for r in canonical_records], indent=2),
+        encoding="utf-8",
+    )
     (paper_out / "chunks.jsonl").write_text(
         "\n".join(c.model_dump_json() for c in chunks),
         encoding="utf-8",
@@ -397,12 +413,50 @@ def run_pipeline(
     collection_md.extend(["", "## Further evidence needed", *(f"- {x}" for x in summary.further_evidence_needed)])
     (out_dir / "collection_summary.md").write_text("\n".join(collection_md) + "\n", encoding="utf-8")
 
+    docs_hash = compute_documents_hash(paper_dirs)
+    all_chunks: list[EvidenceChunk] = []
+    for pdir in paper_dirs:
+        cfile = out_dir / pdir.name / "chunks.jsonl"
+        if cfile.is_file():
+            for line in cfile.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    all_chunks.append(EvidenceChunk.model_validate_json(line))
+    chunks_hash = compute_chunks_hash(all_chunks)
+    prev_manifests: list[RunManifest] = []
+    hist_dir = out_dir / ".history"
+    if hist_dir.is_dir():
+        for hsub in sorted(hist_dir.iterdir(), reverse=True):
+            mf = hsub / "manifest.json"
+            if mf.is_file():
+                try:
+                    prev_manifests.append(RunManifest.model_validate_json(mf.read_text(encoding="utf-8")))
+                except Exception:
+                    pass
+    manifest = RunManifest(
+        run_id=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S"),
+        created_at_iso=datetime.now(timezone.utc).isoformat(),
+        model="dry-run" if use_dry_run else f"{provider}:{model_name}",
+        prompt_version=PROMPT_VERSION,
+        config=LLM_DETERMINISTIC_CONFIG,
+        documents_hash=docs_hash,
+        chunks_hash=chunks_hash,
+    )
+    run_kind, parent_rid = classify_run_kind(manifest, prev_manifests)
+    manifest.run_kind = run_kind  # type: ignore[assignment]
+    manifest.parent_run_id = parent_rid
+    (out_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+
     elapsed = round(time.perf_counter() - t0, 2)
     prov_label = "OpenAI" if provider == "openai" else "Google Gemini"
     run_meta = {
         "mode": "dry-run" if use_dry_run else f"{provider}:{model_name}",
         "provider": prov_label if not use_dry_run else None,
         "model": model_name if not use_dry_run else None,
+        "prompt_version": PROMPT_VERSION,
+        "run_kind": run_kind,
+        "documents_hash": docs_hash,
+        "chunks_hash": chunks_hash,
+        "llm_config": LLM_DETERMINISTIC_CONFIG,
         "concurrency": conc,
         "fallback_used": fallback_any,
         "papers_count": len(dossiers),

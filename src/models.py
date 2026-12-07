@@ -311,6 +311,23 @@ VerdictType = Literal[
     "Cannot be assessed",
 ]
 
+ScientificStatusType = Literal[
+    "SUPPORTED",
+    "PARTIALLY_SUPPORTED",
+    "CONTRADICTED",
+    "INSUFFICIENT_EVIDENCE",
+    "NOT_ASSESSABLE",
+]
+
+SupportRelationType = Literal[
+    "direct_support",
+    "partial_support",
+    "contradictory",
+    "contextual",
+    "insufficient",
+    "not_found",
+]
+
 RecommendationType = Literal[
     "Accept",
     "Minor revision",
@@ -372,6 +389,48 @@ class Citation(BaseModel):
         default=False,
         description="True only if deterministic grounding check confirmed chunk_id and quote",
     )
+    # Phase 3 provenance fields (kept optional/defaulted for backward compatibility)
+    evidence_id: str = ""
+    document_id: str = ""
+    printed_page_number: str | None = None
+    table_name: str | None = None
+    figure_name: str | None = None
+    original_snippet: str = ""
+    normalized_snippet: str = ""
+    content_hash: str = ""
+    extraction_method: str = "deterministic_index"
+    retrieval_score: float | None = None
+    claim_id: str = ""
+    support_relation: SupportRelationType = "not_found"
+
+
+class CanonicalClaimRecord(BaseModel):
+    """Canonical claim registry entry per document for cross-run stability."""
+
+    claim_id: str
+    document_id: str
+    canonical_text: str
+    original_text: str
+    claim_type: str = "general"
+    subclaims: list[str] = Field(default_factory=list)
+    extraction_version: str = "2026-12-07.phase5.v1"
+    status: ScientificStatusType = "NOT_ASSESSABLE"
+    evidence_ids: list[str] = Field(default_factory=list)
+    alignment_note: str = ""
+
+
+class RunManifest(BaseModel):
+    """Execution provenance manifest distinguishing fresh runs vs exact replays."""
+
+    run_id: str
+    created_at_iso: str
+    run_kind: Literal["fresh", "exact_replay", "config_changed", "docs_changed", "model_changed"] = "fresh"
+    model: str
+    prompt_version: str
+    config: dict[str, object] = Field(default_factory=dict)
+    documents_hash: str = ""
+    chunks_hash: str = ""
+    parent_run_id: str | None = None
 
 
 VerificationCategory = Literal["structural", "quantitative", "methodological", "computational"]
@@ -730,9 +789,12 @@ class ClaimCheck(BaseModel):
     """Assessment of a single numbered claim from the paper."""
 
     claim_id: str | None = None
+    canonical_claim_id: str | None = None
     claim_number: int
     claim_text: str
     verdict: VerdictType
+    scientific_status: ScientificStatusType = "NOT_ASSESSABLE"
+    citation_verification_status: Literal["verified", "partial", "unverified", "none"] = "none"
     rationale: str
     subclaims: list[SubClaimCheck] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)

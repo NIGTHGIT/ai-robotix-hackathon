@@ -724,6 +724,35 @@ def make_handler(out_dir: Path):
                 self._send_json({"runs": list_eval_runs(out_dir)})
                 return
 
+            if req_path == "/api/eval/stability":
+                from stability import compare_two_runs, compute_stability_metrics
+
+                hist_runs = _list_history_runs(out_dir)
+                hist_root = out_dir / ".history"
+                run_dirs: list[Path] = []
+                run_ids: list[str] = []
+                for hr in hist_runs:
+                    rid = str(hr.get("run_id") or "")
+                    rdir = hist_root / rid
+                    if rdir.is_dir():
+                        run_dirs.append(rdir)
+                        run_ids.append(rid)
+                metrics = compute_stability_metrics(run_dirs, run_ids)
+                run_a = qs.get("run_a", [None])[0] or (run_ids[1] if len(run_ids) >= 2 else None)
+                run_b = qs.get("run_b", [None])[0] or (run_ids[0] if len(run_ids) >= 2 else None)
+                comparison = None
+                if run_a and run_b:
+                    dir_a = hist_root / run_a
+                    dir_b = hist_root / run_b
+                    if dir_a.is_dir() and dir_b.is_dir():
+                        comparison = compare_two_runs(dir_a, dir_b, run_a, run_b)
+                self._send_json({
+                    "metrics": metrics,
+                    "available_runs": [{"run_id": r.get("run_id"), "title": r.get("title"), "mode": r.get("mode")} for r in hist_runs if (hist_root / str(r.get("run_id") or "")).is_dir()],
+                    "comparison": comparison,
+                })
+                return
+
             if req_path.startswith("/api/eval/export/"):
                 target_name = req_path[len("/api/eval/export/") :].strip("/")
                 if "." in target_name:
@@ -1087,6 +1116,22 @@ def make_handler(out_dir: Path):
                     self._send_json({"ok": True, "evaluation": rec})
                 except Exception as exc:
                     self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            if req_path == "/api/eval/stability/benchmark":
+                from stability import run_stability_benchmark
+
+                sample_dir = PROJECT_DIR / "data" / "AI_Robotix_Hackathon_Papers"
+                if not sample_dir.is_dir():
+                    self._send_json({"error": "Sample papers directory not found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except json.JSONDecodeError:
+                    payload = {}
+                repeats = max(2, min(int(payload.get("repeats") or 5), 10))
+                report = run_stability_benchmark(sample_dir, repeats=repeats)
+                self._send_json({"ok": True, "benchmark": report})
                 return
 
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)

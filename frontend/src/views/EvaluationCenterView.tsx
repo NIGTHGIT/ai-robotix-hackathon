@@ -36,6 +36,68 @@ export interface EvalSubtest {
   test_nature?: "scientific_capability" | "structural_check";
 }
 
+export interface StabilityMetrics {
+  runs_count: number;
+  run_ids?: string[];
+  papers_count: number;
+  papers?: string[];
+  claim_set_jaccard: number;
+  verdict_agreement: number;
+  citation_agreement: number;
+  evidence_location_accuracy: number;
+  recommendation_agreement: number;
+  confidence_variance: number;
+  cost_variation?: { min: number; max: number; mean: number; stdev: number };
+  time_variation?: { min: number; max: number; mean: number; stdev: number };
+  recurring_errors?: Record<string, number>;
+}
+
+export interface StabilityComparisonPaper {
+  paper_id: string;
+  recommendation_a?: string;
+  recommendation_b?: string;
+  recommendation_changed?: boolean;
+  confidence_a?: string;
+  confidence_b?: string;
+  confidence_changed?: boolean;
+  jaccard?: number;
+  verdict_agreement?: number;
+  citation_agreement?: number;
+  matched?: Array<{
+    claim_id: string;
+    similarity: number;
+    claim_a: string;
+    claim_b: string;
+    verdict_a: string;
+    verdict_b: string;
+    pages_a: number[];
+    pages_b: number[];
+    wording_changed: boolean;
+    verdict_changed: boolean;
+    evidence_changed: boolean;
+    page_changed: boolean;
+    explanation: string;
+  }>;
+  new_claims?: Array<{ claim_id: string; claim_text: string; verdict: string; explanation: string }>;
+  disappeared_claims?: Array<{ claim_id: string; claim_text: string; verdict: string; explanation: string }>;
+}
+
+export interface StabilityPayload {
+  metrics: StabilityMetrics;
+  available_runs: Array<{ run_id: string; title?: string; mode?: string }>;
+  comparison: {
+    run_a_id: string;
+    run_b_id: string;
+    papers_compared: number;
+    claim_set_jaccard: number;
+    verdict_agreement: number;
+    citation_agreement: number;
+    recommendation_agreement: number;
+    confidence_changes: number;
+    per_paper: StabilityComparisonPaper[];
+  } | null;
+}
+
 export interface BenchmarkIntegrity {
   version: string;
   date: string;
@@ -236,10 +298,59 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
     }
   }, [onToast, selectedId]);
 
+  const [stability, setStability] = useState<StabilityPayload | null>(null);
+  const [runA, setRunA] = useState<string>("");
+  const [runB, setRunB] = useState<string>("");
+  const [benchRunning, setBenchRunning] = useState(false);
+
+  const loadStability = useCallback(async (a?: string, b?: string) => {
+    try {
+      const qs = new URLSearchParams();
+      if (a) qs.set("run_a", a);
+      if (b) qs.set("run_b", b);
+      const q = qs.toString() ? `?${qs.toString()}` : "";
+      const res = await fetch(`/api/eval/stability${q}`);
+      if (res.ok) {
+        const j: StabilityPayload = await res.json();
+        setStability(j);
+        if (!a && j.comparison?.run_a_id) setRunA(j.comparison.run_a_id);
+        if (!b && j.comparison?.run_b_id) setRunB(j.comparison.run_b_id);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     void loadHistory();
+    void loadStability();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const runStabilityBench = async () => {
+    setBenchRunning(true);
+    try {
+      const res = await fetch("/api/eval/stability/benchmark", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repeats: 5 }),
+      });
+      const j = await res.json();
+      if (!res.ok) {
+        onToast(j.error || "Stability benchmark failed", "error");
+        return;
+      }
+      onToast(
+        `Benchmark 5x: Jaccard ${(j.benchmark.claim_set_jaccard * 100).toFixed(1)}% · Veredictos ${(j.benchmark.verdict_agreement * 100).toFixed(1)}%`,
+        "success",
+      );
+      await loadStability(runA, runB);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Error", "error");
+    } finally {
+      setBenchRunning(false);
+    }
+  };
 
   const runEval = async () => {
     setRunning(true);
@@ -571,6 +682,152 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
                     </div>
                   ))}
                 </div>
+              </CardContent>
+            </Card>
+          )}
+
+          {/* Stability Testing (Phase 9) */}
+          {stability && (
+            <Card>
+              <CardHeader>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <Activity className="size-4 text-primary" />
+                      Stability Testing
+                    </CardTitle>
+                    <CardDescription>
+                      Consistencia entre ejecuciones reales ({stability.metrics.runs_count} ejecuciones, {stability.metrics.papers_count} artículos)
+                    </CardDescription>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 no-print">
+                    <Badge variant="outline">
+                      Pruebas cubiertas: {activeRun.executed_count}/{activeRun.total_tests}
+                    </Badge>
+                    <Badge variant="outline">
+                      Aprobadas: {activeRun.passed_count} · Fallidas: {activeRun.failed_count}
+                    </Badge>
+                    <Button size="sm" variant="outline" onClick={runStabilityBench} disabled={benchRunning} className="gap-1.5 text-xs">
+                      {benchRunning ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
+                      {benchRunning ? "Ejecutando 5x..." : "Benchmark 5x"}
+                    </Button>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Ejecuciones</div>
+                    <div className="mt-0.5 text-lg font-bold">{stability.metrics.runs_count}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Jaccard Afirmaciones</div>
+                    <div className="mt-0.5 text-lg font-bold text-primary">{(stability.metrics.claim_set_jaccard * 100).toFixed(1)}%</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Acuerdo Veredictos</div>
+                    <div className="mt-0.5 text-lg font-bold text-primary">{(stability.metrics.verdict_agreement * 100).toFixed(1)}%</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Acuerdo Citas</div>
+                    <div className="mt-0.5 text-lg font-bold">{(stability.metrics.citation_agreement * 100).toFixed(1)}%</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Precisión Ubicación</div>
+                    <div className="mt-0.5 text-lg font-bold">{(stability.metrics.evidence_location_accuracy * 100).toFixed(1)}%</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Var. Confianza</div>
+                    <div className="mt-0.5 text-lg font-bold">{stability.metrics.confidence_variance.toFixed(3)}</div>
+                  </div>
+                </div>
+
+                {(stability.metrics.cost_variation || stability.metrics.time_variation) && (
+                  <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+                    {stability.metrics.cost_variation && (
+                      <Badge variant="secondary">
+                        Costo: ${stability.metrics.cost_variation.min.toFixed(4)} – ${stability.metrics.cost_variation.max.toFixed(4)} (σ=${stability.metrics.cost_variation.stdev.toFixed(4)})
+                      </Badge>
+                    )}
+                    {stability.metrics.time_variation && (
+                      <Badge variant="secondary">
+                        Tiempo: {stability.metrics.time_variation.min}s – {stability.metrics.time_variation.max}s (σ={stability.metrics.time_variation.stdev}s)
+                      </Badge>
+                    )}
+                    <Badge variant="secondary">
+                      Acuerdo recomendación: {(stability.metrics.recommendation_agreement * 100).toFixed(0)}%
+                    </Badge>
+                    {stability.metrics.recurring_errors && Object.keys(stability.metrics.recurring_errors).length > 0 && (
+                      <Badge variant="destructive">
+                        Errores recurrentes: {Object.entries(stability.metrics.recurring_errors).map(([k, v]) => `${k} (${v})`).join(", ")}
+                      </Badge>
+                    )}
+                  </div>
+                )}
+
+                {stability.available_runs.length >= 2 && (
+                  <div className="space-y-3 rounded-xl border p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-semibold">Comparar dos ejecuciones por artículo</div>
+                      <div className="flex flex-wrap items-center gap-2 no-print">
+                        <Select value={runA} onValueChange={(v) => { setRunA(v); void loadStability(v, runB); }}>
+                          <SelectTrigger className="h-8 w-52 text-xs"><SelectValue placeholder="Ejecución A" /></SelectTrigger>
+                          <SelectContent>
+                            {stability.available_runs.map((r) => (
+                              <SelectItem key={r.run_id} value={r.run_id}>{r.run_id}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <span className="text-xs text-muted-foreground">vs</span>
+                        <Select value={runB} onValueChange={(v) => { setRunB(v); void loadStability(runA, v); }}>
+                          <SelectTrigger className="h-8 w-52 text-xs"><SelectValue placeholder="Ejecución B" /></SelectTrigger>
+                          <SelectContent>
+                            {stability.available_runs.map((r) => (
+                              <SelectItem key={r.run_id} value={r.run_id}>{r.run_id}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+
+                    {stability.comparison && (
+                      <div className="space-y-2">
+                        {stability.comparison.per_paper.map((p) => (
+                          <div key={p.paper_id} className="rounded-lg border bg-muted/20 p-3 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <strong className="font-mono">{p.paper_id}</strong>
+                              <div className="flex flex-wrap gap-1.5">
+                                <Badge variant="outline">Jaccard {((p.jaccard || 0) * 100).toFixed(0)}%</Badge>
+                                <Badge variant="outline">Veredictos {((p.verdict_agreement || 0) * 100).toFixed(0)}%</Badge>
+                                {p.confidence_changed && (
+                                  <Badge variant="secondary">Confianza: {p.confidence_a} → {p.confidence_b}</Badge>
+                                )}
+                                {(p.new_claims?.length || 0) > 0 && (
+                                  <Badge variant="secondary">+{p.new_claims?.length} nuevas</Badge>
+                                )}
+                                {(p.disappeared_claims?.length || 0) > 0 && (
+                                  <Badge variant="secondary">-{p.disappeared_claims?.length} desaparecidas</Badge>
+                                )}
+                              </div>
+                            </div>
+                            {p.matched && p.matched.some((m) => m.wording_changed || m.verdict_changed || m.evidence_changed || m.page_changed) && (
+                              <ul className="mt-2 space-y-1 text-[11px] text-muted-foreground">
+                                {p.matched
+                                  .filter((m) => m.wording_changed || m.verdict_changed || m.evidence_changed || m.page_changed)
+                                  .slice(0, 4)
+                                  .map((m) => (
+                                    <li key={m.claim_id}>
+                                      <span className="font-mono text-foreground">{m.claim_id}</span>: {m.explanation}
+                                    </li>
+                                  ))}
+                              </ul>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </CardContent>
             </Card>
           )}
