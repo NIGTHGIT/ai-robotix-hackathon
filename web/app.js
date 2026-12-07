@@ -1186,9 +1186,6 @@
     }
   });
 
-  document.getElementById("sidebar-toggle").onclick = () => {
-    document.getElementById("history-sidebar")?.classList.toggle("collapsed");
-  };
   document.getElementById("btn-new-audit").onclick = () => {
     STATE.scanResult = null;
     location.hash = "#/inicio";
