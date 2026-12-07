@@ -1,8 +1,28 @@
 import { useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, FileArchive, FolderUp, Play, RotateCcw, Sparkles, X } from "lucide-react";
-import type { ScanResult, ScannedPaper, OnToast } from "../types";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  FileArchive,
+  FolderUp,
+  Loader2,
+  Play,
+  RotateCcw,
+  Sparkles,
+  UploadCloud,
+  X,
+} from "lucide-react";
+import type { OnToast, ScanResult, ScannedPaper } from "../types";
 import type { TFunc } from "../i18n";
 import { formatBytes } from "../lib/format";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Progress } from "@/components/ui/progress";
+import { Switch } from "@/components/ui/switch";
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 
 interface Props {
   hasApiKey: boolean;
@@ -77,11 +97,86 @@ async function uploadWithRetry(url: string, makeFd: () => FormData, onProgress: 
   throw lastErr;
 }
 
-function PaperWarning({ text }: { text: string }) {
+function PhaseSteps({ t, hasScan, busy, canAudit }: { t: TFunc; hasScan: boolean; busy: boolean; canAudit: boolean }) {
+  const steps = [
+    { label: t("phase_upload"), done: hasScan, active: !hasScan },
+    { label: t("phase_preview"), done: hasScan, active: hasScan && !busy },
+    { label: t("phase_audit"), done: false, active: canAudit },
+  ];
   return (
-    <div className="mt-2 flex items-start gap-2 rounded-lg border-l-4 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
-      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-      <span>{text}</span>
+    <ol className="flex flex-wrap items-center gap-2 text-xs" aria-label={t("upload_phase_uploading")}>
+      {steps.map((step, i) => (
+        <li key={step.label} className="flex items-center gap-2">
+          <span
+            className={`flex size-6 items-center justify-center rounded-full border text-[11px] font-semibold ${
+              step.done
+                ? "border-primary bg-primary text-primary-foreground"
+                : step.active
+                  ? "border-primary text-primary"
+                  : "border-border text-muted-foreground"
+            }`}
+          >
+            {step.done ? <Check className="size-3.5" aria-hidden="true" /> : i + 1}
+          </span>
+          <span className={step.active || step.done ? "font-medium text-foreground" : "text-muted-foreground"}>{step.label}</span>
+          {i < steps.length - 1 && <span className="mx-1 h-px w-6 bg-border" aria-hidden="true" />}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function PaperCard({ p, t, onRemove }: { p: ScannedPaper; t: TFunc; onRemove: () => void }) {
+  const warningText = p.warning_codes?.length ? p.warning_codes.map((w) => t(w.code, w.params)).join(" ") : p.warnings.join(" ");
+  return (
+    <div className="rounded-lg border p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <strong className="truncate text-sm">{p.id}</strong>
+            <Badge variant={p.valid ? "default" : "destructive"} className="rounded-full text-[10px]">
+              {p.valid ? t("badge_ready") : t("badge_not_reviewable")}
+            </Badge>
+          </div>
+          <div className="truncate text-xs text-muted-foreground">{p.short_title}</div>
+        </div>
+        <Button variant="ghost" size="sm" onClick={onRemove}>
+          <X className="size-4" /> {t("remove")}
+        </Button>
+      </div>
+      <div className="mt-2.5 flex flex-wrap gap-1.5 text-xs">
+        <Badge variant="secondary" className="font-normal">📄 {p.counts.paper} {t("type_paper")}</Badge>
+        <Badge variant="secondary" className="font-normal">📎 {p.counts.supplement} {t("type_supplement")}</Badge>
+        <Badge variant="secondary" className="font-normal">📊 {p.counts.data} {t("type_data")}</Badge>
+        <Badge variant="secondary" className="font-normal">💻 {p.counts.code} {t("type_code")}</Badge>
+        <Badge variant="secondary" className="font-normal">📝 {p.counts.documentation} {t("type_docs")}</Badge>
+        <Badge variant="outline" className="font-normal">{formatBytes(p.total_bytes)}</Badge>
+      </div>
+      {warningText && (
+        <Alert variant="warning" className="mt-2.5 py-2">
+          <AlertTriangle />
+          <AlertDescription className="text-xs">{warningText}</AlertDescription>
+        </Alert>
+      )}
+      {p.files.length > 0 && (
+        <Collapsible>
+          <CollapsibleTrigger asChild>
+            <Button variant="ghost" size="sm" className="mt-1 h-7 px-1 text-xs text-muted-foreground">
+              <ChevronDown className="size-3.5" /> {p.files.length} archivos
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <ul className="mt-1 max-h-36 space-y-0.5 overflow-y-auto rounded-md bg-muted/40 p-2 font-mono text-[11px]">
+              {p.files.map((f) => (
+                <li key={f.path} className="flex items-center justify-between gap-3">
+                  <span className="truncate" title={f.path}>{f.path}</span>
+                  <span className="shrink-0 text-muted-foreground">{formatBytes(f.bytes)}</span>
+                </li>
+              ))}
+            </ul>
+          </CollapsibleContent>
+        </Collapsible>
+      )}
     </div>
   );
 }
@@ -92,7 +187,7 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [dryRun, setDryRun] = useState(!hasApiKey);
   const [useCache, setUseCache] = useState(false);
-  const [prog, setProg] = useState<{ active: boolean; done: number; total: number; items: Record<string, FileStatus>; sessionId?: string }>({
+  const [prog, setProg] = useState<{ active: boolean; done: number; total: number; items: Record<string, FileStatus> }>({
     active: false, done: 0, total: 0, items: {},
   });
   const [scanning, setScanning] = useState(false);
@@ -125,7 +220,7 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
 
     if (items.length === 1 && items[0].file.name.toLowerCase().endsWith(".zip")) {
       const zf = items[0].file;
-      setProg({ active: true, done: 0, total: 1, items: { [zf.name]: { status: "uploading", pct: 0 } }, sessionId: sessId });
+      setProg({ active: true, done: 0, total: 1, items: { [zf.name]: { status: "uploading", pct: 0 } } });
       try {
         await uploadWithRetry(
           "/api/upload-zip",
@@ -133,7 +228,7 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
           (pct) => setProg((p) => ({ ...p, items: { ...p.items, [zf.name]: { status: "uploading", pct } } })),
           1,
         );
-        setProg({ active: false, done: 1, total: 1, items: { [zf.name]: { status: "done" } }, sessionId: sessId });
+        setProg({ active: false, done: 1, total: 1, items: { [zf.name]: { status: "done" } } });
         await scanSession(sessId);
       } catch (err) {
         setProg((p) => ({ ...p, active: false, items: { ...p.items, [zf.name]: { status: "failed", error: (err as Error).message } } }));
@@ -145,14 +240,10 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
     const filtered = items.filter(({ relativePath }) =>
       !relativePath.split("/").some((p) => p === "__MACOSX" || p === ".DS_Store" || p.startsWith(".")),
     );
-    if (!filtered.length) {
-      await scanSession(sessId);
-      return;
-    }
 
     const pending: Record<string, FileStatus> = {};
     filtered.forEach(({ relativePath }) => { pending[relativePath] = { status: "pending" }; });
-    setProg((p) => ({ active: true, done: 0, total: filtered.length, items: { ...p.items, ...pending }, sessionId: sessId }));
+    setProg((p) => ({ active: true, done: 0, total: filtered.length, items: { ...p.items, ...pending } }));
 
     let cursor = 0;
     const worker = async () => {
@@ -182,253 +273,241 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
   const validCount = visiblePapers.filter((p) => p.valid).length;
   const failedItems = Object.entries(prog.items).filter(([, v]) => v.status === "failed");
   const showProgress = prog.total > 0;
-
-  const warningText = (p: ScannedPaper) =>
-    p.warning_codes?.length ? p.warning_codes.map((w) => t(w.code, w.params)).join(" ") : p.warnings.join(" ");
+  const pct = prog.total ? Math.round((prog.done / prog.total) * 100) : 0;
 
   return (
-    <div className="space-y-6">
-      <section className="py-2 text-center sm:py-4">
-        <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">{t("hero_title")}</h1>
-        <p className="mx-auto mt-2 max-w-2xl text-sm text-slate-600 dark:text-slate-400">{t("hero_sub")}</p>
+    <div className="space-y-5">
+      <section className="max-w-2xl">
+        <div className="flex items-center gap-2 text-[11px] font-semibold tracking-[0.18em] text-primary uppercase">
+          <span className="inline-block size-1.5 rounded-full bg-primary" aria-hidden="true" /> AI Robotix Hackathon
+        </div>
+        <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">{t("hero_title")}</h1>
+        <p className="mt-2 text-sm text-muted-foreground">{t("hero_sub")}</p>
       </section>
 
+      <PhaseSteps t={t} hasScan={Boolean(scan)} busy={busy} canAudit={validCount > 0 && !busy} />
+
       {!hasApiKey && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
-          ⓘ {t("no_key_notice")}
-        </div>
+        <Alert variant="warning">
+          <AlertTriangle />
+          <AlertTitle className="text-xs">{t("demo_mode")}</AlertTitle>
+          <AlertDescription className="text-xs">{t("no_key_notice")}</AlertDescription>
+        </Alert>
       )}
 
-      <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-        <div
-          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={async (e) => {
-            e.preventDefault();
-            setDragOver(false);
-            if (busy) return;
-            try {
-              await handleEntries(await collectDroppedFiles(e.dataTransfer));
-            } catch (err) {
-              onToast(err instanceof Error ? err.message : "Drop error", "error");
-            }
-          }}
-          aria-busy={busy}
-          className={`rounded-xl border-2 border-dashed p-6 text-center transition sm:p-8 ${
-            dragOver ? "border-blue-500 bg-blue-500/10" : "border-slate-300 bg-slate-50 dark:border-slate-700 dark:bg-slate-800/40"
-          } ${busy ? "opacity-60" : ""}`}
-        >
-          <p className="font-semibold">{busy ? t("upload_phase_uploading") : t("drop_hint")}</p>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("drop_sub")}</p>
-          <p className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500">{t("drop_keyboard_hint")}</p>
-          <div className="mt-4 flex flex-wrap justify-center gap-2.5">
-            <button type="button" disabled={busy} onClick={() => folderRef.current?.click()} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700">
-              <FolderUp className="h-4 w-4" aria-hidden="true" /> {t("pick_folder")}
-            </button>
-            <button type="button" disabled={busy} onClick={() => zipRef.current?.click()} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700">
-              <FileArchive className="h-4 w-4" aria-hidden="true" /> {t("pick_zip")}
-            </button>
-            <button type="button" disabled={busy} onClick={() => scanSession("sample")} className="inline-flex items-center gap-1.5 rounded-lg border border-blue-600/30 bg-blue-600/10 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-600/20 disabled:opacity-40 dark:text-blue-300">
-              <Sparkles className="h-4 w-4" aria-hidden="true" /> {t("sample_btn")}
-            </button>
+      <Card className="gap-4 py-5">
+        <CardHeader className="px-5">
+          <CardTitle className="text-base">1 · {t("phase_upload")}</CardTitle>
+          <CardDescription>{t("drop_sub")}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4 px-5">
+          <div
+            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={async (e) => {
+              e.preventDefault();
+              setDragOver(false);
+              if (busy) return;
+              try {
+                await handleEntries(await collectDroppedFiles(e.dataTransfer));
+              } catch (err) {
+                onToast(err instanceof Error ? err.message : "Drop error", "error");
+              }
+            }}
+            aria-busy={busy}
+            className={`rounded-xl border-2 border-dashed p-6 text-center transition-colors sm:p-8 ${
+              dragOver ? "border-primary bg-accent/60" : "border-border bg-muted/20"
+            } ${busy ? "opacity-60" : ""}`}
+          >
+            <UploadCloud className="mx-auto size-8 text-primary" aria-hidden="true" />
+            <p className="mt-2 font-semibold">{busy ? t("upload_phase_uploading") : t("drop_hint")}</p>
+            <p className="mt-1 text-xs text-muted-foreground">{t("drop_sub")}</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground/80">{t("drop_keyboard_hint")}</p>
+            <div className="mt-4 flex flex-wrap justify-center gap-2.5">
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => folderRef.current?.click()}>
+                <FolderUp className="size-4" /> {t("pick_folder")}
+              </Button>
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => zipRef.current?.click()}>
+                <FileArchive className="size-4" /> {t("pick_zip")}
+              </Button>
+              <Button variant="secondary" size="sm" disabled={busy} onClick={() => scanSession("sample")}>
+                <Sparkles className="size-4" /> {t("sample_btn")}
+              </Button>
+            </div>
+            <input
+              ref={folderRef}
+              type="file"
+              multiple
+              webkitdirectory=""
+              className="hidden"
+              onChange={(e) => {
+                const files = Array.from(e.target.files || []).map((f) => ({ file: f, relativePath: f.webkitRelativePath || f.name }));
+                e.target.value = "";
+                handleEntries(files);
+              }}
+            />
+            <input
+              ref={zipRef}
+              type="file"
+              accept=".zip"
+              className="hidden"
+              onChange={(e) => {
+                const files = Array.from(e.target.files || []).map((f) => ({ file: f, relativePath: f.name }));
+                e.target.value = "";
+                handleEntries(files);
+              }}
+            />
           </div>
-          <input
-            ref={folderRef}
-            type="file"
-            multiple
-            webkitdirectory=""
-            className="hidden"
-            onChange={(e) => {
-              const files = Array.from(e.target.files || []).map((f) => ({ file: f, relativePath: f.webkitRelativePath || f.name }));
-              e.target.value = "";
-              handleEntries(files);
-            }}
-          />
-          <input
-            ref={zipRef}
-            type="file"
-            accept=".zip"
-            className="hidden"
-            onChange={(e) => {
-              const files = Array.from(e.target.files || []).map((f) => ({ file: f, relativePath: f.name }));
-              e.target.value = "";
-              handleEntries(files);
-            }}
-          />
-        </div>
 
-        {showProgress && (
-          <div className="mt-4 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
-              <span>{t("upload_progress_title", { done: prog.done, total: prog.total })}</span>
-              <span>{prog.total ? Math.round((prog.done / prog.total) * 100) : 0}%</span>
+          {showProgress && (
+            <div className="rounded-lg border p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
+                <span>{t("upload_progress_title", { done: prog.done, total: prog.total })}</span>
+                <span>{pct}%</span>
+              </div>
+              <Progress value={pct} className="mt-2" aria-label={t("upload_progress_title", { done: prog.done, total: prog.total })} />
+              <Collapsible defaultOpen>
+                <CollapsibleTrigger asChild>
+                  <Button variant="ghost" size="sm" className="mt-1 h-7 px-1 text-xs text-muted-foreground">
+                    <ChevronDown className="size-3.5" /> {Object.keys(prog.items).length} archivos
+                  </Button>
+                </CollapsibleTrigger>
+                <CollapsibleContent>
+                  <ul className="mt-1 max-h-36 space-y-1 overflow-y-auto text-[11px]">
+                    {Object.entries(prog.items).map(([path, item]) => (
+                      <li key={path} className="flex items-center justify-between gap-3">
+                        <span className="truncate font-mono" title={path}>{path}</span>
+                        <span className={`shrink-0 font-semibold ${
+                          item.status === "failed" ? "text-destructive" :
+                          item.status === "done" ? "text-emerald-600 dark:text-emerald-400" :
+                          "text-muted-foreground"
+                        }`}>
+                          {item.status === "failed" ? t("file_status_failed") :
+                           item.status === "done" ? "✓" :
+                           item.status === "uploading" ? `${item.pct ?? 0}%` :
+                           t("file_status_pending")}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </CollapsibleContent>
+              </Collapsible>
+              {failedItems.length > 0 && lastBatch.current && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={prog.active}
+                  onClick={() => {
+                    const batch = lastBatch.current;
+                    if (batch) handleEntries(batch.items, batch.sessionId);
+                  }}
+                  className="mt-2"
+                >
+                  <RotateCcw className="size-4" /> {t("upload_retry")}
+                </Button>
+              )}
             </div>
-            <div
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={prog.total ? Math.round((prog.done / prog.total) * 100) : 0}
-              aria-label={t("upload_progress_title", { done: prog.done, total: prog.total })}
-              className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800"
-            >
-              <div className="h-full bg-blue-600 transition-all" style={{ width: `${prog.total ? (prog.done / prog.total) * 100 : 0}%` }} />
+          )}
+        </CardContent>
+      </Card>
+
+      {scan ? (
+        <Card className="gap-4 py-5">
+          <CardHeader className="px-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="text-base">2 · {t("preview_title", { papers: visiblePapers.length, size: formatBytes(scan.total_bytes) })}</CardTitle>
+              <Badge variant="secondary" className="font-mono text-[11px]">{t("session_label", { id: scan.session })}</Badge>
             </div>
-            <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto text-[11px]">
-              {Object.entries(prog.items).map(([path, item]) => (
-                <li key={path} className="flex items-center justify-between gap-3">
-                  <span className="truncate font-mono" title={path}>{path}</span>
-                  <span className={`shrink-0 font-semibold ${
-                    item.status === "failed" ? "text-rose-600 dark:text-rose-400" :
-                    item.status === "done" ? "text-emerald-600 dark:text-emerald-400" :
-                    "text-slate-500 dark:text-slate-400"
-                  }`}>
-                    {item.status === "failed" ? t("file_status_failed") :
-                     item.status === "done" ? "✓" :
-                     item.status === "uploading" ? `${item.pct ?? 0}%` :
-                     t("file_status_pending")}
-                  </span>
-                </li>
-              ))}
-            </ul>
-            {failedItems.length > 0 && lastBatch.current && (
-              <button
-                type="button"
-                disabled={prog.active}
-                onClick={() => {
-                  const batch = lastBatch.current;
-                  if (batch) handleEntries(batch.items, batch.sessionId);
-                }}
-                className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" /> {t("upload_retry")}
-              </button>
+          </CardHeader>
+          <CardContent className="space-y-4 px-5">
+            {scan.collection_metadata.files.length > 0 && (
+              <Alert variant="info" className="py-2">
+                <AlertDescription className="text-xs">
+                  {t("metadata_notice")} <strong>{scan.collection_metadata.files.join(", ")}</strong>
+                  {scan.collection_metadata.dois.length > 0 && ` · ${t("metadata_dois")} ${scan.collection_metadata.dois.slice(0, 3).join(", ")}`}
+                </AlertDescription>
+              </Alert>
             )}
-          </div>
-        )}
-      </div>
 
-      {scan && (
-        <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-bold">
-              {t("preview_title", { papers: visiblePapers.length, size: formatBytes(scan.total_bytes) })}
-            </h2>
-            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-              {t("session_label", { id: scan.session })}
-            </span>
-          </div>
-
-          {scan.collection_metadata.files.length > 0 && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300">
-              {t("metadata_notice")} <strong>{scan.collection_metadata.files.join(", ")}</strong>
-              {scan.collection_metadata.dois.length > 0 && ` · ${t("metadata_dois")} ${scan.collection_metadata.dois.slice(0, 3).join(", ")}`}
-            </div>
-          )}
-
-          <details className="rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs dark:border-slate-800" open>
-            <summary className="flex cursor-pointer list-none items-center gap-1.5 font-semibold">
-              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> {t("tree_title")}
-              {scan.has_wrapper && (
-                <span className="ml-1 rounded-full bg-slate-100 px-2 py-0.5 font-normal text-slate-500 dark:bg-slate-800 dark:text-slate-400">{t("scan_wrapper")}</span>
-              )}
-            </summary>
-            <div className="mt-2 space-y-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
-              <div>📁 {scan.session}</div>
-              {scan.collection_metadata.files.length > 0 && (
-                <div className="pl-4">├─ 📄 {scan.collection_metadata.files.join(", ")} <span className="text-slate-400">({t("tree_metadata")})</span></div>
-              )}
-              {(scan.papers || []).map((p) => (
-                <div key={p.id} className="pl-4">
-                  ├─ 📁 {p.id}
-                  <span className="text-slate-400"> · {t("files_count", { count: p.files.length })} · {formatBytes(p.total_bytes)}</span>
-                  {excluded.has(p.id) && <span className="text-rose-500"> · {t("remove")}</span>}
-                </div>
-              ))}
-            </div>
-          </details>
-
-          {visiblePapers.length === 0 ? (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs dark:border-slate-800 dark:bg-slate-800/50">
-              <strong>{t("no_papers_title")}</strong>
-              <p className="mt-1 text-slate-600 dark:text-slate-300">{t("no_papers_body")}</p>
-              <pre className="mt-2 overflow-x-auto text-slate-600 dark:text-slate-300">{t("structure_example")}</pre>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {visiblePapers.map((p) => (
-                <div key={p.id} className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <strong className="text-sm">{p.id}</strong>
-                      <div className="truncate text-xs text-slate-500 dark:text-slate-400">{p.short_title}</div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
-                        p.valid
-                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                          : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
-                      }`}>
-                        {p.valid ? t("badge_ready") : t("badge_not_reviewable")}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setExcluded((prev) => new Set([...prev, p.id]))}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-                      >
-                        <X className="h-3.5 w-3.5" aria-hidden="true" /> {t("remove")}
-                      </button>
-                    </div>
+            <Accordion type="single" collapsible defaultValue="tree">
+              <AccordionItem value="tree" className="rounded-lg border px-3.5">
+                <AccordionTrigger className="py-2.5 text-xs hover:no-underline">
+                  <span className="flex items-center gap-2">
+                    {t("tree_title")}
+                    {scan.has_wrapper && <Badge variant="outline" className="font-normal">{t("scan_wrapper")}</Badge>}
+                  </span>
+                </AccordionTrigger>
+                <AccordionContent>
+                  <div className="space-y-1 font-mono text-[11px] text-muted-foreground">
+                    <div>📁 {scan.session}</div>
+                    {scan.collection_metadata.files.length > 0 && (
+                      <div className="pl-4">├─ 📄 {scan.collection_metadata.files.join(", ")} <span>({t("tree_metadata")})</span></div>
+                    )}
+                    {(scan.papers || []).map((p) => (
+                      <div key={p.id} className="pl-4">
+                        ├─ 📁 {p.id}
+                        <span> · {p.files.length} archivos · {formatBytes(p.total_bytes)}</span>
+                        {excluded.has(p.id) && <span className="text-destructive"> · {t("remove")}</span>}
+                      </div>
+                    ))}
                   </div>
-                  <div className="mt-2.5 flex flex-wrap gap-1.5 text-xs">
-                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 dark:bg-slate-800">📄 {p.counts.paper} {t("type_paper")}</span>
-                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 dark:bg-slate-800">📎 {p.counts.supplement} {t("type_supplement")}</span>
-                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 dark:bg-slate-800">📊 {p.counts.data} {t("type_data")}</span>
-                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 dark:bg-slate-800">💻 {p.counts.code} {t("type_code")}</span>
-                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 dark:bg-slate-800">📝 {p.counts.documentation} {t("type_docs")}</span>
-                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 dark:bg-slate-800">{formatBytes(p.total_bytes)}</span>
-                  </div>
-                  {warningText(p) && <PaperWarning text={warningText(p)} />}
-                </div>
-              ))}
-            </div>
-          )}
+                </AccordionContent>
+              </AccordionItem>
+            </Accordion>
 
-          {excluded.size > 0 && (
-            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>{t("excluded_hint", { count: excluded.size })}</span>
-              <button type="button" onClick={() => setExcluded(new Set())} className="font-semibold text-blue-600 hover:underline dark:text-blue-400">
-                {t("restore")}
-              </button>
-            </div>
-          )}
+            {visiblePapers.length === 0 ? (
+              <div className="rounded-lg border border-dashed bg-muted/30 p-4 text-xs">
+                <strong>{t("no_papers_title")}</strong>
+                <p className="mt-1 text-muted-foreground">{t("no_papers_body")}</p>
+                <pre className="mt-2 overflow-x-auto rounded bg-background/60 p-2 text-[11px] text-muted-foreground">{t("structure_example")}</pre>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {visiblePapers.map((p) => <PaperCard key={p.id} p={p} t={t} onRemove={() => setExcluded((prev) => new Set([...prev, p.id]))} />)}
+              </div>
+            )}
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3 dark:border-slate-800">
-            <div className="flex flex-wrap gap-4 text-xs">
-              <label className="flex cursor-pointer items-center gap-2">
-                <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
-                <span>{t("demo_mode")}</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input type="checkbox" checked={useCache} onChange={(e) => setUseCache(e.target.checked)} />
-                <span>{t("use_cache")}</span>
-              </label>
+            {excluded.size > 0 && (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <span>{t("excluded_hint", { count: excluded.size })}</span>
+                <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setExcluded(new Set())}>{t("restore")}</Button>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
+              <div className="flex flex-wrap items-center gap-5 text-xs">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <Switch checked={dryRun} onCheckedChange={setDryRun} />
+                  <span>{t("demo_mode")}</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <Switch checked={useCache} onCheckedChange={setUseCache} />
+                  <span>{t("use_cache")}</span>
+                </label>
+              </div>
+              <Button
+                disabled={validCount === 0 || busy}
+                title={busy ? t("upload_wait") : undefined}
+                onClick={() => onStartRun(scan.session, Array.from(excluded), dryRun, useCache)}
+              >
+                {busy ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
+                {validCount === 0
+                  ? t("audit_none")
+                  : validCount === 1
+                    ? t("audit_count", { count: validCount })
+                    : t("audit_count_plural", { count: validCount })}
+              </Button>
             </div>
-            <button
-              type="button"
-              disabled={validCount === 0 || busy}
-              title={busy ? t("upload_wait") : undefined}
-              onClick={() => onStartRun(scan.session, Array.from(excluded), dryRun, useCache)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-40 dark:bg-blue-500 dark:text-slate-950"
-            >
-              <Play className="h-3.5 w-3.5" aria-hidden="true" />
-              {validCount === 0
-                ? t("audit_none")
-                : validCount === 1
-                  ? t("audit_count", { count: validCount })
-                  : t("audit_count_plural", { count: validCount })}
-            </button>
-          </div>
-        </div>
+          </CardContent>
+        </Card>
+      ) : (
+        <Card className="border-dashed bg-muted/20 py-6">
+          <CardContent className="px-6 text-center text-sm text-muted-foreground">
+            <p className="font-medium text-foreground">{t("expected_structure")}</p>
+            <p className="mx-auto mt-1 max-w-lg text-xs">{t("drop_sub")}</p>
+            <pre className="mx-auto mt-3 w-fit max-w-full overflow-x-auto rounded-lg bg-background/70 p-3 text-left text-[11px]">{t("structure_example")}</pre>
+          </CardContent>
+        </Card>
       )}
     </div>
   );

@@ -1,6 +1,11 @@
 import type { DashboardData } from "../types";
 import type { TFunc } from "../i18n";
 import { formatCost, formatNumber, formatPercent, formatSeconds } from "../lib/format";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 interface Props {
   data: DashboardData;
@@ -32,65 +37,67 @@ export function MetricsView({ data, t, onOpenPaper }: Props) {
 
   return (
     <div className="space-y-5">
-      <h1 className="text-xl font-bold">{t("metrics_title")}</h1>
+      <h1 className="text-2xl font-bold tracking-tight">{t("metrics_title")}</h1>
 
       <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-4">
         {cards.map(([label, val]) => (
-          <div key={label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-            <div className="text-[11px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">{label}</div>
-            <div className="mt-1 truncate text-base font-bold" title={val}>{val}</div>
-          </div>
+          <Card key={label} className="gap-1 py-4">
+            <CardContent className="px-4">
+              <div className="text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">{label}</div>
+              <div className="mt-1 truncate text-base font-bold" title={val}>{val}</div>
+            </CardContent>
+          </Card>
         ))}
       </div>
 
-      <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="mb-3 text-base font-bold">{t("detail_per_paper")}</h2>
-        {!hasMetrics || paperIds.length === 0 ? (
-          <p className="text-sm text-slate-500 dark:text-slate-400">{t("no_data")}</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 text-xs uppercase text-slate-500 dark:border-slate-800">
-                  <th scope="col" className="px-3 py-2">{t("col_paper")}</th>
-                  <th scope="col" className="px-3 py-2">{t("col_time")}</th>
-                  <th scope="col" className="px-3 py-2">{t("col_grounding")}</th>
-                  <th scope="col" className="px-3 py-2">{t("cost_label")}</th>
-                </tr>
-              </thead>
-              <tbody>
+      <Card className="gap-3 py-5">
+        <CardHeader className="px-5">
+          <CardTitle className="text-base">{t("detail_per_paper")}</CardTitle>
+        </CardHeader>
+        <CardContent className="px-5">
+          {!hasMetrics || paperIds.length === 0 ? (
+            <p className="text-sm text-muted-foreground">{t("no_data")}</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t("col_paper")}</TableHead>
+                  <TableHead>{t("col_time")}</TableHead>
+                  <TableHead>{t("col_grounding")}</TableHead>
+                  <TableHead>{t("cost_label")}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
                 {paperIds.map((pid) => {
                   const s = stats[pid];
                   const rate = s && s.total_citations ? s.verified_citations / s.total_citations : null;
                   return (
-                    <tr key={pid} className="border-b border-slate-100 dark:border-slate-800/70">
-                      <td className="px-3 py-2.5">
-                        <button type="button" onClick={() => onOpenPaper(pid)} className="font-semibold text-blue-600 hover:underline dark:text-blue-400">
+                    <TableRow key={pid}>
+                      <TableCell>
+                        <Button variant="link" className="h-auto p-0 font-semibold" onClick={() => onOpenPaper(pid)}>
                           {pid}
-                        </button>
-                      </td>
-                      <td className="px-3 py-2.5">{perPaper[pid] != null ? formatSeconds(perPaper[pid]) : t("no_data")}</td>
-                      <td className="px-3 py-2.5">
+                        </Button>
+                      </TableCell>
+                      <TableCell>{perPaper[pid] != null ? formatSeconds(perPaper[pid]) : t("no_data")}</TableCell>
+                      <TableCell>
                         {s && s.total_citations ? (
-                          <div className="flex items-center gap-2">
-                            <div className="h-2 w-24 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800" aria-hidden="true">
-                              <div className="h-full bg-emerald-500" style={{ width: `${(rate || 0) * 100}%` }} />
-                            </div>
+                          <div className="flex min-w-52 items-center gap-2">
+                            <Progress value={(rate || 0) * 100} className="h-2 w-24 [&>[data-slot=progress-indicator]]:bg-emerald-500" />
                             <span className="text-xs">{s.verified_citations}/{s.total_citations} ({formatPercent(rate)})</span>
                           </div>
                         ) : (
-                          <span className="text-xs text-slate-500 dark:text-slate-400">{t("no_data")}</span>
+                          <Badge variant="outline" className="font-normal text-muted-foreground">{t("no_data")}</Badge>
                         )}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400">{t("no_data")}</td>
-                    </tr>
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{t("no_data")}</TableCell>
+                    </TableRow>
                   );
                 })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

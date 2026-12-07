@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Copy, Download, Link2 } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, Copy, Download, Link2, MousePointerClick } from "lucide-react";
 import type { Citation, ReviewDossier } from "../types";
 import type { TFunc } from "../i18n";
 import { ConfidenceBadge, StatusBadge } from "../components/Badge";
 import { safeArray } from "../lib/format";
 import { shortTitle } from "./CollectionView";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Separator } from "@/components/ui/separator";
 
 interface Props {
   paper: ReviewDossier;
@@ -26,6 +30,17 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function SectionCard({ id, title, children, className }: { id: string; title: string; children: ReactNode; className?: string }) {
+  return (
+    <Card id={id} className={`dossier-sec gap-3 py-5 ${className || ""}`}>
+      <CardHeader className="px-5">
+        <CardTitle className="text-base">{title}</CardTitle>
+      </CardHeader>
+      <CardContent className="px-5">{children}</CardContent>
+    </Card>
+  );
 }
 
 export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
@@ -96,87 +111,86 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
   const title = meta?.title || shortTitle(paper.paper_id);
 
   return (
-    <div className="space-y-5">
-      <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <button type="button" onClick={onBack} className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">
-              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" /> {t("back_collection")}
-            </button>
-            <h1 className="mt-1.5 text-xl font-bold break-words">{title}</h1>
-            <div className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400">{paper.paper_id}</div>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <StatusBadge label={paper.recommendation} t={t} kind="recommendation" />
-              <ConfidenceBadge value={paper.confidence} t={t} />
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                {t("doi_label")}: {meta?.doi || t("doi_missing")}
-              </span>
+    <div className="space-y-4">
+      <Card className="gap-3 py-5">
+        <CardContent className="px-5">
+          <Button variant="link" size="sm" onClick={onBack} className="h-auto px-0 text-xs">
+            <ArrowLeft className="size-3.5" /> {t("back_collection")}
+          </Button>
+          <div className="mt-1 flex flex-wrap items-start justify-between gap-4">
+            <div className="min-w-0">
+              <h1 className="text-xl font-bold break-words">{title}</h1>
+              <div className="mt-0.5 font-mono text-xs text-muted-foreground">{paper.paper_id}</div>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <StatusBadge label={paper.recommendation} t={t} kind="recommendation" />
+                <ConfidenceBadge value={paper.confidence} t={t} />
+                <Badge variant="outline" className="gap-1 rounded-full font-normal text-muted-foreground">
+                  <span className="font-semibold">{t("doi_label")}:</span> {meta?.doi || t("doi_missing")}
+                </Badge>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" asChild>
+                <a href={`/api/export/${encodeURIComponent(paper.paper_id)}.md`}><Download className="size-4" /> {t("download_md")}</a>
+              </Button>
+              <Button variant="outline" size="sm" asChild>
+                <a href={`/api/export/${encodeURIComponent(paper.paper_id)}.json`}><Download className="size-4" /> {t("download_json")}</a>
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => copy(location.href, t("toast_link_copied"))}>
+                <Link2 className="size-4" /> {t("copy_link")}
+              </Button>
             </div>
           </div>
+        </CardContent>
+      </Card>
 
-          <div className="flex flex-wrap gap-2">
-            <a href={`/api/export/${encodeURIComponent(paper.paper_id)}.md`} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">
-              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t("download_md")}
-            </a>
-            <a href={`/api/export/${encodeURIComponent(paper.paper_id)}.json`} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">
-              <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t("download_json")}
-            </a>
-            <button
-              type="button"
-              onClick={() => copy(location.href, t("toast_link_copied"))}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-            >
-              <Link2 className="h-3.5 w-3.5" aria-hidden="true" /> {t("copy_link")}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div className="grid gap-6 lg:grid-cols-[230px_1fr]">
-        <aside aria-label={t("nav_collection")} className="rounded-xl border border-slate-200 bg-white p-2 lg:sticky lg:top-20 lg:self-start dark:border-slate-800 dark:bg-slate-900">
-          <nav className="flex gap-1 overflow-x-auto lg:block lg:space-y-1">
-            {sections.map(([id, label]) => (
-              <a
-                key={id}
-                href={`#${id}`}
-                aria-current={activeSec === id ? "true" : undefined}
-                onClick={(e) => {
-                  e.preventDefault();
-                  document.getElementById(id)?.scrollIntoView({ behavior: "smooth" });
-                }}
-                className={`block shrink-0 rounded-lg border-l-2 px-3 py-1.5 text-xs whitespace-nowrap transition ${
-                  activeSec === id
-                    ? "border-blue-600 bg-blue-50 font-semibold text-blue-700 dark:border-blue-400 dark:bg-blue-500/10 dark:text-blue-300"
-                    : "border-transparent text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-                }`}
-              >
-                {label}
-              </a>
-            ))}
-          </nav>
+      <div className="grid gap-4 lg:grid-cols-[220px_1fr]">
+        <aside className="lg:sticky lg:top-20 lg:self-start" aria-label={t("toc_label")}>
+          <Card className="gap-0 py-2">
+            <nav className="flex gap-1 overflow-x-auto px-2 lg:block lg:space-y-0.5">
+              {sections.map(([id, label]) => (
+                <a
+                  key={id}
+                  href={`#${id}`}
+                  aria-current={activeSec === id ? "true" : undefined}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    document.getElementById(id)?.scrollIntoView({ behavior: "smooth" });
+                  }}
+                  className={`block shrink-0 rounded-md border-l-2 px-3 py-1.5 text-xs whitespace-nowrap transition-colors ${
+                    activeSec === id
+                      ? "border-primary bg-accent font-semibold text-accent-foreground"
+                      : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </a>
+              ))}
+            </nav>
+          </Card>
         </aside>
 
         <div ref={bodyRef} className="min-w-0 space-y-4">
-          <section id="sec-1" className="dossier-sec rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <h2 className="mb-2 text-base font-bold">1. {t("sec_summary")}</h2>
-            <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300">{paper.summary || t("no_data")}</p>
-          </section>
+          <SectionCard id="sec-1" title={`1. ${t("sec_summary")}`}>
+            <p className="text-sm leading-relaxed text-muted-foreground">{paper.summary || t("no_data")}</p>
+          </SectionCard>
 
-          <section id="sec-2" className="dossier-sec rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <h2 className="mb-2 text-base font-bold">2. {t("sec_claims")}</h2>
+          <SectionCard id="sec-2" title={`2. ${t("sec_claims")}`}>
             {safeArray(paper.main_claims).length ? (
-              <ol className="list-decimal space-y-1.5 pl-5 text-sm text-slate-700 dark:text-slate-300">
+              <ol className="list-decimal space-y-1.5 pl-5 text-sm">
                 {safeArray(paper.main_claims).map((c, i) => <li key={i}>{c}</li>)}
               </ol>
             ) : (
-              <p className="text-sm text-slate-500 dark:text-slate-400">{t("no_claims")}</p>
+              <p className="text-sm text-muted-foreground">{t("no_claims")}</p>
             )}
-          </section>
+          </SectionCard>
 
-          <section id="sec-3" className="dossier-sec rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <h2 className="mb-3 text-base font-bold">3. {t("sec_evidence")}</h2>
+          <SectionCard id="sec-3" title={`3. ${t("sec_evidence")}`}>
+            <div className="mb-3 flex items-start gap-2 rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+              <MousePointerClick className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" /> {t("inspector_hint")}
+            </div>
             {checks.length === 0 ? (
-              <p className="text-sm text-slate-500 dark:text-slate-400">{t("no_data")}</p>
+              <p className="text-sm text-muted-foreground">{t("no_data")}</p>
             ) : (
               <div className="space-y-3">
                 {checks.map((c, idx) => (
@@ -184,10 +198,8 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
                     key={`${c.claim_number}-${idx}`}
                     id={`claim-card-${idx}`}
                     aria-label={t("claim_label", { n: c.claim_number })}
-                    className={`rounded-xl border p-4 transition ${
-                      focusedClaim === idx
-                        ? "border-blue-500 ring-2 ring-blue-500/20 dark:border-blue-400"
-                        : "border-slate-200 dark:border-slate-800"
+                    className={`rounded-lg border p-4 transition-shadow ${
+                      focusedClaim === idx ? "border-primary ring-2 ring-primary/20" : ""
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -195,27 +207,29 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
                       <StatusBadge label={c.verdict} t={t} kind="verdict" />
                     </div>
                     <p className="mt-1.5 text-sm font-medium">{c.claim_text}</p>
-                    <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">{c.rationale}</p>
+                    <p className="mt-1 text-xs text-muted-foreground">{c.rationale}</p>
                     {c.verdict === "Cannot be assessed" && (
-                      <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
+                      <div className="mt-2 rounded-md border bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
                         ⓘ {t("cannot_explain_specific")}
                       </div>
                     )}
                     <div className="mt-2.5 flex flex-wrap gap-1.5">
                       {safeArray(c.citations).length === 0 ? (
-                        <span className="text-xs text-slate-500 dark:text-slate-400">{t("no_citations")}</span>
+                        <span className="text-xs text-muted-foreground">{t("no_citations")}</span>
                       ) : (
                         safeArray(c.citations).map((cit, cIdx) => (
-                          <button
+                          <Button
                             key={`${cit.chunk_id}-${cIdx}`}
                             type="button"
+                            variant="outline"
+                            size="sm"
                             onClick={() => onInspect(safeArray(c.citations), cIdx)}
                             title={`${cit.source_file} · ${cit.location}`}
-                            className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium hover:border-blue-500 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-800 dark:hover:text-blue-400"
+                            className="h-auto max-w-full gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium"
                           >
                             <span aria-hidden="true">{cit.verified ? "✓" : "?"}</span>
                             <span className="truncate">{cit.source_file} · {cit.location}</span>
-                          </button>
+                          </Button>
                         ))
                       )}
                     </div>
@@ -223,84 +237,70 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
                 ))}
               </div>
             )}
-          </section>
+          </SectionCard>
 
-          <section id="sec-4" className="dossier-sec rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <h2 className="mb-3 text-base font-bold">4. {t("sec_data")}</h2>
+          <SectionCard id="sec-4" title={`4. ${t("sec_data")}`}>
             <div className="space-y-3 text-sm">
-              <div>
-                <strong>{t("verified_lbl")}:</strong>
-                <ul className="mt-1 list-disc pl-5 text-slate-700 dark:text-slate-300">
-                  {safeArray(dc.verified).map((x, i) => <li key={i}>{x}</li>)}
-                  {!safeArray(dc.verified).length && <li className="list-none text-slate-500 dark:text-slate-400">{t("no_data")}</li>}
-                </ul>
-              </div>
-              <div>
-                <strong>{t("failed_lbl")}:</strong>
-                <ul className="mt-1 list-disc pl-5 text-rose-700 dark:text-rose-300">
-                  {safeArray(dc.failed).map((x, i) => <li key={i}>{x}</li>)}
-                  {!safeArray(dc.failed).length && <li className="list-none text-slate-500 dark:text-slate-400">{t("no_data")}</li>}
-                </ul>
-              </div>
-              <div>
-                <strong>{t("not_run_lbl")}:</strong>
-                <ul className="mt-1 list-disc pl-5 text-slate-600 dark:text-slate-400">
-                  {safeArray(dc.could_not_run).map((x, i) => <li key={i}>{x}</li>)}
-                  {!safeArray(dc.could_not_run).length && <li className="list-none">{t("no_data")}</li>}
-                </ul>
-              </div>
+              {[
+                { label: t("verified_lbl"), items: safeArray(dc.verified), tone: "text-emerald-700 dark:text-emerald-300" },
+                { label: t("failed_lbl"), items: safeArray(dc.failed), tone: "text-rose-700 dark:text-rose-300" },
+                { label: t("not_run_lbl"), items: safeArray(dc.could_not_run), tone: "text-muted-foreground" },
+              ].map(({ label, items, tone }) => (
+                <div key={label}>
+                  <div className="flex items-center gap-2">
+                    <strong>{label}</strong>
+                    <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{items.length}</Badge>
+                  </div>
+                  <ul className={`mt-1 list-disc pl-5 ${tone}`}>
+                    {items.map((x, i) => <li key={i}>{x}</li>)}
+                    {!items.length && <li className="list-none text-muted-foreground">{t("no_data")}</li>}
+                  </ul>
+                </div>
+              ))}
             </div>
-          </section>
+          </SectionCard>
 
-          <section id="sec-5" className="dossier-sec rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <h2 className="mb-3 text-base font-bold">5. {t("sec_gaps")}</h2>
+          <SectionCard id="sec-5" title={`5. ${t("sec_gaps")}`}>
             <div className="grid gap-4 md:grid-cols-2">
-              <div className="rounded-xl border border-slate-200 p-3.5 text-sm dark:border-slate-800">
-                <strong className="text-xs tracking-wider uppercase">{t("problems_found")}</strong>
-                <ul className="mt-2 list-disc space-y-1 pl-4 text-slate-700 dark:text-slate-300">
-                  {safeArray(rg.documented_problems).map((x, i) => <li key={i}>{x}</li>)}
-                  {!safeArray(rg.documented_problems).length && <li className="list-none text-slate-500 dark:text-slate-400">{t("no_data")}</li>}
-                </ul>
-              </div>
-              <div className="rounded-xl border border-slate-200 p-3.5 text-sm dark:border-slate-800">
-                <strong className="text-xs tracking-wider uppercase">{t("missing_info")}</strong>
-                <ul className="mt-2 list-disc space-y-1 pl-4 text-slate-700 dark:text-slate-300">
-                  {safeArray(rg.missing_information).map((x, i) => <li key={i}>{x}</li>)}
-                  {!safeArray(rg.missing_information).length && <li className="list-none text-slate-500 dark:text-slate-400">{t("no_data")}</li>}
-                </ul>
-              </div>
+              {[
+                { label: t("problems_found"), items: safeArray(rg.documented_problems) },
+                { label: t("missing_info"), items: safeArray(rg.missing_information) },
+              ].map(({ label, items }) => (
+                <div key={label} className="rounded-lg border p-3.5 text-sm">
+                  <strong className="text-xs tracking-wider uppercase">{label}</strong>
+                  <ul className="mt-2 list-disc space-y-1 pl-4 text-muted-foreground">
+                    {items.map((x, i) => <li key={i}>{x}</li>)}
+                    {!items.length && <li className="list-none">{t("no_data")}</li>}
+                  </ul>
+                </div>
+              ))}
             </div>
-          </section>
+          </SectionCard>
 
-          <section id="sec-6" className="dossier-sec rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <h2 className="text-base font-bold">6. {t("sec_questions")}</h2>
-              <button
-                type="button"
-                onClick={() => copy(safeArray(paper.questions_for_authors).join("\n"), t("toast_questions_copied"))}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-              >
-                <Copy className="h-3.5 w-3.5" aria-hidden="true" /> {t("copy_questions")}
-              </button>
+          <SectionCard id="sec-6" title={`6. ${t("sec_questions")}`}>
+            <div className="mb-2 flex justify-end">
+              <Button variant="outline" size="sm" onClick={() => copy(safeArray(paper.questions_for_authors).join("\n"), t("toast_questions_copied"))}>
+                <Copy className="size-4" /> {t("copy_questions")}
+              </Button>
             </div>
             {safeArray(paper.questions_for_authors).length ? (
-              <ul className="list-disc space-y-1 pl-5 text-sm text-slate-700 dark:text-slate-300">
+              <ul className="list-disc space-y-1 pl-5 text-sm">
                 {safeArray(paper.questions_for_authors).map((q, i) => <li key={i}>{q}</li>)}
               </ul>
             ) : (
-              <p className="text-sm text-slate-500 dark:text-slate-400">{t("no_questions")}</p>
+              <p className="text-sm text-muted-foreground">{t("no_questions")}</p>
             )}
-          </section>
+          </SectionCard>
 
-          <section id="sec-7" className="dossier-sec rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <h2 className="mb-2 text-base font-bold">7. {t("sec_rec")}</h2>
-            <div className="mb-2 flex flex-wrap items-center gap-2">
+          <SectionCard id="sec-7" title={`7. ${t("sec_rec")}`}>
+            <div className="flex flex-wrap items-center gap-2">
               <StatusBadge label={paper.recommendation} t={t} kind="recommendation" />
               <ConfidenceBadge value={paper.confidence} t={t} />
             </div>
-            <h3 className="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">{t("rec_rationale")}</h3>
-            <p className="mt-1 text-sm text-slate-700 dark:text-slate-300">{paper.recommendation_rationale || t("no_data")}</p>
-          </section>
+            <Separator className="my-3" />
+            <h3 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">{t("rec_rationale")}</h3>
+            <p className="mt-1 text-sm">{paper.recommendation_rationale || t("no_data")}</p>
+          </SectionCard>
         </div>
       </div>
     </div>

@@ -1,4 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { AlertTriangle } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
+import { Button } from "./ui/button";
 
 interface Props {
   children: ReactNode;
@@ -32,17 +35,16 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (!this.state.hasError) return this.props.children;
     return (
-      <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-6">
-        <h2 className="text-base font-bold text-rose-700 dark:text-rose-300">{this.props.title}</h2>
-        <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">{this.props.body}</p>
-        <button
-          type="button"
-          onClick={this.reset}
-          className="mt-3 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 dark:bg-blue-500 dark:text-slate-950"
-        >
-          {this.props.retryLabel}
-        </button>
-      </div>
+      <Alert variant="destructive">
+        <AlertTriangle />
+        <AlertTitle>{this.props.title}</AlertTitle>
+        <AlertDescription>
+          <p>{this.props.body}</p>
+          <Button variant="outline" size="sm" onClick={this.reset} className="mt-2">
+            {this.props.retryLabel}
+          </Button>
+        </AlertDescription>
+      </Alert>
     );
   }
 }

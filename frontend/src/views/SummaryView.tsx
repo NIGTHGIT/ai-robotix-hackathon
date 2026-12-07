@@ -3,6 +3,10 @@ import type { DashboardData } from "../types";
 import type { TFunc } from "../i18n";
 import { StatusBadge } from "../components/Badge";
 import { safeArray } from "../lib/format";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 interface Props {
   data: DashboardData;
@@ -16,22 +20,17 @@ function papersMentioned(text: string, paperIds: string[]): string[] {
   return paperIds.filter((id) => low.includes(id.toLowerCase()));
 }
 
-function LinkedItem({ text, paperIds, t, onOpenPaper }: { text: string; paperIds: string[]; t: TFunc; onOpenPaper: (id: string) => void }) {
+function LinkedItem({ text, paperIds, onOpenPaper }: { text: string; paperIds: string[]; onOpenPaper: (id: string) => void }) {
   const mentioned = papersMentioned(text, paperIds);
   return (
-    <li className="text-sm text-slate-700 dark:text-slate-300">
+    <li className="text-sm">
       <span>{text}</span>
       {mentioned.length > 0 && (
         <span className="mt-1 flex flex-wrap gap-1.5">
           {mentioned.map((id) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => onOpenPaper(id)}
-              className="rounded-full border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-700 hover:bg-blue-500/20 dark:text-blue-300"
-            >
+            <Button key={id} variant="outline" size="sm" onClick={() => onOpenPaper(id)} className="h-6 rounded-full px-2 font-mono text-[11px]">
               {id} ↗
-            </button>
+            </Button>
           ))}
         </span>
       )}
@@ -64,123 +63,137 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
   const hasMatrix = involved.length > 0;
   const hasSummary = conflicts.length > 0 || shared.length > 0 || further.length > 0;
 
-  const block = (title: string, items: string[], emptyText = t("no_data")) => (
-    <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-      <h2 className="mb-2 text-base font-bold">{title}</h2>
-      {items.length ? (
-        <ul className="list-disc space-y-2 pl-5">
-          {items.map((x, i) => <LinkedItem key={i} text={x} paperIds={paperIds} t={t} onOpenPaper={onOpenPaper} />)}
-        </ul>
-      ) : (
-        <p className="text-sm text-slate-500 dark:text-slate-400">{emptyText}</p>
-      )}
-    </section>
+  const listBlock = (title: string, items: string[], emptyText = t("no_data")) => (
+    <Card className="gap-3 py-5">
+      <CardHeader className="px-5">
+        <CardTitle className="text-base">{title}</CardTitle>
+      </CardHeader>
+      <CardContent className="px-5">
+        {items.length ? (
+          <ul className="list-disc space-y-2 pl-5">
+            {items.map((x, i) => <LinkedItem key={i} text={x} paperIds={paperIds} onOpenPaper={onOpenPaper} />)}
+          </ul>
+        ) : (
+          <p className="text-sm text-muted-foreground">{emptyText}</p>
+        )}
+      </CardContent>
+    </Card>
   );
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-xl font-bold">{t("summary_title")}</h1>
+        <h1 className="text-2xl font-bold tracking-tight">{t("summary_title")}</h1>
         <div className="flex gap-2">
-          <a href="/api/export/collection.md" className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900">
-            <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t("download_md")}
-          </a>
-          <a href="/api/export/collection.json" className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900">
-            <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t("download_json")}
-          </a>
+          <Button variant="outline" size="sm" asChild>
+            <a href="/api/export/collection.md"><Download className="size-4" /> {t("download_md")}</a>
+          </Button>
+          <Button variant="outline" size="sm" asChild>
+            <a href="/api/export/collection.json"><Download className="size-4" /> {t("download_json")}</a>
+          </Button>
         </div>
       </div>
 
       {!hasSummary ? (
-        <div className="rounded-xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
-          <p className="text-sm font-semibold">{t("summary_empty_title")}</p>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("summary_empty_body")}</p>
-        </div>
+        <Card className="py-10 text-center">
+          <CardContent className="px-6">
+            <p className="text-sm font-semibold">{t("summary_empty_title")}</p>
+            <p className="mt-1 text-xs text-muted-foreground">{t("summary_empty_body")}</p>
+          </CardContent>
+        </Card>
       ) : (
         <>
-          {block(t("conflicts_title"), conflicts)}
+          <div className="grid gap-4 md:grid-cols-2">
+            {listBlock(t("conflicts_title"), conflicts)}
+            {listBlock(t("further_title"), further)}
+          </div>
 
-          <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <h2 className="mb-2 flex items-center gap-1.5 text-base font-bold">
-              <Network className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" /> {t("shared_title")}
-            </h2>
-            {shared.length ? (
-              <>
-                <ul className="list-disc space-y-2 pl-5">
-                  {shared.map((x, i) => <LinkedItem key={i} text={x} paperIds={paperIds} t={t} onOpenPaper={onOpenPaper} />)}
-                </ul>
-                {hasMatrix && (
-                  <div className="mt-4 overflow-x-auto">
-                    <table className="border-collapse text-left text-sm">
-                      <caption className="mb-1 text-left text-xs text-slate-500 dark:text-slate-400">{t("shared_matrix_caption")}</caption>
-                      <thead>
-                        <tr className="border-b border-slate-200 text-xs uppercase text-slate-500 dark:border-slate-800">
-                          <th scope="col" className="px-2 py-2">{t("matrix_paper")}</th>
+          <Card className="gap-3 py-5">
+            <CardHeader className="px-5">
+              <CardTitle className="flex items-center gap-1.5 text-base">
+                <Network className="size-4 text-primary" aria-hidden="true" /> {t("shared_title")}
+              </CardTitle>
+              <CardDescription>{t("shared_matrix_caption")}</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4 px-5">
+              {shared.length ? (
+                <>
+                  <ul className="list-disc space-y-2 pl-5">
+                    {shared.map((x, i) => <LinkedItem key={i} text={x} paperIds={paperIds} onOpenPaper={onOpenPaper} />)}
+                  </ul>
+                  {hasMatrix ? (
+                    <Table className="w-auto">
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>{t("matrix_paper")}</TableHead>
                           {involved.map((id) => (
-                            <th key={id} scope="col" className="px-2 py-2 font-mono text-[10px]" title={id}>{id.slice(0, 8)}</th>
+                            <TableHead key={id} className="font-mono text-[10px]" title={id}>{id.slice(0, 8)}</TableHead>
                           ))}
-                        </tr>
-                      </thead>
-                      <tbody>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
                         {involved.map((row) => (
-                          <tr key={row} className="border-b border-slate-100 dark:border-slate-800/70">
-                            <th scope="row" className="px-2 py-2 font-mono text-[11px] font-semibold" title={row}>{row}</th>
+                          <TableRow key={row}>
+                            <TableHead scope="row" className="font-mono text-[11px] font-semibold normal-case" title={row}>{row}</TableHead>
                             {involved.map((col) => (
-                              <td key={col} className="px-2 py-2 text-center">
+                              <TableCell key={col} className="text-center">
                                 {row === col ? (
-                                  <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
+                                  <span className="text-muted-foreground/40" aria-hidden="true">·</span>
                                 ) : pairs.get(row)?.has(col) ? (
-                                  <span className="text-blue-600 dark:text-blue-400" aria-label={`${row} ↔ ${col}`}>●</span>
+                                  <span className="text-primary" aria-label={`${row} ↔ ${col}`}>●</span>
                                 ) : (
-                                  <span className="text-slate-200 dark:text-slate-700" aria-hidden="true">○</span>
+                                  <span className="text-muted-foreground/30" aria-hidden="true">○</span>
                                 )}
-                              </td>
+                              </TableCell>
                             ))}
-                          </tr>
+                          </TableRow>
                         ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-                {!hasMatrix && <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">{t("matrix_none")}</p>}
-              </>
-            ) : (
-              <p className="text-sm text-slate-500 dark:text-slate-400">{t("no_data")}</p>
-            )}
-          </section>
-
-          {block(t("further_title"), further)}
+                      </TableBody>
+                    </Table>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">{t("matrix_none")}</p>
+                  )}
+                </>
+              ) : (
+                <p className="text-sm text-muted-foreground">{t("no_data")}</p>
+              )}
+            </CardContent>
+          </Card>
         </>
       )}
 
       {papers.length > 0 && (
-        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <h2 className="mb-3 text-base font-bold">{t("nav_collection")}</h2>
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 text-xs uppercase text-slate-500 dark:border-slate-800">
-                  <th scope="col" className="px-3 py-2">{t("col_paper")}</th>
-                  <th scope="col" className="px-3 py-2">{t("col_rec")}</th>
-                  <th scope="col" className="px-3 py-2">{t("problems_found")}</th>
-                </tr>
-              </thead>
-              <tbody>
+        <Card className="gap-3 py-5">
+          <CardHeader className="px-5">
+            <CardTitle className="text-base">{t("nav_collection")}</CardTitle>
+          </CardHeader>
+          <CardContent className="px-5">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t("col_paper")}</TableHead>
+                  <TableHead>{t("col_rec")}</TableHead>
+                  <TableHead>{t("problems_found")}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
                 {papers.map((p) => (
-                  <tr key={p.paper_id} className="border-b border-slate-100 dark:border-slate-800/70">
-                    <td className="px-3 py-2.5">
-                      <button type="button" onClick={() => onOpenPaper(p.paper_id)} className="font-semibold text-blue-600 hover:underline dark:text-blue-400">
+                  <TableRow key={p.paper_id}>
+                    <TableCell>
+                      <Button variant="link" className="h-auto p-0 font-semibold" onClick={() => onOpenPaper(p.paper_id)}>
                         {p.paper_id}
-                      </button>
-                    </td>
-                    <td className="px-3 py-2.5"><StatusBadge label={p.recommendation} t={t} kind="recommendation" /></td>
-                    <td className="px-3 py-2.5">{safeArray(p.reporting_gaps?.documented_problems).length}</td>
-                  </tr>
+                      </Button>
+                    </TableCell>
+                    <TableCell><StatusBadge label={p.recommendation} t={t} kind="recommendation" /></TableCell>
+                    <TableCell>
+                      <Badge variant="secondary" className="font-mono">{safeArray(p.reporting_gaps?.documented_problems).length}</Badge>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
       )}
     </div>
   );

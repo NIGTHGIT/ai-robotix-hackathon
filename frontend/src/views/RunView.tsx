@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, Clock, CircleDollarSign, Cpu, Upload } from "lucide-react";
+import { CheckCircle2, CircleDollarSign, Clock, Cpu, Loader2, Upload } from "lucide-react";
 import type { DashboardData, RunStatus } from "../types";
 import type { TFunc } from "../i18n";
 import { formatCost, formatNumber, formatSeconds, safeArray } from "../lib/format";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
 
 interface Props {
   t: TFunc;
@@ -32,6 +37,17 @@ function paperStatusLabel(t: TFunc, status: string): string {
     queued: "status_queued",
   };
   return t(map[status] || "status_processing");
+}
+
+function Stat({ icon: Icon, label, value }: { icon: typeof Clock; label: string; value: string }) {
+  return (
+    <div className="rounded-lg border p-3">
+      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
+        <Icon className="size-3.5" aria-hidden="true" /> {label}
+      </div>
+      <div className="mt-1 text-lg font-bold">{value}</div>
+    </div>
+  );
 }
 
 export function RunView({ t, onOpenPaper, onFinished }: Props) {
@@ -77,71 +93,58 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
 
   return (
     <div className="space-y-4">
-      <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h1 className="text-lg font-bold">
-            {t("run_title")}
-            <span className="ml-2 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-              {status?.mode || "idle"}
+      <Card className="gap-4 py-5">
+        <CardHeader className="px-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-lg">
+              {t("run_title")}
+              <Badge variant="secondary" className="font-mono text-[11px] font-normal">{status?.mode || "idle"}</Badge>
+              {running && <Loader2 className="size-4 animate-spin text-primary" aria-hidden="true" />}
+            </CardTitle>
+            <span className="text-sm text-muted-foreground">
+              {t("run_progress", { done: status?.completed_papers ?? 0, total: status?.total_papers ?? 0 })} · {formatSeconds(status?.elapsed_seconds)}
             </span>
-          </h1>
-          <span className="text-sm text-slate-500 dark:text-slate-400">
-            {t("run_progress", { done: status?.completed_papers ?? 0, total: status?.total_papers ?? 0 })} · {formatSeconds(status?.elapsed_seconds)}
-          </span>
-        </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4 px-5">
+          <Progress
+            value={status?.progress_pct ?? 0}
+            aria-label={t("run_progress", { done: status?.completed_papers ?? 0, total: status?.total_papers ?? 0 })}
+            className={finished ? "[&>[data-slot=progress-indicator]]:bg-emerald-500" : undefined}
+          />
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <Stat icon={Clock} label={t("run_time")} value={formatSeconds(status?.elapsed_seconds)} />
+            <Stat icon={Cpu} label={t("run_tokens")} value={showTotals ? `${formatNumber(metrics.input_tokens)} / ${formatNumber(metrics.output_tokens)}` : "—"} />
+            <Stat icon={CircleDollarSign} label={t("run_cost")} value={showTotals ? formatCost(metrics.cost_usd) : "—"} />
+            <Stat icon={CheckCircle2} label={t("kpi_papers")} value={`${status?.completed_papers ?? 0} / ${status?.total_papers ?? 0}`} />
+          </div>
 
-        <div
-          role="progressbar"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={status?.progress_pct ?? 0}
-          aria-label={t("run_progress", { done: status?.completed_papers ?? 0, total: status?.total_papers ?? 0 })}
-          className="my-4 h-2.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800"
-        >
-          <div className={`h-full transition-all ${finished ? "bg-emerald-500" : "bg-blue-600"}`} style={{ width: `${status?.progress_pct ?? 0}%` }} />
-        </div>
-
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div className="rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
-            <div className="flex items-center gap-1.5 font-semibold text-slate-500 dark:text-slate-400"><Clock className="h-3.5 w-3.5" aria-hidden="true" /> {t("run_time")}</div>
-            <div className="mt-1 text-lg font-bold">{formatSeconds(status?.elapsed_seconds)}</div>
-          </div>
-          <div className="rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
-            <div className="flex items-center gap-1.5 font-semibold text-slate-500 dark:text-slate-400"><Cpu className="h-3.5 w-3.5" aria-hidden="true" /> {t("run_tokens")}</div>
-            <div className="mt-1 text-lg font-bold">{showTotals ? `${formatNumber(metrics.input_tokens)} / ${formatNumber(metrics.output_tokens)}` : "—"}</div>
-          </div>
-          <div className="rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
-            <div className="flex items-center gap-1.5 font-semibold text-slate-500 dark:text-slate-400"><CircleDollarSign className="h-3.5 w-3.5" aria-hidden="true" /> {t("run_cost")}</div>
-            <div className="mt-1 text-lg font-bold">{showTotals ? formatCost(metrics.cost_usd) : "—"}</div>
-          </div>
-          <div className="rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
-            <div className="flex items-center gap-1.5 font-semibold text-slate-500 dark:text-slate-400"><CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" /> {t("kpi_papers")}</div>
-            <div className="mt-1 text-lg font-bold">{status?.completed_papers ?? 0} / {status?.total_papers ?? 0}</div>
-          </div>
-        </div>
-
-        {status?.last_error && (
-          <div role="alert" className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
-            <strong>{t("run_error_title")}: </strong>{status.last_error}
-          </div>
-        )}
-        {fetchError && (
-          <div role="alert" className="mt-4 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
-            {fetchError}
-          </div>
-        )}
-      </div>
+          {status?.last_error && (
+            <Alert variant="destructive">
+              <AlertTitle>{t("run_error_title")}</AlertTitle>
+              <AlertDescription>{status.last_error}</AlertDescription>
+            </Alert>
+          )}
+          {fetchError && (
+            <Alert variant="warning">
+              <AlertDescription>{fetchError}</AlertDescription>
+            </Alert>
+          )}
+        </CardContent>
+      </Card>
 
       {papers.length === 0 ? (
-        <div className="rounded-xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
-          <p className="text-sm font-semibold">{running ? t("run_preparing") : t("run_idle")}</p>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("run_idle_hint")}</p>
-          {!running && (
-            <a href="#/upload" className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 dark:bg-blue-500 dark:text-slate-950">
-              <Upload className="h-3.5 w-3.5" aria-hidden="true" /> {t("nav_upload")}
-            </a>
-          )}
-        </div>
+        <Card className="py-10 text-center">
+          <CardContent className="px-6">
+            <p className="text-sm font-semibold">{running ? t("run_preparing") : t("run_idle")}</p>
+            <p className="mt-1 text-xs text-muted-foreground">{t("run_idle_hint")}</p>
+            {!running && (
+              <Button asChild className="mt-3">
+                <a href="#/upload"><Upload className="size-4" /> {t("nav_upload")}</a>
+              </Button>
+            )}
+          </CardContent>
+        </Card>
       ) : (
         <div className="space-y-3">
           {papers.map(([pid, st]) => {
@@ -153,51 +156,47 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
             const isContingency = Boolean(ready) && (rationale.includes("fallback") || (allCannot && ready?.confidence === "Low"));
             const paperActiveIdx = isDone ? STAGE_KEYS.length : isCurrent ? Math.max(activeIdx, 1) : 0;
             return (
-              <div key={pid} className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <strong className="text-sm">{pid}</strong>
-                  <div className="flex items-center gap-2">
-                    {isContingency && (
-                      <span title={t("contingency_hint")} className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-700 dark:text-amber-300">
-                        {t("contingency_badge")}
-                      </span>
-                    )}
-                    {isDone ? (
-                      <button
-                        type="button"
-                        onClick={() => onOpenPaper(pid)}
-                        className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700 dark:bg-blue-500 dark:text-slate-950"
-                      >
-                        {t("run_open_dossier")}
-                      </button>
-                    ) : (
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs dark:bg-slate-800">
-                        {running ? paperStatusLabel(t, st) : t("status_queued")}
-                      </span>
-                    )}
+              <Card key={pid} className="gap-3 py-4">
+                <CardContent className="px-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <strong className="text-sm">{pid}</strong>
+                    <div className="flex items-center gap-2">
+                      {isContingency && (
+                        <Badge variant="outline" title={t("contingency_hint")} className="rounded-full border-amber-500/30 bg-amber-500/10 font-normal text-amber-700 dark:text-amber-300">
+                          {t("contingency_badge")}
+                        </Badge>
+                      )}
+                      {isDone ? (
+                        <Button size="sm" onClick={() => onOpenPaper(pid)}>{t("run_open_dossier")}</Button>
+                      ) : (
+                        <Badge variant="secondary" className="rounded-full font-normal">
+                          {running ? paperStatusLabel(t, st) : t("status_queued")}
+                        </Badge>
+                      )}
+                    </div>
                   </div>
-                </div>
-                <ol className="mt-2.5 flex flex-wrap gap-1.5" aria-label={t("run_title")}>
-                  {STAGE_KEYS.map((key, idx) => {
-                    const state = isDone || idx < paperActiveIdx ? "done" : idx === paperActiveIdx && (isCurrent || running) ? "current" : "pending";
-                    return (
-                      <li
-                        key={key}
-                        aria-current={state === "current" ? "step" : undefined}
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                          state === "done"
-                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                            : state === "current"
-                              ? "bg-blue-500/15 text-blue-700 dark:text-blue-300"
-                              : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
-                        }`}
-                      >
-                        {t(key)}
-                      </li>
-                    );
-                  })}
-                </ol>
-              </div>
+                  <ol className="mt-2.5 flex flex-wrap gap-1.5" aria-label={t("run_title")}>
+                    {STAGE_KEYS.map((key, idx) => {
+                      const state = isDone || idx < paperActiveIdx ? "done" : idx === paperActiveIdx && (isCurrent || running) ? "current" : "pending";
+                      return (
+                        <li
+                          key={key}
+                          aria-current={state === "current" ? "step" : undefined}
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                            state === "done"
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              : state === "current"
+                                ? "bg-primary/15 text-primary"
+                                : "bg-muted text-muted-foreground"
+                          }`}
+                        >
+                          {t(key)}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </CardContent>
+              </Card>
             );
           })}
         </div>
