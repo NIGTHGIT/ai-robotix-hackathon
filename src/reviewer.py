@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from collections import Counter, deque
 from pathlib import Path
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from models import (
     Citation,
@@ -99,6 +99,8 @@ _RATE_LIMITER = _RateLimiter()
 def classify_api_error(exc: Exception) -> tuple[str, bool]:
     """Classify an API exception into (cause, is_transient)."""
     msg = str(exc).lower()
+    if isinstance(exc, ValidationError) or "validation error" in msg or "literal_error" in msg:
+        return "schema_validation", True
     if any(k in msg for k in ("perday", "per_day", "requestsperday", "daily quota", "daily limit")):
         return "daily_quota_exhausted", False
     if any(k in msg for k in ("context length", "token limit", "too many tokens", "maximum context", "413")):
@@ -341,6 +343,36 @@ def resolve_provider(model_name: str | None = None) -> str:
     return "gemini"
 
 
+def estimate_cost_usd(model_name: str, input_tokens: int, output_tokens: int) -> float:
+    """Estimate USD cost for a model call using the same pricing table as the review paths."""
+    m = (model_name or "").lower()
+    if "4o-mini" in m:
+        return round((input_tokens * 0.15 + output_tokens * 0.60) / 1_000_000.0, 6)
+    if m.startswith(("gpt-", "o1-", "o3-", "o4-")) or "/gpt-" in m or resolve_provider(model_name) == "openai":
+        return round((input_tokens * 0.40 + output_tokens * 1.60) / 1_000_000.0, 6)
+    return round((input_tokens * 0.075 + output_tokens * 0.30) / 1_000_000.0, 6)
+
+
+def _repair_note(schema_cls: type[BaseModel], exc: Exception) -> str:
+    """Build a corrective instruction for a model response that failed schema validation."""
+    hints = ""
+    if schema_cls is ReviewDossier:
+        hints = (
+            ' Use exactly these values: `evidence_check[].verdict` and `subclaims[].verdict` in '
+            '["Supported", "Partially supported", "Not supported", "Cannot be assessed"]; '
+            '`recommendation` in ["Accept", "Minor revision", "Major revision", "Reject"]; '
+            '`confidence` in ["High", "Medium", "Low"]; '
+            '`data_and_code_check.quantitative_checks[].status` in '
+            '["verified", "discrepancy", "not_reproducible"].'
+        )
+    return (
+        "Your previous JSON response did not match the required schema. "
+        f"Validation error:\n{str(exc)[:1500]}\n"
+        "Return the COMPLETE corrected JSON object only, keeping every required field."
+        f"{hints}"
+    )
+
+
 def _openai_chat_json(
     prompt: str,
     schema_cls: type[BaseModel],
@@ -348,27 +380,28 @@ def _openai_chat_json(
     telemetry: dict[str, object],
     est_tokens: int,
 ) -> tuple[BaseModel, int, int]:
-    """Call OpenAI-compatible /chat/completions using stdlib urllib with retries, rate limit, and JSON schema."""
+    """Call an OpenAI-compatible /chat/completions endpoint.
+
+    JSON mode only guarantees syntactically valid JSON, so responses are validated
+    locally. Invalid ones get a repair turn that includes the validation error, and
+    token usage from failed validations is preserved in telemetry so a rejected
+    dossier is never accounted as a $0 call.
+    """
     api_key = os.environ["OPENAI_API_KEY"]
     base_url = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
     url = f"{base_url}/chat/completions"
 
     schema_json = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
-    sys_msg = (
-        "You are a scientific peer reviewer. Respond ONLY with a single valid JSON object "
-        f"conforming strictly to this JSON Schema:\n{schema_json}"
-    )
-    payload = json.dumps(
+    messages: list[dict[str, str]] = [
         {
-            "model": model_name,
-            "temperature": 0.1,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": sys_msg},
-                {"role": "user", "content": prompt},
-            ],
-        }
-    ).encode("utf-8")
+            "role": "system",
+            "content": (
+                "You are a scientific peer reviewer. Respond ONLY with a single valid JSON object "
+                f"conforming strictly to this JSON Schema:\n{schema_json}"
+            ),
+        },
+        {"role": "user", "content": prompt},
+    ]
 
     max_retries = max(0, int(os.environ.get("PAPERAUDIT_MAX_RETRIES", "5")))
     base_delays = (2.0, 5.0, 10.0, 20.0, 35.0)
@@ -378,6 +411,15 @@ def _openai_chat_json(
         wait_rl = _RATE_LIMITER.acquire(est_tokens=est_tokens)
         if wait_rl > 0:
             telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + wait_rl, 3)
+
+        payload = json.dumps(
+            {
+                "model": model_name,
+                "temperature": 0.1,
+                "response_format": {"type": "json_object"},
+                "messages": messages,
+            }
+        ).encode("utf-8")
         req = urllib.request.Request(
             url,
             data=payload,
@@ -387,14 +429,10 @@ def _openai_chat_json(
             },
             method="POST",
         )
+
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
-            content = raw["choices"][0]["message"]["content"]
-            usage = raw.get("usage") or {}
-            in_tok = int(usage.get("prompt_tokens") or 0)
-            out_tok = int(usage.get("completion_tokens") or 0)
-            return schema_cls.model_validate_json(content), in_tok, out_tok
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
             wrapped = RuntimeError(f"HTTP {exc.code}: {err_body}")
@@ -413,6 +451,7 @@ def _openai_chat_json(
             telemetry["retries"] = int(telemetry.get("retries", 0)) + 1
             telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + sleep_s, 3)
             time.sleep(sleep_s)
+            continue
         except Exception as exc:
             cause, is_transient = classify_api_error(exc)
             telemetry["last_error_cause"] = cause
@@ -423,6 +462,48 @@ def _openai_chat_json(
             telemetry["retries"] = int(telemetry.get("retries", 0)) + 1
             telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + sleep_s, 3)
             time.sleep(sleep_s)
+            continue
+
+        try:
+            content = raw["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            telemetry["last_error_cause"] = "malformed_response"
+            if attempt >= max_retries:
+                raise RuntimeError(f"Malformed chat completion response: {raw!r}") from exc
+            last_exc = RuntimeError(f"Malformed chat completion response: {raw!r}")
+            time.sleep(1.0)
+            continue
+
+        usage = raw.get("usage") or {}
+        in_tok = int(usage.get("prompt_tokens") or 0)
+        out_tok = int(usage.get("completion_tokens") or 0)
+
+        try:
+            return schema_cls.model_validate_json(content), in_tok, out_tok
+        except ValidationError as ve:
+            telemetry["last_error_cause"] = "schema_validation"
+            if attempt >= max_retries:
+                err = RuntimeError(
+                    f"Schema validation failed for {schema_cls.__name__} after {attempt + 1} attempt(s): {ve}"
+                )
+                setattr(
+                    err,
+                    "paper_telemetry",
+                    {**telemetry, "input_tokens": in_tok, "output_tokens": out_tok},
+                )
+                raise err from ve
+            telemetry["retries"] = int(telemetry.get("retries", 0)) + 1
+            messages = [
+                messages[0],
+                messages[1],
+                {"role": "assistant", "content": str(content)[:12000]},
+                {"role": "user", "content": _repair_note(schema_cls, ve)},
+            ]
+            sleep_s = min(2.0 + attempt, 6.0) + random.uniform(0.25, 1.0)
+            telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + sleep_s, 3)
+            time.sleep(sleep_s)
+            continue
+
     raise last_exc  # pragma: no cover
 
 
@@ -494,7 +575,8 @@ def review_paper_openai_with_usage(
     try:
         dossier_obj, in_tok, out_tok = _openai_chat_json(prompt, ReviewDossier, model_name, telemetry, est_tokens)
     except Exception as exc:
-        setattr(exc, "paper_telemetry", telemetry)
+        existing = getattr(exc, "paper_telemetry", {}) or {}
+        setattr(exc, "paper_telemetry", {**telemetry, **existing})
         raise
 
     dossier = ReviewDossier.model_validate(dossier_obj)
@@ -522,10 +604,7 @@ Deterministic checks: {assets.get('generic_checks', [])}
             pass
 
     # Approximate OpenAI mini pricing ($0.40/1M in, $1.60/1M out for gpt-4.1-mini; $0.15/$0.60 for 4o-mini)
-    if "4o-mini" in model_name:
-        cost_usd = round((in_tok * 0.15 + out_tok * 0.60) / 1_000_000.0, 6)
-    else:
-        cost_usd = round((in_tok * 0.40 + out_tok * 1.60) / 1_000_000.0, 6)
+    cost_usd = estimate_cost_usd(model_name, in_tok, out_tok)
 
     return dossier, {
         "input_tokens": in_tok,
@@ -613,7 +692,11 @@ def review_paper_gemini_with_usage(
         setattr(exc, "paper_telemetry", telemetry)
         raise
     in_tok, out_tok = _extract_usage(response)
-    dossier = ReviewDossier.model_validate_json(response.text)
+    try:
+        dossier = ReviewDossier.model_validate_json(response.text)
+    except ValidationError as ve:
+        setattr(ve, "paper_telemetry", {**telemetry, "input_tokens": in_tok, "output_tokens": out_tok})
+        raise
 
     # Adversarial critic second pass (skip during citation-repair retry to save cost)
     if not repair_invalid_citations:
@@ -651,7 +734,7 @@ Deterministic checks: {assets.get('generic_checks', [])}
             pass
 
     # Approximate Gemini Flash-Lite pricing ($0.075 / 1M input, $0.30 / 1M output)
-    cost_usd = round((in_tok * 0.075 + out_tok * 0.30) / 1_000_000.0, 6)
+    cost_usd = estimate_cost_usd(model_used, in_tok, out_tok)
     return dossier, {
         "input_tokens": in_tok,
         "output_tokens": out_tok,
@@ -764,11 +847,23 @@ def render_dossier_markdown(dossier: ReviewDossier) -> str:
     lines = [
         f"# Review Dossier: {dossier.paper_id}",
         "",
-        "## Resumen",
-        dossier.summary,
-        "",
-        "## Afirmaciones principales",
     ]
+    if dossier.audit_status == "contingency":
+        lines.extend(
+            [
+                "> **Paper no evaluable:** la auditoría falló antes de revisar la evidencia. "
+                "Este informe registra el fallo técnico; no es una revisión del paper.",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## Resumen",
+            dossier.summary,
+            "",
+            "## Afirmaciones principales",
+        ]
+    )
     for i, claim in enumerate(dossier.main_claims, start=1):
         lines.append(f"{i}. {claim}")
 
@@ -831,16 +926,25 @@ def render_dossier_markdown(dossier: ReviewDossier) -> str:
     for q in dossier.questions_for_authors:
         lines.append(f"- {q}")
 
-    lines.extend(
-        [
-            "",
-            "## Recomendación",
-            f"**{dossier.recommendation}** (Confidence: {dossier.confidence})",
-            "",
-            dossier.recommendation_rationale,
-            "",
-        ]
-    )
+    lines.extend(["", "## Recomendación"])
+    if dossier.audit_status == "contingency":
+        lines.extend(
+            [
+                "**No evaluable** — fallo técnico durante la auditoría; no se emite recomendación editorial.",
+                "",
+                dossier.recommendation_rationale,
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"**{dossier.recommendation}** (Confidence: {dossier.confidence})",
+                "",
+                dossier.recommendation_rationale,
+                "",
+            ]
+        )
     if dossier.strengths:
         lines.append(f"- **Strengths:** {dossier.strengths}")
     if dossier.weaknesses:

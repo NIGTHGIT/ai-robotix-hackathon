@@ -125,7 +125,13 @@ export function AppShell({
                   <div className="min-w-0 flex-1">
                     <div className="line-clamp-2 text-xs font-semibold leading-snug">{run.title || run.source}</div>
                     <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                      <span>{run.papers_count} {run.papers_count === 1 ? "paper" : "papers"}</span>
+                      <span className={run.papers_failed ? "font-medium text-amber-700 dark:text-amber-300" : undefined}>
+                        {run.papers_failed
+                          ? lang === "es"
+                            ? `${run.papers_completed ?? Math.max(run.papers_count - run.papers_failed, 0)} / ${run.papers_count} evaluados`
+                            : `${run.papers_completed ?? Math.max(run.papers_count - run.papers_failed, 0)} / ${run.papers_count} assessed`
+                          : `${run.papers_count} ${run.papers_count === 1 ? "paper" : "papers"}`}
+                      </span>
                       <span>·</span>
                       <span>${Number(run.cost_usd || 0).toFixed(4)}</span>
                     </div>

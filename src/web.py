@@ -476,9 +476,13 @@ def _archive_run(out_dir: Path, source: str, mode: str) -> str | None:
         "mode": mode,
         "title": label,
         "papers_count": len(paper_ids),
+        "papers_completed": int(metrics.get("papers_completed", len(paper_ids)) or len(paper_ids)),
+        "papers_failed": int(metrics.get("papers_failed", 0) or 0),
         "paper_ids": paper_ids,
-        "elapsed_seconds": metrics.get("total_elapsed_seconds", 0),
-        "cost_usd": metrics.get("total_estimated_cost_usd", 0),
+        "elapsed_seconds": metrics.get("elapsed_seconds", metrics.get("total_elapsed_seconds", 0)) or 0,
+        "cost_usd": metrics.get("cost_usd", metrics.get("total_estimated_cost_usd", 0)) or 0,
+        "input_tokens": metrics.get("input_tokens", 0) or 0,
+        "output_tokens": metrics.get("output_tokens", 0) or 0,
     }
     (hist_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     _sync_history_db(out_dir)
@@ -492,8 +496,28 @@ def _sync_history_db(out_dir: Path) -> list[dict]:
     if hist_root.is_dir():
         for meta_file in hist_root.glob("*/meta.json"):
             data = _load_json(meta_file)
-            if isinstance(data, dict) and data.get("run_id"):
-                runs.append(data)
+            if not (isinstance(data, dict) and data.get("run_id")):
+                continue
+            # Backfill totals for older snapshots written before the key fix.
+            if not data.get("elapsed_seconds") or not data.get("cost_usd"):
+                metrics_file = meta_file.parent / "run_metrics.json"
+                metrics = _load_json(metrics_file) if metrics_file.is_file() else {}
+                if isinstance(metrics, dict):
+                    data["elapsed_seconds"] = data.get("elapsed_seconds") or metrics.get("elapsed_seconds") or 0
+                    data["cost_usd"] = data.get("cost_usd") or metrics.get("cost_usd") or 0
+                    data["input_tokens"] = data.get("input_tokens") or metrics.get("input_tokens") or 0
+                    data["output_tokens"] = data.get("output_tokens") or metrics.get("output_tokens") or 0
+                    per_paper = metrics.get("per_paper")
+                    derived_failed = 0
+                    if isinstance(per_paper, dict):
+                        derived_failed = sum(
+                            1 for v in per_paper.values() if isinstance(v, dict) and v.get("status") == "contingency"
+                        )
+                    data["papers_failed"] = data.get("papers_failed") or metrics.get("papers_failed") or derived_failed
+                    data["papers_completed"] = data.get("papers_completed") or metrics.get("papers_completed") or max(
+                        int(data.get("papers_count") or len(per_paper or {})) - int(data["papers_failed"]), 0
+                    )
+            runs.append(data)
     runs.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
     db_dir = out_dir / ".db"
     db_dir.mkdir(parents=True, exist_ok=True)
@@ -514,11 +538,7 @@ def _ensure_current_in_history(out_dir: Path) -> None:
 
 def _list_history_runs(out_dir: Path) -> list[dict]:
     _ensure_current_in_history(out_dir)
-    db_file = out_dir / ".db" / "history.json"
-    if db_file.is_file():
-        data = _load_json(db_file)
-        if isinstance(data, dict) and isinstance(data.get("runs"), list):
-            return data["runs"]
+    # Always resync so totals and backfills stay correct for runs archived by older builds.
     return _sync_history_db(out_dir)
 
 

@@ -64,6 +64,19 @@ export function StatusBadge({ label, t, kind = "auto" }: { label?: string | null
 
 const CONFIDENCE_DOTS: Record<string, number> = { Low: 1, Medium: 2, High: 3 };
 
+export function ContingencyBadge({ t, title }: { t?: TFunc; title?: string }) {
+  return (
+    <Badge
+      variant="outline"
+      title={title || (t ? t("contingency_hint") : undefined)}
+      className="gap-1.5 rounded-full border-amber-500/40 bg-amber-500/10 px-2.5 py-0.5 font-semibold whitespace-nowrap text-amber-800 dark:text-amber-300"
+    >
+      <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+      <span>{t ? t("contingency_badge_short") : "Not assessable"}</span>
+    </Badge>
+  );
+}
+
 export function ConfidenceBadge({ value, t }: { value?: string | null; t?: TFunc }) {
   const raw = value || "";
   const filled = CONFIDENCE_DOTS[raw] ?? 0;

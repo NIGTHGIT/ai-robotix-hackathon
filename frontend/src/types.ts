@@ -79,6 +79,8 @@ export interface ReviewDossier {
   strengths?: string[];
   weaknesses?: string[];
   audit_limitations?: string[];
+  /** "contingency" marks a technical failure: never render its recommendation as a verdict. */
+  audit_status?: "complete" | "contingency";
 }
 
 export interface EvidenceChunk {
@@ -111,7 +113,7 @@ export interface PerPaperStat {
   omitted_chunks?: number;
   verified_citations?: number;
   total_citations?: number;
-  grounding_rate?: number;
+  grounding_rate?: number | null;
 }
 
 export interface RunMetrics {
@@ -120,6 +122,8 @@ export interface RunMetrics {
   model?: string | null;
   concurrency?: number;
   papers_count?: number;
+  papers_completed?: number;
+  papers_failed?: number;
   cache_hits?: number;
   elapsed_seconds?: number;
   wall_time_seconds?: number;
@@ -131,7 +135,7 @@ export interface RunMetrics {
   input_tokens?: number;
   output_tokens?: number;
   cost_usd?: number;
-  grounding_stats?: Record<string, { total_citations: number; verified_citations: number; grounding_rate: number }>;
+  grounding_stats?: Record<string, { total_citations: number; verified_citations: number; grounding_rate: number | null }>;
 }
 
 export interface HistoryRun {
@@ -141,9 +145,13 @@ export interface HistoryRun {
   mode: string;
   title: string;
   papers_count: number;
+  papers_completed?: number;
+  papers_failed?: number;
   paper_ids: string[];
   elapsed_seconds: number;
   cost_usd: number;
+  input_tokens?: number;
+  output_tokens?: number;
 }
 
 export interface CollectionSummary {

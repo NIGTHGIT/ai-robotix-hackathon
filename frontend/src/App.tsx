@@ -206,6 +206,7 @@ export function App() {
   const activeRoute = hash.startsWith("#/paper/") ? "collection" : rawRoute === "inicio" ? "upload" : rawRoute;
   const paperId = hash.startsWith("#/paper/") ? decodeURIComponent(hash.slice("#/paper/".length)) : null;
   const activePaper = paperId ? (data?.papers || []).find((p) => p.paper_id === paperId) : null;
+  const activePaperStat = paperId ? data?.metrics?.per_paper?.[paperId] : undefined;
 
   useEffect(() => {
     const routeTitle = hash.startsWith("#/paper/")
@@ -274,6 +275,8 @@ export function App() {
             setInspector({ open: true, paperId, citations, idx });
           }}
           onToast={showToast}
+          contingency={activePaperStat?.status === "contingency" || activePaper.audit_status === "contingency"}
+          errorCause={activePaperStat?.error_cause ?? null}
         />
       );
     }

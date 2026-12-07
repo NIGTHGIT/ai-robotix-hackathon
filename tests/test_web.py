@@ -223,3 +223,31 @@ def test_history_list_switch_and_delete(web_server: str) -> None:
     del_res = json.loads(_OPENER.open(del_req).read().decode("utf-8"))
     assert del_res["ok"] is True
     assert del_res["deleted"] == run_id
+
+
+def test_history_meta_uses_run_metrics_totals(tmp_path: Path) -> None:
+    out_dir = tmp_path / "outputs"
+    paper_out = out_dir / "p1"
+    paper_out.mkdir(parents=True)
+    (paper_out / "dossier.json").write_text(json.dumps({"paper_id": "p1"}), encoding="utf-8")
+    (out_dir / "run_metrics.json").write_text(
+        json.dumps(
+            {
+                "elapsed_seconds": 12.5,
+                "cost_usd": 0.25,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "papers_completed": 0,
+                "papers_failed": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    run_id = web_mod._archive_run(out_dir, source="sess_test", mode="openai:gpt-4.1-mini")
+    assert run_id
+    meta = json.loads((out_dir / ".history" / run_id / "meta.json").read_text(encoding="utf-8"))
+    assert meta["elapsed_seconds"] == 12.5
+    assert meta["cost_usd"] == 0.25
+    assert meta["input_tokens"] == 1000
+    assert meta["papers_failed"] == 1

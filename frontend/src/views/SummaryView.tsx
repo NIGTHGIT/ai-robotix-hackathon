@@ -1,8 +1,9 @@
-import { Download, Network } from "lucide-react";
+import { AlertTriangle, Download, Network } from "lucide-react";
 import type { DashboardData } from "../types";
 import type { TFunc } from "../i18n";
-import { StatusBadge } from "../components/Badge";
+import { ContingencyBadge, StatusBadge } from "../components/Badge";
 import { safeArray } from "../lib/format";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -45,6 +46,15 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
   const conflicts = safeArray(cs.conflicting_findings);
   const shared = safeArray(cs.shared_data_studies);
   const further = safeArray(cs.further_evidence_needed);
+
+  const contingencyIds = new Set<string>();
+  papers.forEach((p) => {
+    if (p.audit_status === "contingency" || data.metrics?.per_paper?.[p.paper_id]?.status === "contingency") {
+      contingencyIds.add(p.paper_id);
+    }
+  });
+  const failed = data.metrics?.papers_failed ?? contingencyIds.size;
+  const hasContingency = failed > 0;
 
   // Derive a paper x paper adjacency from the free-text shared-data items.
   const pairs = new Map<string, Set<string>>();
@@ -93,6 +103,14 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
           </Button>
         </div>
       </div>
+
+      {hasContingency && (
+        <Alert variant="warning">
+          <AlertTriangle className="size-4" aria-hidden="true" />
+          <AlertTitle>{t("contingency_run_summary", { failed, total: papers.length })}</AlertTitle>
+          <AlertDescription>{t("contingency_run_hint")}</AlertDescription>
+        </Alert>
+      )}
 
       {!hasSummary ? (
         <Card className="py-10 text-center">
@@ -184,7 +202,9 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
                         {p.paper_id}
                       </Button>
                     </TableCell>
-                    <TableCell><StatusBadge label={p.recommendation} t={t} kind="recommendation" /></TableCell>
+                    <TableCell>
+                      {contingencyIds.has(p.paper_id) ? <ContingencyBadge t={t} /> : <StatusBadge label={p.recommendation} t={t} kind="recommendation" />}
+                    </TableCell>
                     <TableCell>
                       <Badge variant="secondary" className="font-mono">{safeArray(p.reporting_gaps?.documented_problems).length}</Badge>
                     </TableCell>

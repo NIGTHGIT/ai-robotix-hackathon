@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, CircleDollarSign, Clock, Cpu, Loader2, Upload } from "lucide-react";
+import { AlertTriangle, CheckCircle2, CircleDollarSign, Clock, Cpu, Loader2, Upload } from "lucide-react";
 import type { DashboardData, RunStatus } from "../types";
 import type { TFunc } from "../i18n";
 import { formatCost, formatNumber, formatSeconds, safeArray } from "../lib/format";
+import { ContingencyBadge } from "../components/Badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -90,6 +91,9 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
   const activeIdx = activeStageIndex(status?.stage);
   const metrics = dash?.metrics || {};
   const showTotals = finished && (metrics.input_tokens != null || metrics.cost_usd != null);
+  const failedCount = metrics.papers_failed ?? Object.values(metrics.per_paper || {}).filter((v) => v.status === "contingency").length;
+  const totalCount = metrics.papers_count ?? (papers.length || status?.total_papers || 0);
+  const completedCount = metrics.papers_completed ?? Math.max(totalCount - failedCount, 0);
 
   return (
     <div className="space-y-4">
@@ -121,7 +125,7 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
             <Stat icon={Clock} label={t("run_time")} value={formatSeconds(status?.elapsed_seconds)} />
             <Stat icon={Cpu} label={t("run_tokens")} value={showTotals ? `${formatNumber(metrics.input_tokens)} / ${formatNumber(metrics.output_tokens)}` : "—"} />
             <Stat icon={CircleDollarSign} label={t("run_cost")} value={showTotals ? formatCost(metrics.cost_usd) : "—"} />
-            <Stat icon={CheckCircle2} label={t("kpi_papers")} value={`${status?.completed_papers ?? 0} / ${status?.total_papers ?? 0}`} />
+            <Stat icon={CheckCircle2} label={t("kpi_papers")} value={finished ? `${completedCount} / ${totalCount}` : `${status?.completed_papers ?? 0} / ${status?.total_papers ?? 0}`} />
           </div>
           {showTotals && (metrics.total_retries != null || metrics.retry_wait_seconds != null) && (
             <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
@@ -129,6 +133,16 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
               <Badge variant="outline">Espera en reintentos/límite: {formatSeconds(metrics.retry_wait_seconds)}</Badge>
               <Badge variant="outline">429s: {metrics.rate_limit_429_count ?? 0}</Badge>
             </div>
+          )}
+
+          {finished && failedCount > 0 && (
+            <Alert variant="warning">
+              <AlertTriangle className="size-4" aria-hidden="true" />
+              <AlertTitle>
+                {t("contingency_run_summary", { failed: failedCount, total: totalCount })}
+              </AlertTitle>
+              <AlertDescription>{t("contingency_run_hint")}</AlertDescription>
+            </Alert>
           )}
 
           {status?.last_error && (
@@ -163,9 +177,8 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
             const isDone = st === "done";
             const isCurrent = status?.current_paper === pid && !isDone;
             const ready = safeArray(dash?.papers).find((p) => p.paper_id === pid);
-            const rationale = (ready?.recommendation_rationale || "").toLowerCase();
-            const allCannot = ready ? safeArray(ready.evidence_check).length > 0 && safeArray(ready.evidence_check).every((c) => c.verdict === "Cannot be assessed") : false;
-            const isContingency = Boolean(ready) && (rationale.includes("fallback") || (allCannot && ready?.confidence === "Low"));
+            const stat = metrics.per_paper?.[pid];
+            const isContingency = stat?.status === "contingency" || ready?.audit_status === "contingency";
             const paperActiveIdx = isDone ? STAGE_KEYS.length : isCurrent ? Math.max(activeIdx, 1) : 0;
             return (
               <Card key={pid} className="gap-3 py-4">
@@ -173,11 +186,7 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <strong className="text-sm">{pid}</strong>
                     <div className="flex items-center gap-2">
-                      {isContingency && (
-                        <Badge variant="outline" title={t("contingency_hint")} className="rounded-full border-amber-500/30 bg-amber-500/10 font-normal text-amber-700 dark:text-amber-300">
-                          {t("contingency_badge")}
-                        </Badge>
-                      )}
+                      {isContingency && <ContingencyBadge t={t} title={stat?.error_cause || undefined} />}
                       {isDone ? (
                         <Button size="sm" onClick={() => onOpenPaper(pid)}>{t("run_open_dossier")}</Button>
                       ) : (
@@ -187,26 +196,32 @@ export function RunView({ t, onOpenPaper, onFinished }: Props) {
                       )}
                     </div>
                   </div>
-                  <ol className="mt-2.5 flex flex-wrap gap-1.5" aria-label={t("run_title")}>
-                    {STAGE_KEYS.map((key, idx) => {
-                      const state = isDone || idx < paperActiveIdx ? "done" : idx === paperActiveIdx && (isCurrent || running) ? "current" : "pending";
-                      return (
-                        <li
-                          key={key}
-                          aria-current={state === "current" ? "step" : undefined}
-                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                            state === "done"
-                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                              : state === "current"
-                                ? "bg-primary/15 text-primary"
-                                : "bg-muted text-muted-foreground"
-                          }`}
-                        >
-                          {t(key)}
-                        </li>
-                      );
-                    })}
-                  </ol>
+                  {isContingency ? (
+                    <p className="mt-2.5 text-xs text-muted-foreground">
+                      {stat?.error_cause ? t("contingency_cause", { cause: stat.error_cause }) : t("contingency_hint")} · {t("contingency_rerun")}
+                    </p>
+                  ) : (
+                    <ol className="mt-2.5 flex flex-wrap gap-1.5" aria-label={t("run_title")}>
+                      {STAGE_KEYS.map((key, idx) => {
+                        const state = isDone || idx < paperActiveIdx ? "done" : idx === paperActiveIdx && (isCurrent || running) ? "current" : "pending";
+                        return (
+                          <li
+                            key={key}
+                            aria-current={state === "current" ? "step" : undefined}
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                              state === "done"
+                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                : state === "current"
+                                  ? "bg-primary/15 text-primary"
+                                  : "bg-muted text-muted-foreground"
+                            }`}
+                          >
+                            {t(key)}
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  )}
                 </CardContent>
               </Card>
             );

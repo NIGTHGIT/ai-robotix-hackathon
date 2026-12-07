@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { ArrowUpRight, BadgeCheck, CircleDollarSign, Clock, FileText, ListChecks, Search, UploadCloud, Layers } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, BadgeCheck, CircleDollarSign, Clock, FileText, ListChecks, Search, UploadCloud, Layers } from "lucide-react";
 import type { DashboardData } from "../types";
 import { recommendationKey, type TFunc } from "../i18n";
-import { ConfidenceBadge, StatusBadge, statusKind } from "../components/Badge";
+import { ConfidenceBadge, ContingencyBadge, StatusBadge, statusKind } from "../components/Badge";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -49,6 +50,16 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
   const m = data.metrics || {};
   const stats = m.grounding_stats || {};
 
+  const contingencyIds = new Set<string>();
+  papers.forEach((p) => {
+    if (p.audit_status === "contingency" || m.per_paper?.[p.paper_id]?.status === "contingency") {
+      contingencyIds.add(p.paper_id);
+    }
+  });
+  const failed = m.papers_failed ?? contingencyIds.size;
+  const completed = m.papers_completed ?? Math.max(papers.length - failed, 0);
+  const hasContingency = failed > 0;
+
   let totalClaims = 0;
   let totalCit = 0;
   let verCit = 0;
@@ -70,7 +81,7 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
   const clearFilters = () => { setQ(""); setRec("all"); setVerdict("all"); };
 
   const kpis = [
-    { label: t("kpi_papers"), value: String(papers.length), icon: FileText },
+    { label: t("kpi_papers"), value: hasContingency ? `${completed} / ${papers.length}` : String(papers.length), icon: FileText },
     { label: t("kpi_claims"), value: formatNumber(totalClaims), icon: ListChecks },
     { label: t("kpi_grounding"), value: grounding, icon: BadgeCheck },
     { label: t("kpi_time"), value: m.elapsed_seconds != null ? formatSeconds(m.elapsed_seconds) : t("no_data"), icon: Clock },
@@ -110,6 +121,23 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
           </Card>
         ))}
       </div>
+
+      {hasContingency && (
+        <Alert variant="warning">
+          <AlertTriangle className="size-4" aria-hidden="true" />
+          <AlertTitle>{t("contingency_run_summary", { failed, total: papers.length })}</AlertTitle>
+          <AlertDescription>
+            <p>{t("contingency_run_hint")}</p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {papers.filter((p) => contingencyIds.has(p.paper_id)).map((p) => (
+                <Button key={p.paper_id} variant="outline" size="sm" className="h-6 rounded-full px-2 font-mono text-[11px]" onClick={() => onOpenPaper(p.paper_id)}>
+                  {p.paper_id}
+                </Button>
+              ))}
+            </div>
+          </AlertDescription>
+        </Alert>
+      )}
 
       <Card className="gap-4 py-5">
         <CardHeader className="px-5">
@@ -176,6 +204,7 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
               <ul className="space-y-2.5 sm:hidden">
                 {filtered.map((p) => {
                   const checks = safeArray(p.evidence_check);
+                  const isContingency = contingencyIds.has(p.paper_id);
                   return (
                     <li key={p.paper_id}>
                       <button
@@ -186,8 +215,14 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
                         <div className="font-semibold">{shortTitle(p.paper_id)}</div>
                         <div className="font-mono text-[11px] text-muted-foreground">{p.paper_id}</div>
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                          <StatusBadge label={p.recommendation} t={t} kind="recommendation" />
-                          <ConfidenceBadge value={p.confidence} t={t} />
+                          {isContingency ? (
+                            <ContingencyBadge t={t} />
+                          ) : (
+                            <>
+                              <StatusBadge label={p.recommendation} t={t} kind="recommendation" />
+                              <ConfidenceBadge value={p.confidence} t={t} />
+                            </>
+                          )}
                         </div>
                         <div className="mt-2">
                           <VerdictBar checks={checks} />
@@ -214,6 +249,7 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
                   <TableBody>
                     {filtered.map((p) => {
                       const checks = safeArray(p.evidence_check);
+                      const isContingency = contingencyIds.has(p.paper_id);
                       return (
                         <TableRow
                           key={p.paper_id}
@@ -226,8 +262,12 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
                             <div className="font-semibold">{shortTitle(p.paper_id)}</div>
                             <div className="font-mono text-[11px] text-muted-foreground">{p.paper_id}</div>
                           </TableCell>
-                          <TableCell><StatusBadge label={p.recommendation} t={t} kind="recommendation" /></TableCell>
-                          <TableCell><ConfidenceBadge value={p.confidence} t={t} /></TableCell>
+                          <TableCell>
+                            {isContingency ? <ContingencyBadge t={t} /> : <StatusBadge label={p.recommendation} t={t} kind="recommendation" />}
+                          </TableCell>
+                          <TableCell>
+                            {isContingency ? <span className="text-xs text-muted-foreground">—</span> : <ConfidenceBadge value={p.confidence} t={t} />}
+                          </TableCell>
                           <TableCell><VerdictBar checks={checks} /></TableCell>
                           <TableCell><ArrowUpRight className="size-4 text-muted-foreground" aria-hidden="true" /></TableCell>
                         </TableRow>

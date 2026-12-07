@@ -20,6 +20,7 @@ from models import ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, Revi
 from reviewer import (
     build_collection_summary,
     classify_api_error,
+    estimate_cost_usd,
     render_dossier_markdown,
     resolve_provider,
     review_paper_dry_run,
@@ -72,7 +73,7 @@ def _clamp_summary_150_words(summary: str) -> str:
 
 def _is_contingency_dossier(dossier: ReviewDossier) -> bool:
     """Return True if the dossier is a fallback/error placeholder rather than a full review."""
-    return "fallback" in (dossier.recommendation_rationale or "").lower()
+    return dossier.audit_status == "contingency" or "fallback" in (dossier.recommendation_rationale or "").lower()
 
 
 def _process_single_paper(
@@ -81,7 +82,7 @@ def _process_single_paper(
     model_name: str,
     use_dry_run: bool,
     use_cache: bool,
-) -> tuple[ReviewDossier, dict[str, float], float, dict[str, object]]:
+) -> tuple[ReviewDossier, dict[str, float | None], float, dict[str, object]]:
     """Index, inspect, review, verify, cache, and export one paper."""
     paper_started = time.perf_counter()
     paper_id = paper_dir.name
@@ -168,6 +169,15 @@ def _process_single_paper(
         usage["retries"] = int(tele.get("retries", 0))
         usage["retry_wait_seconds"] = float(tele.get("retry_wait_seconds", 0.0))
         usage["rate_limit_429_count"] = int(tele.get("rate_limit_429_count", 0))
+        # A rejected response still consumed tokens; keep them in the ledger instead of reporting $0.
+        failed_in = int(tele.get("input_tokens", 0) or 0)
+        failed_out = int(tele.get("output_tokens", 0) or 0)
+        usage["input_tokens"] = int(usage["input_tokens"]) + failed_in
+        usage["output_tokens"] = int(usage["output_tokens"]) + failed_out
+        if failed_in or failed_out:
+            usage["cost_usd"] = round(
+                float(usage["cost_usd"]) + estimate_cost_usd(model_name, failed_in, failed_out), 6
+            )
         usage["error_cause"] = cause
         usage["is_transient_error"] = is_transient
         usage["is_contingency"] = True
@@ -192,6 +202,7 @@ def _process_single_paper(
             recommendation="Major revision",
             confidence="Low",
             recommendation_rationale=f"Low-confidence fallback because ingestion/review failed ({cause}; retries={usage['retries']}).",
+            audit_status="contingency",
         )
 
     candidate = copy.deepcopy(dossier)
@@ -245,7 +256,7 @@ async def _run_all_papers_async(
     use_dry_run: bool,
     use_cache: bool,
     max_concurrency: int = 2,
-) -> list[tuple[ReviewDossier, dict[str, float], float, dict[str, object]]]:
+) -> list[tuple[ReviewDossier, dict[str, float | None], float, dict[str, object]]]:
     sem = asyncio.Semaphore(max_concurrency)
 
     async def _worker(p_dir: Path):
@@ -297,6 +308,10 @@ def run_pipeline(
                     3,
                 )
                 r_usage["rate_limit_429_count"] = int(usage.get("rate_limit_429_count", 0)) + int(r_usage.get("rate_limit_429_count", 0))
+                # Keep the tokens/cost of the failed attempt; the retry replaces the result tuple.
+                r_usage["input_tokens"] = int(usage.get("input_tokens", 0)) + int(r_usage.get("input_tokens", 0))
+                r_usage["output_tokens"] = int(usage.get("output_tokens", 0)) + int(r_usage.get("output_tokens", 0))
+                r_usage["cost_usd"] = round(float(usage.get("cost_usd", 0.0)) + float(r_usage.get("cost_usd", 0.0)), 6)
                 if not r_usage.get("is_contingency"):
                     r_usage["repaired_on_retry"] = True
                     if use_cache:
@@ -310,7 +325,7 @@ def run_pipeline(
                 results[idx] = (r_dossier, r_stats, round(p_sec + r_sec, 3), r_usage)
 
     dossiers: list[ReviewDossier] = []
-    grounding_stats: dict[str, dict[str, float]] = {}
+    grounding_stats: dict[str, dict[str, object]] = {}
     per_paper_seconds: dict[str, float] = {}
     per_paper: dict[str, dict[str, object]] = {}
     total_in_tokens = 0
@@ -318,6 +333,7 @@ def run_pipeline(
     total_cost = 0.0
     cache_hits = 0
     fallback_any = False
+    completed_papers = 0
 
     total_retries = 0
     total_retry_wait = 0.0
@@ -338,6 +354,8 @@ def run_pipeline(
         total_retry_wait += p_wait
         total_429 += p_429
         fallback_any = fallback_any or p_fb
+        if not usage.get("is_contingency"):
+            completed_papers += 1
         per_paper[dossier.paper_id] = {
             "elapsed_seconds": p_sec,
             "wall_time_seconds": p_sec,
@@ -355,7 +373,7 @@ def run_pipeline(
             "omitted_chunks": int(usage.get("omitted_chunks", 0)),
             "verified_citations": int(stats.get("verified_citations", 0)),
             "total_citations": int(stats.get("total_citations", 0)),
-            "grounding_rate": stats.get("grounding_rate", 1.0),
+            "grounding_rate": stats.get("grounding_rate"),
         }
         total_in_tokens += p_in
         total_out_tokens += p_out
@@ -385,6 +403,8 @@ def run_pipeline(
         "concurrency": conc,
         "fallback_used": fallback_any,
         "papers_count": len(dossiers),
+        "papers_completed": completed_papers,
+        "papers_failed": len(dossiers) - completed_papers,
         "cache_hits": cache_hits,
         "elapsed_seconds": elapsed,
         "wall_time_seconds": elapsed,

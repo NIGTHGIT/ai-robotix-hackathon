@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, Copy, Download, Link2, MousePointerClick } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Copy, Download, Link2, MousePointerClick } from "lucide-react";
 import type { Citation, ReviewDossier } from "../types";
 import type { TFunc } from "../i18n";
-import { ConfidenceBadge, StatusBadge } from "../components/Badge";
+import { ConfidenceBadge, ContingencyBadge, StatusBadge } from "../components/Badge";
 import { safeArray } from "../lib/format";
 import { shortTitle } from "./CollectionView";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,6 +17,9 @@ interface Props {
   onBack: () => void;
   onInspect: (citations: Citation[], idx: number) => void;
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
+  /** Technical failure from run metrics; overrides the dossier flag when present. */
+  contingency?: boolean;
+  errorCause?: string | null;
 }
 
 interface PaperMeta {
@@ -43,12 +47,13 @@ function SectionCard({ id, title, children, className }: { id: string; title: st
   );
 }
 
-export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
+export function DossierView({ paper, t, onBack, onInspect, onToast, contingency, errorCause }: Props) {
   const [activeSec, setActiveSec] = useState("sec-1");
   const [focusedClaim, setFocusedClaim] = useState(0);
   const [meta, setMeta] = useState<PaperMeta | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const checks = safeArray(paper.evidence_check);
+  const isContingency = Boolean(contingency || paper.audit_status === "contingency");
 
   useEffect(() => {
     let active = true;
@@ -97,7 +102,7 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
     ["sec-4", `4. ${t("sec_data")}`],
     ["sec-5", `5. ${t("sec_gaps")}`],
     ["sec-6", `6. ${t("sec_questions")}`],
-    ["sec-7", `7. ${t("sec_rec")}`],
+    ["sec-7", `7. ${isContingency ? t("status_contingency") : t("sec_rec")}`],
   ];
 
   const dc = paper.data_and_code_check || { verified: [], failed: [], could_not_run: [] };
@@ -122,8 +127,17 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
               <h1 className="text-xl font-bold break-words">{title}</h1>
               <div className="mt-0.5 font-mono text-xs text-muted-foreground">{paper.paper_id}</div>
               <div className="mt-2 flex flex-wrap items-center gap-2">
-                <StatusBadge label={paper.recommendation} t={t} kind="recommendation" />
-                <ConfidenceBadge value={paper.confidence} t={t} />
+                {isContingency ? (
+                  <>
+                    <ContingencyBadge t={t} title={errorCause || undefined} />
+                    <Badge variant="secondary" className="rounded-full font-normal">{t("contingency_recommendation")}</Badge>
+                  </>
+                ) : (
+                  <>
+                    <StatusBadge label={paper.recommendation} t={t} kind="recommendation" />
+                    <ConfidenceBadge value={paper.confidence} t={t} />
+                  </>
+                )}
                 <Badge variant="outline" className="gap-1 rounded-full font-normal text-muted-foreground">
                   <span className="font-semibold">{t("doi_label")}:</span> {meta?.doi || t("doi_missing")}
                 </Badge>
@@ -143,6 +157,17 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
           </div>
         </CardContent>
       </Card>
+
+      {isContingency && (
+        <Alert variant="warning">
+          <AlertTriangle className="size-4" aria-hidden="true" />
+          <AlertTitle>{t("contingency_title")}</AlertTitle>
+          <AlertDescription>
+            <p>{errorCause ? t("contingency_body", { cause: errorCause }) : t("contingency_no_cause")}</p>
+            <p className="mt-1 font-medium">{t("contingency_rerun")}</p>
+          </AlertDescription>
+        </Alert>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-[220px_1fr]">
         <aside className="lg:sticky lg:top-20 lg:self-start" aria-label={t("toc_label")}>
@@ -371,26 +396,43 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
             )}
           </SectionCard>
 
-          <SectionCard id="sec-7" title={`7. ${t("sec_rec")}`}>
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge label={paper.recommendation} t={t} kind="recommendation" />
-              <ConfidenceBadge value={paper.confidence} t={t} />
-            </div>
-            <Separator className="my-3" />
-            <h3 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">{t("rec_rationale")}</h3>
-            <p className="mt-1 text-sm">{paper.recommendation_rationale || t("no_data")}</p>
-            {(safeArray(paper.strengths).length > 0 || safeArray(paper.weaknesses).length > 0 || safeArray(paper.audit_limitations).length > 0) && (
-              <div className="mt-4 grid gap-3 md:grid-cols-3 text-xs">
-                {safeArray(paper.strengths).length > 0 && (
-                  <div className="rounded-lg border p-3"><strong>Fortalezas</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.strengths).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+          <SectionCard id="sec-7" title={`7. ${isContingency ? t("status_contingency") : t("sec_rec")}`}>
+            {isContingency ? (
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <ContingencyBadge t={t} title={errorCause || undefined} />
+                  <Badge variant="secondary" className="rounded-full font-normal">{t("contingency_recommendation")}</Badge>
+                </div>
+                <p className="mt-3 text-sm text-muted-foreground">
+                  {errorCause ? t("contingency_body", { cause: errorCause }) : t("contingency_no_cause")}
+                </p>
+                <Separator className="my-3" />
+                <h3 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">{t("contingency_technical_detail")}</h3>
+                <p className="mt-1 text-sm">{paper.recommendation_rationale || t("no_data")}</p>
+              </>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge label={paper.recommendation} t={t} kind="recommendation" />
+                  <ConfidenceBadge value={paper.confidence} t={t} />
+                </div>
+                <Separator className="my-3" />
+                <h3 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">{t("rec_rationale")}</h3>
+                <p className="mt-1 text-sm">{paper.recommendation_rationale || t("no_data")}</p>
+                {(safeArray(paper.strengths).length > 0 || safeArray(paper.weaknesses).length > 0 || safeArray(paper.audit_limitations).length > 0) && (
+                  <div className="mt-4 grid gap-3 md:grid-cols-3 text-xs">
+                    {safeArray(paper.strengths).length > 0 && (
+                      <div className="rounded-lg border p-3"><strong>Fortalezas</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.strengths).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                    )}
+                    {safeArray(paper.weaknesses).length > 0 && (
+                      <div className="rounded-lg border p-3"><strong>Debilidades</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.weaknesses).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                    )}
+                    {safeArray(paper.audit_limitations).length > 0 && (
+                      <div className="rounded-lg border p-3"><strong>Limitaciones de la auditoría</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.audit_limitations).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                    )}
+                  </div>
                 )}
-                {safeArray(paper.weaknesses).length > 0 && (
-                  <div className="rounded-lg border p-3"><strong>Debilidades</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.weaknesses).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
-                )}
-                {safeArray(paper.audit_limitations).length > 0 && (
-                  <div className="rounded-lg border p-3"><strong>Limitaciones de la auditoría</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.audit_limitations).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
-                )}
-              </div>
+              </>
             )}
           </SectionCard>
         </div>

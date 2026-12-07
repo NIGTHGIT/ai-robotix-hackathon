@@ -28,7 +28,7 @@ def verify_quote_in_chunk(quote: str, chunk: EvidenceChunk) -> bool:
 def verify_dossier_grounding(
     dossier: ReviewDossier,
     chunks_by_id: dict[str, EvidenceChunk],
-) -> tuple[ReviewDossier, dict[str, float]]:
+) -> tuple[ReviewDossier, dict[str, float | None]]:
     """Verify every citation in a dossier against real indexed chunks.
 
     - Sets `citation.verified = True` only when `chunk_id` exists and `evidence_quote` matches.
@@ -103,7 +103,8 @@ def verify_dossier_grounding(
         updated_checks.append(check)
 
     dossier.evidence_check = updated_checks
-    rate = (verified_citations / total_citations) if total_citations else 1.0
+    # A paper with zero citations has an unknown grounding rate, not a perfect one.
+    rate = (verified_citations / total_citations) if total_citations else None
     stats = {
         "total_citations": float(total_citations),
         "verified_citations": float(verified_citations),

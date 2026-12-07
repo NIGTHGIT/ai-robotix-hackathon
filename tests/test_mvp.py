@@ -439,3 +439,206 @@ def test_global_collection_synthesis_sections_and_all_verdicts() -> None:
     assert any("logistic regression" in x for x in cs.shared_data_studies)
     assert len(cs.further_evidence_needed) == 2
 
+
+
+def test_enum_normalization_accepts_llm_variants() -> None:
+    from models import ClaimCheck, QuantitativeCheck, ReviewDossier, DataCodeCheck, ReportingGaps
+
+    qc = QuantitativeCheck(
+        claim_or_metric="metric",
+        data_used="table.csv",
+        procedure="recompute",
+        recomputed_result="41",
+        published_result="41",
+        difference="0",
+        conclusion="Matches",
+        status="problem",  # type: ignore[arg-type]
+    )
+    assert qc.status == "discrepancy"
+
+    claim = ClaimCheck(claim_number=1, claim_text="C", verdict="PARTIALLY SUPPORTED", rationale="R")  # type: ignore[arg-type]
+    assert claim.verdict == "Partially supported"
+
+    dossier = ReviewDossier(
+        paper_id="p",
+        summary="S",
+        main_claims=[],
+        evidence_check=[],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(),
+        questions_for_authors=[],
+        recommendation="minor revision",  # type: ignore[arg-type]
+        confidence="moderate",  # type: ignore[arg-type]
+        recommendation_rationale="R",
+    )
+    assert dossier.recommendation == "Minor revision"
+    assert dossier.confidence == "Medium"
+    assert dossier.audit_status == "complete"
+
+
+def test_zero_citations_have_unknown_grounding() -> None:
+    from models import DataCodeCheck, ReportingGaps, ReviewDossier
+    from verifier import verify_dossier_grounding
+
+    dossier = ReviewDossier(
+        paper_id="p",
+        summary="S",
+        main_claims=[],
+        evidence_check=[],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(),
+        questions_for_authors=[],
+        recommendation="Minor revision",
+        confidence="Low",
+        recommendation_rationale="R",
+    )
+    _, stats = verify_dossier_grounding(dossier, {})
+    assert stats["total_citations"] == 0
+    assert stats["grounding_rate"] is None
+
+
+def test_contingency_dossier_is_not_rendered_as_a_recommendation() -> None:
+    from main import _is_contingency_dossier
+    from models import DataCodeCheck, ReportingGaps, ReviewDossier
+    from reviewer import render_dossier_markdown
+
+    dossier = ReviewDossier(
+        paper_id="p",
+        summary="Audit failed before evidence review.",
+        main_claims=[],
+        evidence_check=[],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(),
+        questions_for_authors=[],
+        recommendation="Major revision",
+        confidence="Low",
+        recommendation_rationale="Low-confidence fallback because ingestion/review failed (schema_validation; retries=0).",
+        audit_status="contingency",
+    )
+    assert _is_contingency_dossier(dossier) is True
+    markdown = render_dossier_markdown(dossier)
+    assert "No evaluable" in markdown
+    assert "**Major revision**" not in markdown
+
+
+def test_schema_validation_error_is_retryable() -> None:
+    from pydantic import ValidationError
+    from reviewer import classify_api_error
+
+    error = ValidationError.from_exception_data(
+        "ReviewDossier",
+        [
+            {
+                "type": "literal_error",
+                "loc": ("data_and_code_check", "quantitative_checks", 1, "status"),
+                "input": "problem",
+                "ctx": {"expected": "'verified', 'discrepancy' or 'not_reproducible'"},
+            }
+        ],
+    )
+    assert classify_api_error(error) == ("schema_validation", True)
+
+
+def _fake_chat_completion(payloads: list[dict], calls: list[object]):
+    """Build a urlopen replacement that returns the given chat-completion payloads in order."""
+
+    class _Response:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            import json as _json
+
+            return _json.dumps(self._payload).encode("utf-8")
+
+    def _urlopen(req, timeout=0):  # noqa: ANN001, ANN202
+        import json as _json
+
+        calls.append(req)
+        index = min(len(calls) - 1, len(payloads) - 1)
+        content = _json.dumps(payloads[index])
+        return _Response(
+            {
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+            }
+        )
+
+    return _urlopen
+
+
+_VALID_DOSSIER = {
+    "paper_id": "p",
+    "summary": "S",
+    "main_claims": [],
+    "evidence_check": [],
+    "data_and_code_check": {"verified": [], "failed": [], "could_not_run": [], "quantitative_checks": []},
+    "reporting_gaps": {"documented_problems": [], "missing_information": []},
+    "questions_for_authors": [],
+    "recommendation": "Minor revision",
+    "confidence": "Medium",
+    "recommendation_rationale": "R",
+}
+
+
+def test_openai_invalid_schema_is_repaired_and_tokens_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    from models import ReviewDossier
+    from reviewer import _openai_chat_json
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PAPERAUDIT_MAX_RETRIES", "1")
+    monkeypatch.setattr("reviewer.time.sleep", lambda *_: None)
+
+    invalid = dict(_VALID_DOSSIER)
+    invalid.pop("summary")
+    calls: list[object] = []
+    monkeypatch.setattr("urllib.request.urlopen", _fake_chat_completion([invalid, dict(_VALID_DOSSIER)], calls))
+
+    telemetry: dict[str, object] = {
+        "retries": 0,
+        "retry_wait_seconds": 0.0,
+        "rate_limit_429_count": 0,
+        "last_error_cause": None,
+        "omitted_chunks": 0,
+    }
+    dossier, in_tok, out_tok = _openai_chat_json("prompt", ReviewDossier, "gpt-4.1-mini", telemetry, 100)
+
+    assert isinstance(dossier, ReviewDossier)
+    assert len(calls) == 2
+    assert telemetry["retries"] == 1
+    assert telemetry["last_error_cause"] == "schema_validation"
+    assert in_tok == 11 and out_tok == 7
+
+
+def test_openai_schema_failure_preserves_consumed_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    from models import ReviewDossier
+    from reviewer import _openai_chat_json
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PAPERAUDIT_MAX_RETRIES", "0")
+    monkeypatch.setattr("reviewer.time.sleep", lambda *_: None)
+
+    invalid = dict(_VALID_DOSSIER)
+    invalid.pop("summary")
+    calls: list[object] = []
+    monkeypatch.setattr("urllib.request.urlopen", _fake_chat_completion([invalid], calls))
+
+    telemetry: dict[str, object] = {
+        "retries": 0,
+        "retry_wait_seconds": 0.0,
+        "rate_limit_429_count": 0,
+        "last_error_cause": None,
+        "omitted_chunks": 0,
+    }
+    with pytest.raises(RuntimeError) as exc_info:
+        _openai_chat_json("prompt", ReviewDossier, "gpt-4.1-mini", telemetry, 100)
+
+    assert "Schema validation failed" in str(exc_info.value)
+    assert exc_info.value.paper_telemetry["input_tokens"] == 11  # type: ignore[attr-defined]
+    assert exc_info.value.paper_telemetry["output_tokens"] == 7  # type: ignore[attr-defined]

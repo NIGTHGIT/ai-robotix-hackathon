@@ -1,6 +1,7 @@
 import type { DashboardData } from "../types";
 import type { TFunc } from "../i18n";
 import { formatCost, formatNumber, formatPercent, formatSeconds } from "../lib/format";
+import { ContingencyBadge } from "../components/Badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,8 +17,12 @@ interface Props {
 export function MetricsView({ data, t, onOpenPaper }: Props) {
   const m = data.metrics || {};
   const perPaper = m.per_paper_seconds || {};
+  const perPaperStats = m.per_paper || {};
   const stats = m.grounding_stats || {};
-  const paperIds = Array.from(new Set([...Object.keys(perPaper), ...Object.keys(stats)])).sort();
+  const paperIds = Array.from(new Set([...Object.keys(perPaper), ...Object.keys(stats), ...Object.keys(perPaperStats)])).sort();
+  const failedCount = m.papers_failed ?? Object.values(perPaperStats).filter((v) => v.status === "contingency").length;
+  const totalCount = m.papers_count ?? paperIds.length;
+  const completedCount = m.papers_completed ?? Math.max(totalCount - failedCount, 0);
 
   let totalCit = 0;
   let verCit = 0;
@@ -28,6 +33,7 @@ export function MetricsView({ data, t, onOpenPaper }: Props) {
   const cards: [string, string][] = [
     [t("model_label"), m.model || m.mode || "—"],
     [t("provider_label"), m.provider || t("offline")],
+    [t("papers_completed_label"), `${completedCount} / ${totalCount}`],
     [t("tokens_label"), `${formatNumber(m.input_tokens)} / ${formatNumber(m.output_tokens)}`],
     [t("cost_label"), formatCost(m.cost_usd)],
     [t("cache_label"), t("cache_hits", { count: m.cache_hits ?? 0 })],
@@ -62,6 +68,7 @@ export function MetricsView({ data, t, onOpenPaper }: Props) {
               <TableHeader>
                 <TableRow>
                   <TableHead>{t("col_paper")}</TableHead>
+                  <TableHead>{t("col_status")}</TableHead>
                   <TableHead>{t("col_time")}</TableHead>
                   <TableHead>{t("col_grounding")}</TableHead>
                   <TableHead>{t("cost_label")}</TableHead>
@@ -70,13 +77,24 @@ export function MetricsView({ data, t, onOpenPaper }: Props) {
               <TableBody>
                 {paperIds.map((pid) => {
                   const s = stats[pid];
+                  const ps = perPaperStats[pid];
                   const rate = s && s.total_citations ? s.verified_citations / s.total_citations : null;
+                  const isContingency = ps?.status === "contingency";
                   return (
                     <TableRow key={pid}>
                       <TableCell>
                         <Button variant="link" className="h-auto p-0 font-semibold" onClick={() => onOpenPaper(pid)}>
                           {pid}
                         </Button>
+                      </TableCell>
+                      <TableCell>
+                        {isContingency ? (
+                          <ContingencyBadge t={t} title={ps?.error_cause || undefined} />
+                        ) : (
+                          <Badge variant="outline" className="rounded-full border-emerald-500/30 bg-emerald-500/10 font-normal text-emerald-700 dark:text-emerald-300">
+                            {t("status_ok")}
+                          </Badge>
+                        )}
                       </TableCell>
                       <TableCell>{perPaper[pid] != null ? formatSeconds(perPaper[pid]) : t("no_data")}</TableCell>
                       <TableCell>
@@ -89,7 +107,7 @@ export function MetricsView({ data, t, onOpenPaper }: Props) {
                           <Badge variant="outline" className="font-normal text-muted-foreground">{t("no_data")}</Badge>
                         )}
                       </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">{t("no_data")}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{formatCost(ps?.cost_usd)}</TableCell>
                     </TableRow>
                   );
                 })}
