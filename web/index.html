@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Robotix Hackathon — Evidence Review Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #121933;
+      --panel-2: #182142;
+      --border: #273463;
+      --text: #e8eefc;
+      --muted: #9aa8d1;
+      --accent: #4f8cff;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --slate: #64748b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      padding: 18px 28px;
+      border-bottom: 1px solid var(--border);
+      background: linear-gradient(90deg, #0d142b, #141f46);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    header h1 { margin: 0; font-size: 1.25rem; letter-spacing: 0.2px; }
+    header .sub { color: var(--muted); font-size: 0.85rem; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      padding: 18px 28px 0;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .kpi .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+    .kpi .val { font-size: 1.45rem; font-weight: 700; margin-top: 4px; }
+    .layout {
+      display: grid;
+      grid-template-columns: 300px 1fr 380px;
+      gap: 16px;
+      padding: 18px 28px 28px;
+      min-height: calc(100vh - 170px);
+    }
+    @media (max-width: 1180px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      overflow: hidden;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 1rem; color: #c7d7ff; }
+    .paper-item {
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: var(--panel-2);
+      margin-bottom: 10px;
+      cursor: pointer;
+      transition: 0.15s ease;
+    }
+    .paper-item:hover { border-color: var(--accent); }
+    .paper-item.active { border-color: var(--accent); background: #1d2a57; }
+    .paper-title { font-weight: 600; font-size: 0.9rem; word-break: break-word; }
+    .paper-meta { display: flex; justify-content: space-between; margin-top: 6px; font-size: 0.78rem; color: var(--muted); }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.73rem;
+      font-weight: 600;
+    }
+    .b-supported, .b-accept { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(34,197,94,0.35); }
+    .b-partial, .b-minor { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+    .b-not, .b-reject { background: rgba(239,68,68,0.16); color: #f87171; border: 1px solid rgba(239,68,68,0.35); }
+    .b-cannot, .b-major { background: rgba(100,116,139,0.22); color: #cbd5e1; border: 1px solid rgba(100,116,139,0.4); }
+    .section-block { margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+    .section-block:last-child { border-bottom: none; }
+    .claim-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+    }
+    .cit-btn {
+      display: block;
+      width: 100%;
+      text-align: left;
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid #2b3f7a;
+      background: #101733;
+      color: var(--text);
+      cursor: pointer;
+      font-size: 0.82rem;
+    }
+    .cit-btn:hover { border-color: var(--accent); background: #141e44; }
+    .cit-loc { color: #7db0ff; font-weight: 600; font-family: ui-monospace, monospace; font-size: 0.76rem; }
+    .chunk-viewer {
+      background: #0b0f22;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      font-size: 0.85rem;
+      white-space: pre-wrap;
+      max-height: 62vh;
+      overflow-y: auto;
+    }
+    mark {
+      background: rgba(245, 158, 11, 0.35);
+      color: #fff7d6;
+      padding: 1px 3px;
+      border-radius: 4px;
+    }
+    ul { margin: 6px 0 0 18px; padding: 0; }
+    li { margin-bottom: 4px; font-size: 0.88rem; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .tab-btn {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 0.84rem;
+    }
+    .tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>AI Robotix Hackathon — Scientific Paper Review Dashboard</h1>
+      <div class="sub">Trazabilidad verificada por chunk, inspección de datos y resumen de colección</div>
+    </div>
+    <div id="run-badge" class="badge b-supported">Cargando...</div>
+  </header>
+
+  <section class="kpis" id="kpis"></section>
+
+  <main class="layout">
+    <aside class="card">
+      <h2>Papers en la Colección</h2>
+      <div id="paper-list"></div>
+      <div style="margin-top:16px;">
+        <button class="tab-btn active" id="btn-collection" onclick="showCollection()">Ver Resumen de Colección</button>
+      </div>
+    </aside>
+
+    <section class="card" id="main-panel">
+      <div id="dossier-view">Selecciona un paper para ver su Review Dossier.</div>
+    </section>
+
+    <aside class="card">
+      <h2>Inspector de Evidencia (Chunk Original)</h2>
+      <div id="evidence-meta" class="sub" style="margin-bottom:10px;">Haz clic en cualquier cita verificada para inspeccionar el texto original exacto.</div>
+      <div id="chunk-viewer" class="chunk-viewer">Sin cita seleccionada.</div>
+    </aside>
+  </main>
+
+  <script>
+    let DATA = null;
+    let CHUNKS_CACHE = {};
+    let ACTIVE_PAPER = null;
+
+    function badgeClass(text) {
+      const t = (text || "").toLowerCase();
+      if (t.includes("partially") || t.includes("minor")) return "b-partial";
+      if (t.includes("not supported") || t.includes("reject")) return "b-not";
+      if (t.includes("cannot") || t.includes("major")) return "b-cannot";
+      return "b-supported";
+    }
+
+    function escapeHtml(s) {
+      return (s || "").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+
+    async function loadDashboard() {
+      const res = await fetch("/api/dashboard");
+      DATA = await res.json();
+      renderKPIs();
+      renderPaperList();
+      if (DATA.papers && DATA.papers.length > 0) {
+        selectPaper(DATA.papers[0].paper_id);
+      }
+    }
+
+    function renderKPIs() {
+      const m = DATA.metrics || {};
+      const stats = m.grounding_stats || {};
+      let totalCit = 0, verCit = 0;
+      Object.values(stats).forEach(s => {
+        totalCit += s.total_citations || 0;
+        verCit += s.verified_citations || 0;
+      });
+      const rate = totalCit ? ((verCit / totalCit) * 100).toFixed(1) + "%" : "100%";
+
+      document.getElementById("run-badge").textContent = m.mode || "offline";
+      document.getElementById("kpis").innerHTML = `
+        <div class="kpi"><div class="label">Papers Revisados</div><div class="val">${m.papers_count ?? DATA.papers.length}</div></div>
+        <div class="kpi"><div class="label">Tiempo Total</div><div class="val">${m.elapsed_seconds ?? "-"}s</div></div>
+        <div class="kpi"><div class="label">Citas Verificadas</div><div class="val">${verCit} / ${totalCit} (${rate})</div></div>
+        <div class="kpi"><div class="label">Modo / Modelo</div><div class="val" style="font-size:1.05rem;">${escapeHtml(m.mode || "-")}</div></div>
+      `;
+    }
+
+    function renderPaperList() {
+      const stats = (DATA.metrics && DATA.metrics.grounding_stats) || {};
+      const html = DATA.papers.map(p => {
+        const s = stats[p.paper_id] || {};
+        const gRate = s.total_citations ? Math.round((s.verified_citations / s.total_citations) * 100) + "%" : "N/A";
+        const active = ACTIVE_PAPER === p.paper_id ? "active" : "";
+        return `
+          <div class="paper-item ${active}" onclick="selectPaper('${escapeHtml(p.paper_id)}')">
+            <div class="paper-title">${escapeHtml(p.paper_id)}</div>
+            <div class="paper-meta">
+              <span class="badge ${badgeClass(p.recommendation)}">${escapeHtml(p.recommendation)}</span>
+              <span>Grounding: <b>${gRate}</b></span>
+            </div>
+          </div>
+        `;
+      }).join("");
+      document.getElementById("paper-list").innerHTML = html;
+    }
+
+    async function selectPaper(paperId) {
+      ACTIVE_PAPER = paperId;
+      renderPaperList();
+      const paper = DATA.papers.find(p => p.paper_id === paperId);
+      if (!paper) return;
+
+      if (!CHUNKS_CACHE[paperId]) {
+        const res = await fetch(`/api/chunks/${encodeURIComponent(paperId)}`);
+        const json = await res.json();
+        CHUNKS_CACHE[paperId] = json.chunks || {};
+      }
+
+      const claimsHtml = (paper.evidence_check || []).map(c => {
+        const citsHtml = (c.citations || []).map(cit => `
+          <button class="cit-btn" onclick='inspectCitation("${escapeHtml(paperId)}", ${JSON.stringify(cit.chunk_id)}, ${JSON.stringify(cit.evidence_quote)}, ${JSON.stringify(cit.location)})'>
+            <div class="cit-loc">[VERIFIED] ${escapeHtml(cit.chunk_id)} · ${escapeHtml(cit.location)}</div>
+            <div style="margin-top:4px;">"${escapeHtml(cit.evidence_quote)}"</div>
+          </button>
+        `).join("") || `<div class="sub" style="margin-top:6px;">Sin citas verificadas.</div>`;
+
+        return `
+          <div class="claim-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <strong>Claim ${c.claim_number}</strong>
+              <span class="badge ${badgeClass(c.verdict)}">${escapeHtml(c.verdict)}</span>
+            </div>
+            <div style="margin-top:6px;">${escapeHtml(c.claim_text)}</div>
+            <div class="sub" style="margin-top:6px;">${escapeHtml(c.rationale)}</div>
+            ${citsHtml}
+          </div>
+        `;
+      }).join("");
+
+      const dc = paper.data_and_code_check || {};
+      const rg = paper.reporting_gaps || {};
+
+      document.getElementById("dossier-view").innerHTML = `
+        <div class="section-block">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <h2 style="margin:0;font-size:1.15rem;">${escapeHtml(paper.paper_id)}</h2>
+            <span class="badge ${badgeClass(paper.recommendation)}">${escapeHtml(paper.recommendation)} (${escapeHtml(paper.confidence)})</span>
+          </div>
+          <p style="margin-top:10px;">${escapeHtml(paper.summary)}</p>
+          <p class="sub">${escapeHtml(paper.recommendation_rationale)}</p>
+        </div>
+
+        <div class="section-block">
+          <h2>Evidence Check (Haz clic en una cita para ver el origen)</h2>
+          ${claimsHtml}
+        </div>
+
+        <div class="section-block">
+          <h2>Data & Code Check</h2>
+          <div><b>Verificado:</b></div>
+          <ul>${(dc.verified || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
+          <div style="margin-top:8px;"><b>Fallido:</b></div>
+          <ul>${(dc.failed || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
+          <div style="margin-top:8px;"><b>No ejecutable:</b></div>
+          <ul>${(dc.could_not_run || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
+        </div>
+
+        <div class="section-block">
+          <h2>Reporting Gaps & Questions</h2>
+          <div><b>Problemas documentados:</b></div>
+          <ul>${(rg.documented_problems || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
+          <div style="margin-top:8px;"><b>Información faltante:</b></div>
+          <ul>${(rg.missing_information || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguna</li>"}</ul>
+          <div style="margin-top:8px;"><b>Preguntas para los autores:</b></div>
+          <ul>${(paper.questions_for_authors || []).map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>
+        </div>
+      `;
+    }
+
+    function inspectCitation(paperId, chunkId, quote, location) {
+      const chunk = (CHUNKS_CACHE[paperId] || {})[chunkId];
+      document.getElementById("evidence-meta").innerHTML =
+        `<b>${escapeHtml(chunkId)}</b><br/>Ubicación: ${escapeHtml(location)}`;
+      if (!chunk) {
+        document.getElementById("chunk-viewer").textContent = "Chunk no encontrado.";
+        return;
+      }
+      const raw = escapeHtml(chunk.text);
+      const qEsc = escapeHtml(quote);
+      const idx = raw.toLowerCase().indexOf(qEsc.toLowerCase());
+      if (idx !== -1) {
+        const before = raw.slice(0, idx);
+        const match = raw.slice(idx, idx + qEsc.length);
+        const after = raw.slice(idx + qEsc.length);
+        document.getElementById("chunk-viewer").innerHTML = `${before}<mark>${match}</mark>${after}`;
+      } else {
+        document.getElementById("chunk-viewer").textContent = chunk.text;
+      }
+    }
+
+    function showCollection() {
+      ACTIVE_PAPER = null;
+      renderPaperList();
+      const cs = DATA.collection_summary || {};
+      document.getElementById("dossier-view").innerHTML = `
+        <h2>Collection Summary: ${escapeHtml(cs.collection_name || "Collection")}</h2>
+        <p>${escapeHtml(cs.overall_notes || "")}</p>
+        <div class="section-block">
+          <h2>Conflicting Findings / Documented Issues</h2>
+          <ul>${(cs.conflicting_findings || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
+        </div>
+        <div class="section-block">
+          <h2>Studies Sharing Data or Domain</h2>
+          <ul>${(cs.shared_data_studies || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
+        </div>
+        <div class="section-block">
+          <h2>Further Evidence Needed</h2>
+          <ul>${(cs.further_evidence_needed || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguna</li>"}</ul>
+        </div>
+      `;
+    }
+
+    loadDashboard();
+  </script>
+</body>
+</html>

@@ -22,6 +22,14 @@ export GEMINI_API_KEY="tu_api_key"
 python src/main.py --collection data --out outputs --model gemini-3.5-flash-lite
 ```
 
+## Dashboard Web (Inspección visual de Dossiers y Evidencia)
+
+```bash
+python src/web.py --out outputs --port 8765
+```
+
+Luego abre `http://127.0.0.1:8765` en tu navegador.
+
 ## Tests
 
 ```bash
