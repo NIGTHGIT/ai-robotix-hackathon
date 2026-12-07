@@ -46,36 +46,53 @@ export function App() {
 
   const runQuery = useCallback((rid: string = activeRunId) => (rid && rid !== "current" ? `?run=${encodeURIComponent(rid)}` : ""), [activeRunId]);
 
+  const fetchDashboardPayload = useCallback(async (rid: string): Promise<DashboardData> => {
+    const q = rid && rid !== "current" ? `?run=${encodeURIComponent(rid)}` : "";
+    const res = await fetch(`/api/dashboard${q}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as DashboardData;
+  }, []);
+
   const fetchHistory = useCallback(async () => {
     try {
       const res = await fetch("/api/history");
       if (res.ok) {
         const j = await res.json();
-        setHistoryRuns(j.runs || []);
+        const runs: HistoryRun[] = j.runs || [];
+        setHistoryRuns(runs);
+        runs.slice(0, 3).forEach((r, idx) => {
+          window.setTimeout(async () => {
+            try {
+              const p = await fetchDashboardPayload(r.run_id);
+              setDashboardCache((prev) => (prev[r.run_id] ? prev : { ...prev, [r.run_id]: p }));
+            } catch {
+              // ignore background prefetch
+            }
+          }, 80 + idx * 60);
+        });
       }
     } catch {
       // ignore
     }
-  }, []);
+  }, [fetchDashboardPayload]);
 
   const refreshDashboard = useCallback(async (force = false, rid: string = activeRunId) => {
     if (!force && dashboardCache[rid]) {
       setDashState("ready");
-      return;
+      return dashboardCache[rid];
     }
     setDashState((prev) => (prev === "ready" ? prev : "loading"));
     try {
-      const q = rid && rid !== "current" ? `?run=${encodeURIComponent(rid)}` : "";
-      const res = await fetch(`/api/dashboard${q}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const payload: DashboardData = await res.json();
+      const payload = await fetchDashboardPayload(rid);
       setDashboardCache((prev) => ({ ...prev, [rid]: payload }));
       setDashState("ready");
+      return payload;
     } catch (err) {
       console.error("dashboard fetch failed", err);
       setDashState("error");
+      return null;
     }
-  }, [activeRunId, dashboardCache]);
+  }, [activeRunId, dashboardCache, fetchDashboardPayload]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -92,6 +109,12 @@ export function App() {
     fetchHistory();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!dashboardCache[activeRunId]) {
+      void refreshDashboard(true, activeRunId);
+    }
+  }, [activeRunId, dashboardCache, refreshDashboard]);
 
   useEffect(() => {
     const onHash = () => {
@@ -123,13 +146,18 @@ export function App() {
 
   const openPaper = (paperId: string) => {
     void ensureChunks(paperId);
+    if (!dashboardCache[activeRunId]) {
+      void refreshDashboard(true, activeRunId);
+    }
     location.hash = `#/paper/${encodeURIComponent(paperId)}`;
   };
 
   const selectHistoryRun = async (rid: string) => {
+    let targetDash: DashboardData | null = dashboardCache[rid] || null;
+    if (!targetDash) {
+      targetDash = await refreshDashboard(true, rid);
+    }
     setActiveRunId(rid);
-    await refreshDashboard(false, rid);
-    const targetDash = dashboardCache[rid];
     if (targetDash && targetDash.papers.length === 1) {
       location.hash = `#/paper/${encodeURIComponent(targetDash.papers[0].paper_id)}`;
     } else if (hash === "#/upload" || hash === "#/run") {
