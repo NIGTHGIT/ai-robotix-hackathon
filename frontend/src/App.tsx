@@ -191,7 +191,7 @@ export function App() {
       return <RunView t={t} onOpenPaper={openPaper} onFinished={async () => { await refreshDashboard(true, "current"); await fetchHistory(); }} />;
     }
     if (activeRoute === "upload") {
-      return <UploadView hasApiKey={Boolean(data?.has_api_key)} t={t} onStartRun={startRun} onToast={showToast} />;
+      return <UploadView hasApiKey={data ? data.has_api_key : true} t={t} onStartRun={startRun} onToast={showToast} />;
     }
     if (dashState === "error" && !data) {
       return (
