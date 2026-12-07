@@ -169,7 +169,7 @@ def _safe_extract_zip(zip_bytes: bytes, session_dir: Path) -> list[str]:
 
             total_uncompressed += int(member.file_size or 0)
             if total_uncompressed > MAX_ZIP_BYTES:
-                raise ValueError("ZIP exceeds maximum uncompressed limit (250 MB).")
+                raise ValueError(f"ZIP exceeds maximum uncompressed limit ({MAX_ZIP_BYTES // (1024 * 1024)} MB).")
             if int(member.file_size or 0) > MAX_FILE_BYTES:
                 raise ValueError(f"File '{parts[-1]}' exceeds 35 MB limit.")
 
@@ -317,6 +317,7 @@ def scan_collection(session_root: Path) -> dict[str, object]:
         bytes_by_type = {"paper": 0, "supplement": 0, "data": 0, "code": 0, "documentation": 0}
         files_info: list[dict[str, object]] = []
         warnings: list[str] = []
+        warning_codes: list[dict[str, object]] = []
 
         root_pdfs: list[str] = []
         has_exact_paper_pdf = False
@@ -343,19 +344,24 @@ def scan_collection(session_root: Path) -> dict[str, object]:
                 warnings.append(
                     f"Formato no legible: {f.name} es binario de R. Se listará, pero sus valores no se leerán; las afirmaciones que dependan de él quedarán como 'Cannot be assessed'."
                 )
+                warning_codes.append({"code": "warn_rdata", "params": {"file": f.name}})
             if size >= 15 * 1024 * 1024:
                 mb = size / (1024 * 1024)
                 warnings.append(f"Archivo grande ({mb:.1f} MB): {f.name} se leerá por hojas con límite de tiempo.")
+                warning_codes.append({"code": "warn_large_file", "params": {"file": f.name, "size": f"{mb:.1f}"}})
             if ext == ".xls" and not has_xlrd:
                 warnings.append(f"{f.name}: .xls requiere xlrd para leerse.")
+                warning_codes.append({"code": "warn_xls", "params": {"file": f.name}})
 
         valid = True
         if not has_exact_paper_pdf:
             if len(root_pdfs) == 1:
                 warnings.insert(0, f"No hay paper.pdf; se usará '{root_pdfs[0]}' como paper principal.")
+                warning_codes.insert(0, {"code": "warn_single_root_pdf", "params": {"file": root_pdfs[0]}})
                 counts["paper"] = 1
             else:
                 warnings.insert(0, "Sin paper.pdf: este paper no se podrá revisar.")
+                warning_codes.insert(0, {"code": "warn_missing_paper"})
                 valid = False
 
         if valid:
@@ -371,6 +377,7 @@ def scan_collection(session_root: Path) -> dict[str, object]:
                 "total_bytes": sum(bytes_by_type.values()),
                 "files": files_info,
                 "warnings": warnings,
+                "warning_codes": warning_codes,
             }
         )
 
@@ -584,6 +591,31 @@ def make_handler(out_dir: Path):
                 self._send_json(result)
                 return
 
+            if req_path.startswith("/api/paper/") and req_path.endswith("/meta"):
+                paper_id = req_path[len("/api/paper/") : -len("/meta")].strip("/")
+                paper_root = _resolve_paper_root(paper_id)
+                if paper_root is None:
+                    self._send_json({"error": "Paper not found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                title = None
+                doi = None
+                readme = next(
+                    (f for f in sorted(paper_root.iterdir()) if f.is_file() and f.name.lower().startswith("readme")),
+                    None,
+                )
+                if readme is not None:
+                    text = readme.read_text(encoding="utf-8", errors="replace")
+                    for line in text.splitlines():
+                        clean = line.strip().lstrip("#").strip()
+                        if clean:
+                            title = clean[:200]
+                            break
+                    doi_match = re.search(r"10\.\d{4,9}/[^\s\"'<>]+", text)
+                    if doi_match:
+                        doi = doi_match.group(0).rstrip(".,;)")
+                self._send_json({"paper_id": paper_id, "title": title, "doi": doi})
+                return
+
             if req_path == "/api/dashboard":
                 metrics_path = out_dir / "run_metrics.json"
                 summary_path = out_dir / "collection_summary.json"
@@ -609,8 +641,11 @@ def make_handler(out_dir: Path):
 
             if req_path.startswith("/api/chunks/"):
                 paper_id = req_path[len("/api/chunks/") :].strip("/")
-                chunks_path = out_dir / paper_id / "chunks.jsonl"
-                if not chunks_path.is_file():
+                if not paper_id or Path(paper_id).name != paper_id or paper_id in {".", ".."}:
+                    self._send_json({"error": "Invalid paper id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                chunks_path = (out_dir / paper_id / "chunks.jsonl").resolve()
+                if not chunks_path.is_relative_to(out_dir.resolve()) or not chunks_path.is_file():
                     self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
                     return
                 self._send_json({"paper_id": paper_id, "chunks": _load_chunks(chunks_path)})

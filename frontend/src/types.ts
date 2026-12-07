@@ -82,6 +82,20 @@ export interface DashboardData {
   has_api_key: boolean;
 }
 
+export interface PaperMeta {
+  paper_id: string;
+  title?: string | null;
+  doi?: string | null;
+}
+
+export type ToastKind = "info" | "success" | "error";
+export type OnToast = (msg: string, kind?: ToastKind) => void;
+
+export interface WarningCode {
+  code: string;
+  params?: Record<string, string | number>;
+}
+
 export interface ScannedPaper {
   id: string;
   short_title: string;
@@ -90,6 +104,7 @@ export interface ScannedPaper {
   total_bytes: number;
   files: { path: string; type: string; bytes: number }[];
   warnings: string[];
+  warning_codes?: WarningCode[];
 }
 
 export interface ScanResult {

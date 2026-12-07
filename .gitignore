@@ -10,3 +10,4 @@ frontend/node_modules/
 *.egg-info/
 
 collection/
+frontend/tsconfig.tsbuildinfo

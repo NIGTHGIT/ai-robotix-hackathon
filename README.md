@@ -29,7 +29,8 @@ ai-robotix-hackathon/
 │   ├── src/                        # SPA en React 19 + TypeScript + Tailwind CSS v4 + Lucide
 │   └── dist/                       # Bundle de producción servido offline por src/web.py
 ├── tests/
-│   └── test_mvp.py                 # Suite pytest (6 tests de grounding, casos dorados, sandbox, caché y fallback)
+│   ├── test_mvp.py                 # Suite pytest del pipeline (grounding, casos dorados, sandbox, caché y fallback)
+│   └── test_web.py                 # Tests HTTP del servidor web (status, file con traversal, export, scan y uploads)
 └── outputs/                        # Resultados generados (git-ignored)
     ├── <paper_id>/
     │   ├── chunks.jsonl            # Todos los fragmentos indexados con sus metadatos de origen
@@ -87,13 +88,18 @@ Garantiza **cero citas inventadas**:
 - **Métricas**: guarda `outputs/run_metrics.json` y `outputs/run_stats.json` con tiempos, tokens, costo y `grounding_rate`.
 
 ### 7) Interfaz Web interactiva ([`src/web.py`](src/web.py) + [`frontend/`](frontend/src/App.tsx))
-- SPA en **React + TypeScript + Tailwind CSS v4 + Lucide React**, compilada en `frontend/dist/` (100% offline, sin CDN en runtime) con modo claro/oscuro, interruptor **ES / EN**, rutas con hash (`#/upload`, `#/run`, `#/collection`, `#/paper/<id>`, `#/summary`, `#/metrics`) y atajos (`j`/`k` entre afirmaciones, `Esc` para cerrar el inspector):
-  - `POST /api/upload`: sube archivos individuales o un `.zip` (con extracción segura anti *zip-slip*) hacia `uploads/<paper_id>/`.
-  - `POST /api/run`: ejecuta `run_pipeline` sobre `uploads/` o `data/` (síncrono o en segundo plano con `async: true`).
+- SPA en **React 19 + TypeScript + Tailwind CSS v4 + Lucide React**, compilada en `frontend/dist/` y servida 100% offline por `web.py` (sin CDN ni fuentes remotas). Modo claro/oscuro (respeta `prefers-color-scheme`), interruptor **ES / EN** completo, rutas con hash (`#/upload`, `#/run`, `#/collection`, `#/paper/<id>`, `#/summary`, `#/metrics`), atajos (`j`/`k` entre afirmaciones, `Esc` para cerrar el inspector) y accesibilidad (skip link, `aria-current`, foco visible, diálogo con *focus trap*, contraste AA).
+- Flujo por fases: subida (ZIP, carpeta recursiva o colección de ejemplo con progreso por archivo) → vista previa con árbol detectado, tarjetas por paper y advertencias accionables → auditoría → panorama → dossier → inspector de evidencia.
+- El **Inspector de Evidencia** muestra archivo, sección, página PDF e impresa, figura/tabla, líneas y el fragmento con la cita literal resaltada, con sello "Verificada", visor PDF en `#page=N` y copia de referencia.
+- API servida:
+  - `POST /api/upload` y `POST /api/upload-zip`: subida multipart o ZIP (extracción segura anti *zip-slip* y límites de tamaño) hacia `uploads/<sesión>/`.
+  - `GET /api/scan?session=` y `POST /api/run`: detección de papers/estructura y ejecución de `run_pipeline` (síncrona o en segundo plano con `async: true`).
   - `GET /api/status`: estado en vivo por paper y porcentaje de avance (polling cada 1 s).
-  - `GET /api/file/<paper_id>/<ruta>`: sirve el PDF original para el visor embebido `#page=N` (protegido contra *path traversal*).
+  - `GET /api/file/<paper_id>/<ruta>`: sirve el PDF original para el visor embebido (protegido contra *path traversal*).
+  - `GET /api/paper/<paper_id>/meta`: título y DOI extraídos del README del paper.
   - `GET /api/export/<paper_id>.md|json` y `GET /api/export/collection.md|json`: descarga directa de informes.
-  - `GET /api/dashboard` y `GET /api/chunks/<paper_id>`: KPIs, dossiers y el **Inspector de Evidencia** con cita literal resaltada.
+  - `GET /api/dashboard` y `GET /api/chunks/<paper_id>`: KPIs, dossiers y fragmentos de evidencia para el inspector.
+- Capturas de las vistas clave en [`docs/screenshots/`](docs/screenshots/).
 
 ---
 
@@ -130,6 +136,6 @@ pytest -v
 
 ## 4. Resultados medidos y documentación adicional
 
-- **Tests (`pytest -v`)**: **6 passed** en `2.03 s`.
+- **Tests (`pytest -v`)**: **15 passed** (7 del pipeline + 8 de endpoints HTTP del servidor web).
 - **Corrida completa en vivo** (`gemini-3.5-flash-lite`, 5 papers, `--no-cache`): **`30.44 s`**, **`70,641` input tokens**, **`7,905` output tokens**, **\$0.007669** por colección, **`100%` grounding rate** (`15/15` citas verificadas).
 - Ver [`FAILURE.md`](FAILURE.md), [`RUN_DETAILS.md`](RUN_DETAILS.md) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).
