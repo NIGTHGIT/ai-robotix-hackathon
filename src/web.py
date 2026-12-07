@@ -24,7 +24,6 @@ from urllib.parse import parse_qs, unquote
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIST_DIR = PROJECT_DIR / "frontend" / "dist"
-WEB_DIR = PROJECT_DIR / "web"
 UPLOADS_DIR = PROJECT_DIR / "uploads"
 
 MAX_FILE_BYTES = 35 * 1024 * 1024  # 35 MB per individual file (supports ~24-30 MB Excel supplements)
@@ -545,8 +544,7 @@ def make_handler(out_dir: Path):
             qs = parse_qs(query_str)
 
             if req_path in ("/", "/index.html"):
-                idx = WEB_DIST_DIR / "index.html" if (WEB_DIST_DIR / "index.html").is_file() else WEB_DIR / "index.html"
-                self._send_bytes(idx.read_bytes(), "text/html; charset=utf-8")
+                self._send_bytes((WEB_DIST_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
                 return
             if req_path.startswith("/assets/"):
                 rel_asset = req_path[len("/assets/"):].lstrip("/")
@@ -556,12 +554,6 @@ def make_handler(out_dir: Path):
                         ctype, _ = mimetypes.guess_type(asset.name)
                         self._send_bytes(asset.read_bytes(), ctype or "application/octet-stream")
                         return
-            if req_path == "/styles.css":
-                self._send_bytes((WEB_DIR / "styles.css").read_bytes(), "text/css; charset=utf-8")
-                return
-            if req_path == "/app.js":
-                self._send_bytes((WEB_DIR / "app.js").read_bytes(), "application/javascript; charset=utf-8")
-                return
 
             if req_path == "/api/status":
                 with RUN_STATE_LOCK:

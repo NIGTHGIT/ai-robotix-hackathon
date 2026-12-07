@@ -25,8 +25,9 @@ ai-robotix-hackathon/
 │   ├── reviewer.py                 # Ranking BM25, generación de dossier con Gemini, pasada de Revisor-Crítico y resumen
 │   ├── main.py                     # Orquestador CLI asíncrono, caché en disco por hash, reintentos y exportación
 │   └── web.py                      # Servidor HTTP local (/api/dashboard, /api/chunks, /api/upload, /api/run)
-├── web/
-│   └── index.html                  # Dashboard web interactivo para subir papers, ejecutar auditorías e inspeccionar citas
+├── frontend/
+│   ├── src/                        # SPA en React 19 + TypeScript + Tailwind CSS v4 + Lucide
+│   └── dist/                       # Bundle de producción servido offline por src/web.py
 ├── tests/
 │   └── test_mvp.py                 # Suite pytest (6 tests de grounding, casos dorados, sandbox, caché y fallback)
 └── outputs/                        # Resultados generados (git-ignored)
@@ -85,8 +86,8 @@ Garantiza **cero citas inventadas**:
 - **Límite de resumen**: recorta `summary` limpiamente a `≤ 150` palabras.
 - **Métricas**: guarda `outputs/run_metrics.json` y `outputs/run_stats.json` con tiempos, tokens, costo y `grounding_rate`.
 
-### 7) Interfaz Web interactiva ([`src/web.py`](src/web.py) + [`web/`](web/index.html))
-- SPA 100% offline sin *build step* (`web/index.html`, `web/styles.css`, `web/app.js`) con modo claro/oscuro, interruptor **ES / EN**, rutas con hash (`#/upload`, `#/run`, `#/collection`, `#/paper/<id>`, `#/summary`, `#/metrics`) y atajos (`j`/`k` entre afirmaciones, `Esc` para cerrar el inspector):
+### 7) Interfaz Web interactiva ([`src/web.py`](src/web.py) + [`frontend/`](frontend/src/App.tsx))
+- SPA en **React + TypeScript + Tailwind CSS v4 + Lucide React**, compilada en `frontend/dist/` (100% offline, sin CDN en runtime) con modo claro/oscuro, interruptor **ES / EN**, rutas con hash (`#/upload`, `#/run`, `#/collection`, `#/paper/<id>`, `#/summary`, `#/metrics`) y atajos (`j`/`k` entre afirmaciones, `Esc` para cerrar el inspector):
   - `POST /api/upload`: sube archivos individuales o un `.zip` (con extracción segura anti *zip-slip*) hacia `uploads/<paper_id>/`.
   - `POST /api/run`: ejecuta `run_pipeline` sobre `uploads/` o `data/` (síncrono o en segundo plano con `async: true`).
   - `GET /api/status`: estado en vivo por paper y porcentaje de avance (polling cada 1 s).
