@@ -1,0 +1,117 @@
+export interface Citation {
+  chunk_id: string;
+  source_file: string;
+  location: string;
+  evidence_quote: string;
+  pdf_page?: number | null;
+  printed_page?: string | null;
+  figure_table?: string | null;
+  line_start?: number | null;
+  line_end?: number | null;
+  verified: boolean;
+}
+
+export interface ClaimCheck {
+  claim_number: number;
+  claim_text: string;
+  verdict: "Supported" | "Partially supported" | "Not supported" | "Cannot be assessed";
+  rationale: string;
+  citations: Citation[];
+}
+
+export interface ReviewDossier {
+  paper_id: string;
+  summary: string;
+  main_claims: string[];
+  evidence_check: ClaimCheck[];
+  data_and_code_check: {
+    verified: string[];
+    failed: string[];
+    could_not_run: string[];
+  };
+  reporting_gaps: {
+    documented_problems: string[];
+    missing_information: string[];
+  };
+  questions_for_authors: string[];
+  recommendation: "Accept" | "Minor revision" | "Major revision" | "Reject";
+  confidence: "High" | "Medium" | "Low";
+  recommendation_rationale: string;
+}
+
+export interface EvidenceChunk {
+  chunk_id: string;
+  paper_id: string;
+  source_file: string;
+  source_type: string;
+  page?: number | null;
+  printed_page?: string | null;
+  section: string;
+  line_start?: number | null;
+  line_end?: number | null;
+  text: string;
+}
+
+export interface RunMetrics {
+  mode?: string;
+  provider?: string | null;
+  model?: string | null;
+  papers_count?: number;
+  cache_hits?: number;
+  elapsed_seconds?: number;
+  per_paper_seconds?: Record<string, number>;
+  input_tokens?: number;
+  output_tokens?: number;
+  cost_usd?: number;
+  grounding_stats?: Record<string, { total_citations: number; verified_citations: number; grounding_rate: number }>;
+}
+
+export interface CollectionSummary {
+  collection_name?: string;
+  papers_reviewed?: string[];
+  conflicting_findings?: string[];
+  shared_data_studies?: string[];
+  further_evidence_needed?: string[];
+  overall_notes?: string;
+}
+
+export interface DashboardData {
+  metrics: RunMetrics;
+  collection_summary: CollectionSummary;
+  papers: ReviewDossier[];
+  has_api_key: boolean;
+}
+
+export interface ScannedPaper {
+  id: string;
+  short_title: string;
+  valid: boolean;
+  counts: { paper: number; supplement: number; data: number; code: number; documentation: number };
+  total_bytes: number;
+  files: { path: string; type: string; bytes: number }[];
+  warnings: string[];
+}
+
+export interface ScanResult {
+  session: string;
+  collection_metadata: { files: string[]; dois: string[]; preview: string };
+  papers: ScannedPaper[];
+  total_files: number;
+  total_bytes: number;
+  valid_papers: number;
+  has_wrapper: boolean;
+}
+
+export interface RunStatus {
+  running: boolean;
+  source: string;
+  mode: string;
+  stage: string;
+  current_paper: string | null;
+  completed_papers: number;
+  total_papers: number;
+  progress_pct: number;
+  elapsed_seconds: number;
+  paper_statuses: Record<string, string>;
+  last_error: string | null;
+}

@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
+WEB_DIST_DIR = PROJECT_DIR / "frontend" / "dist"
 WEB_DIR = PROJECT_DIR / "web"
 UPLOADS_DIR = PROJECT_DIR / "uploads"
 
@@ -543,8 +544,17 @@ def make_handler(out_dir: Path):
             qs = parse_qs(query_str)
 
             if req_path in ("/", "/index.html"):
-                self._send_bytes((WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
+                idx = WEB_DIST_DIR / "index.html" if (WEB_DIST_DIR / "index.html").is_file() else WEB_DIR / "index.html"
+                self._send_bytes(idx.read_bytes(), "text/html; charset=utf-8")
                 return
+            if req_path.startswith("/assets/"):
+                rel_asset = req_path[len("/assets/"):].lstrip("/")
+                if ".." not in Path(rel_asset).parts:
+                    asset = (WEB_DIST_DIR / "assets" / rel_asset).resolve()
+                    if asset.is_relative_to((WEB_DIST_DIR / "assets").resolve()) and asset.is_file():
+                        ctype, _ = mimetypes.guess_type(asset.name)
+                        self._send_bytes(asset.read_bytes(), ctype or "application/octet-stream")
+                        return
             if req_path == "/styles.css":
                 self._send_bytes((WEB_DIR / "styles.css").read_bytes(), "text/css; charset=utf-8")
                 return

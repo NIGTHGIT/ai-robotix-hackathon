@@ -5,6 +5,7 @@ __pycache__/
 outputs/
 data/
 uploads/
+frontend/node_modules/
 .env
 *.egg-info/
 

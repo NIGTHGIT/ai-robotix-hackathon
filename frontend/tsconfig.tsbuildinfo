@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/i18n.ts","./src/main.tsx","./src/types.ts","./src/components/Badge.tsx","./src/components/EvidenceInspector.tsx","./src/views/CollectionView.tsx","./src/views/DossierView.tsx","./src/views/MetricsView.tsx","./src/views/RunView.tsx","./src/views/SummaryView.tsx","./src/views/UploadView.tsx"],"version":"5.9.3"}
