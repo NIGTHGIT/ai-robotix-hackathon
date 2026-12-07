@@ -426,6 +426,50 @@ def _openai_chat_json(
     raise last_exc  # pragma: no cover
 
 
+def _build_review_prompt(
+    paper_id: str,
+    context_text: str,
+    assets: dict[str, list[str]],
+    repair_invalid_citations: bool = False,
+) -> str:
+    """Build the unified multidisciplinary peer-review prompt for OpenAI and Gemini."""
+    return f"""You are a multidisciplinary scientific peer-review team (peer reviewer, biostatistician, ML engineer, reproducibility specialist, and data/code auditor).
+Review paper `{paper_id}` using ONLY the indexed evidence fragments and deterministic checks below.
+
+STRICT EVIDENCE RULES:
+- NEVER invent citations, page numbers, figures, tables, code lines, statistical tests, or computations.
+- Do NOT use web search or external knowledge about peer reviews, replications, external errata, or retractions.
+- Only cite a correction/erratum if it is included in the paper's folder; otherwise do not assume external corrections.
+- If a metric cannot be recomputed from the supplied files, mark it as `not_reproducible` or `Cannot be assessed` and state exactly what is missing.
+
+Deterministic asset & quantitative inspection (actually executed on local files):
+- Corrections found: {assets['corrections_found']}
+- CSV checks: {assets['csv_checks']}
+- Excel checks: {assets['excel_checks']}
+- R/Code checks: {assets['r_and_code_checks']}
+- Unreadable/Binary: {assets['unreadable_or_binary']}
+- Deterministic quantitative checks (PASS/FAIL/PROBLEM/UNASSESSED): {assets.get('generic_checks', [])}
+
+Requirements:
+1. `summary`: <= 150 words summarizing what the paper claims and found.
+2. `main_claims`: numbered core claims.
+3. `evidence_check`: for each claim, set `claim_id` (e.g. "C1"), `claim_number`, `claim_text`, `verdict` ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), `rationale`, and `subclaims` (if a claim contains multiple propositions, decompose into atomic `subclaims` like "1a", "1b", each with its own verdict, rationale, and verbatim citations).
+4. Traceability: do NOT reuse one generic front-matter citation across multiple claims when specific Results, Table, Figure, or Excel chunks exist. Every `Citation` MUST use an exact `chunk_id` from `[...]` below and an `evidence_quote` copied VERBATIM from that chunk. Fill `paragraph`, `figure_table`, `sheet_or_cells` (for Excel/CSV), and `why_relevant`.
+5. `data_and_code_check`: populate `verified`, `failed`, `could_not_run`, plus `quantitative_checks` ONLY from the deterministic checks above (never invent numbers), `reproducible_with_available_data`, and `missing_for_full_reproduction`. Distinguish Excel structural checks from full end-to-end scientific reproduction.
+6. `reporting_gaps`:
+   - `documented_problems`: confirmed reporting/errata problems only.
+   - `possible_inconsistencies`: investigate apparent denominator/sample-size differences (e.g. sub-cohorts vs full cohorts) and classify each as `confirmed_error`, `apparent_discrepancy`, `different_populations`, or `insufficient_info` with `evidence_source`, `locations`, `explanation`, `severity`, `confidence`. Do NOT label distinct analytical populations as errors without proof.
+   - `missing_information`: absent files, code, thresholds, or parameters (do not treat missing code as a scientific error).
+   - `experimental_design_limitations`: e.g. case-control vs asymptomatic screening cohort, selection bias, external validity, association vs causation.
+7. `questions_for_authors`: specific questions grounded in actual evidence, stating what needs clarification, which evidence triggered it, and why it matters.
+8. `recommendation` ("Accept", "Minor revision", "Major revision", "Reject"), `confidence` ("High", "Medium", "Low" based on evidence strength), `recommendation_rationale`, `strengths`, `weaknesses`, and `audit_limitations`.
+9. {"A previous citation attempt failed deterministic grounding; repair citations using exact source substrings only." if repair_invalid_citations else "Do not cite text outside the indexed chunks."}
+
+Indexed Evidence Chunks:
+{context_text}
+"""
+
+
 def review_paper_openai_with_usage(
     paper_id: str,
     chunks: list[EvidenceChunk],
@@ -446,32 +490,7 @@ def review_paper_openai_with_usage(
         "omitted_chunks": ctx_meta["omitted_chunks"],
     }
 
-    prompt = f"""You are a rigorous scientific peer reviewer.
-Review paper `{paper_id}` using ONLY the indexed evidence fragments below.
-STRICT EVIDENCE RULES:
-- Do NOT use web search or external knowledge about peer reviews, replications, external errata, or retractions.
-- Only cite a correction/erratum if it is included in the paper's folder above; otherwise do not assume external corrections.
-
-Deterministic asset inspection:
-- Corrections found: {assets['corrections_found']}
-- CSV checks: {assets['csv_checks']}
-- Excel checks: {assets['excel_checks']}
-- R/Code checks: {assets['r_and_code_checks']}
-- Unreadable/Binary: {assets['unreadable_or_binary']}
-- Generic deterministic checks (PASS/FAIL/PROBLEM): {assets.get('generic_checks', [])}
-
-Requirements:
-1. Summary <= 150 words.
-2. Identify numbered main claims.
-3. For each claim, assign verdict: "Supported", "Partially supported", "Not supported", or "Cannot be assessed".
-4. Every citation MUST use an exact `chunk_id` from `[...]` above and an `evidence_quote` copied VERBATIM from that chunk. Never invent a citation.
-5. Check if any `correction` PDF contradicts or updates the main paper.
-6. Separate documented problems from missing information in `reporting_gaps`.
-7. {"A previous citation attempt failed deterministic grounding; repair citations using exact source substrings only." if repair_invalid_citations else "Do not cite text outside the indexed chunks."}
-
-Indexed Evidence Chunks:
-{context_text}
-"""
+    prompt = _build_review_prompt(paper_id, context_text, assets, repair_invalid_citations=repair_invalid_citations)
     try:
         dossier_obj, in_tok, out_tok = _openai_chat_json(prompt, ReviewDossier, model_name, telemetry, est_tokens)
     except Exception as exc:
@@ -574,32 +593,7 @@ def review_paper_gemini_with_usage(
         "omitted_chunks": ctx_meta["omitted_chunks"],
     }
 
-    prompt = f"""You are a rigorous scientific peer reviewer.
-Review paper `{paper_id}` using ONLY the indexed evidence fragments below.
-STRICT EVIDENCE RULES:
-- Do NOT use web search or external knowledge about peer reviews, replications, external errata, or retractions.
-- Only cite a correction/erratum if it is included in the paper's folder above; otherwise do not assume external corrections.
-
-Deterministic asset inspection:
-- Corrections found: {assets['corrections_found']}
-- CSV checks: {assets['csv_checks']}
-- Excel checks: {assets['excel_checks']}
-- R/Code checks: {assets['r_and_code_checks']}
-- Unreadable/Binary: {assets['unreadable_or_binary']}
-- Generic deterministic checks (PASS/FAIL/PROBLEM): {assets.get('generic_checks', [])}
-
-Requirements:
-1. Summary <= 150 words.
-2. Identify numbered main claims.
-3. For each claim, assign verdict: "Supported", "Partially supported", "Not supported", or "Cannot be assessed".
-4. Every citation MUST use an exact `chunk_id` from `[...]` above and an `evidence_quote` copied VERBATIM from that chunk. Never invent a citation.
-5. Check if any `correction` PDF contradicts or updates the main paper.
-6. Separate documented problems from missing information in `reporting_gaps`.
-7. {"A previous citation attempt failed deterministic grounding; repair citations using exact source substrings only." if repair_invalid_citations else "Do not cite text outside the indexed chunks."}
-
-Indexed Evidence Chunks:
-{context_text}
-"""
+    prompt = _build_review_prompt(paper_id, context_text, assets, repair_invalid_citations=repair_invalid_citations)
     fallback_model = os.environ.get("PAPERAUDIT_FALLBACK_MODEL", "gemini-3.6-flash")
     try:
         response, model_used, fallback_used = _call_with_model_fallback(
@@ -758,24 +752,58 @@ def render_dossier_markdown(dossier: ReviewDossier) -> str:
 
     lines.extend(["", "## Verificación de evidencias"])
     for check in dossier.evidence_check:
-        lines.append(f"### Claim {check.claim_number}: {check.verdict}")
+        cid = f"[{check.claim_id}] " if check.claim_id else ""
+        lines.append(f"### {cid}Claim {check.claim_number}: {check.verdict}")
         lines.append(f"- **Claim:** {check.claim_text}")
         lines.append(f"- **Rationale:** {check.rationale}")
+        if check.subclaims:
+            lines.append("- **Sub-claims:**")
+            for sub in check.subclaims:
+                lines.append(f"  - **{sub.subclaim_id}** ({sub.verdict}): {sub.text} — {sub.rationale}")
+                for cit in sub.citations:
+                    status = "VERIFIED" if cit.verified else "UNVERIFIED"
+                    lines.append(f"    - [{status}] `{cit.chunk_id}` ({cit.location}): \"{cit.evidence_quote}\"")
         for cit in check.citations:
             status = "VERIFIED" if cit.verified else "UNVERIFIED"
+            extra = f" | {cit.sheet_or_cells}" if cit.sheet_or_cells else ""
+            why = f" — *{cit.why_relevant}*" if cit.why_relevant else ""
             lines.append(
-                f"  - [{status}] `{cit.chunk_id}` ({cit.location}; {cit.figure_table or 'figure/table not identified'}): \"{cit.evidence_quote}\""
+                f"  - [{status}] `{cit.chunk_id}` ({cit.location}; {cit.figure_table or 'figure/table not identified'}{extra}): \"{cit.evidence_quote}\"{why}"
             )
 
     lines.extend(["", "## Verificación de datos y código"])
     lines.append(f"- **Verified:** {dossier.data_and_code_check.verified}")
     lines.append(f"- **Failed:** {dossier.data_and_code_check.failed}")
     lines.append(f"- **Could not run:** {dossier.data_and_code_check.could_not_run}")
+    if dossier.data_and_code_check.quantitative_checks:
+        lines.extend([
+            "",
+            "| Metric / Claim | Data Used | Recomputed | Published | Difference | Status |",
+            "| :--- | :--- | :--- | :--- | :--- | :---: |",
+        ])
+        for qc in dossier.data_and_code_check.quantitative_checks:
+            lines.append(
+                f"| {qc.claim_or_metric} | {qc.data_used} | {qc.recomputed_result} | {qc.published_result} | {qc.difference} | {qc.status} |"
+            )
+    if dossier.data_and_code_check.reproducible_with_available_data:
+        lines.append(f"- **Reproducible with available data:** {dossier.data_and_code_check.reproducible_with_available_data}")
+    if dossier.data_and_code_check.missing_for_full_reproduction:
+        lines.append(f"- **Missing for full reproduction:** {dossier.data_and_code_check.missing_for_full_reproduction}")
 
     lines.extend(["", "## Problemas de documentación", "", "### Problema encontrado"])
     lines.append(f"- {dossier.reporting_gaps.documented_problems or ['No documented problem confirmed.']}")
+    if dossier.reporting_gaps.possible_inconsistencies:
+        lines.extend(["", "### Posibles inconsistencias y poblaciones analíticas"])
+        for inc in dossier.reporting_gaps.possible_inconsistencies:
+            lines.append(
+                f"- **[{inc.category} | {inc.severity} | {inc.confidence}]** {inc.description} — {inc.explanation} *(Source: {inc.evidence_source}; {', '.join(inc.locations)})*"
+            )
     lines.extend(["", "### Información que falta"])
     lines.append(f"- {dossier.reporting_gaps.missing_information or ['No missing information recorded.']}")
+    if dossier.reporting_gaps.experimental_design_limitations:
+        lines.extend(["", "### Limitaciones del diseño experimental"])
+        for lim in dossier.reporting_gaps.experimental_design_limitations:
+            lines.append(f"- {lim}")
 
     lines.extend(["", "## Preguntas para los autores"])
     for q in dossier.questions_for_authors:
@@ -791,5 +819,11 @@ def render_dossier_markdown(dossier: ReviewDossier) -> str:
             "",
         ]
     )
+    if dossier.strengths:
+        lines.append(f"- **Strengths:** {dossier.strengths}")
+    if dossier.weaknesses:
+        lines.append(f"- **Weaknesses:** {dossier.weaknesses}")
+    if dossier.audit_limitations:
+        lines.append(f"- **Audit limitations:** {dossier.audit_limitations}")
     return "\n".join(lines)
 

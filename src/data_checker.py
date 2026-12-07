@@ -322,25 +322,30 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
             try:
                 wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
                 sheets = wb.sheetnames
-                report["excel_checks"].append(f"{rel}: {len(sheets)} sheets {sheets[:6]}")
+                report["excel_checks"].append(f"{rel}: {len(sheets)} sheets {sheets}")
                 is_huge = path.stat().st_size >= 10 * 1024 * 1024
                 row_cap = 200 if is_huge else 3000
-                for s_name in sheets[:6]:
+                for s_name in sheets[:20]:
                     ws = wb[s_name]
                     non_empty = 0
                     header_row: list[str] = []
+                    data_rows: list[list[str]] = []
                     first_col_vals: set[str] = set()
                     yes_counts: dict[str, int] = {}
                     for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
                         if r_idx >= row_cap:
                             break
-                        vals = [str(c).strip() if c is not None else "" for c in row[:10]]
+                        vals = [str(c).strip() if c is not None else "" for c in row[:20]]
                         if not any(vals):
+                            continue
+                        if vals[0].startswith("*"):
                             continue
                         non_empty += 1
                         if not header_row and sum(1 for v in vals if v) >= 2:
                             header_row = vals
                             continue
+                        if header_row:
+                            data_rows.append(vals)
                         if vals[0]:
                             first_col_vals.add(vals[0])
                         for c_i, v in enumerate(vals):
@@ -352,6 +357,109 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                     if yes_counts:
                         parts.append(f"yes_counts={yes_counts}")
                     report["generic_checks"].append(f"PASS: {rel} [{s_name}] {', '.join(parts)}.")
+
+                    # Generic quantitative cross-checks on structured Excel sheets
+                    if header_row and data_rows:
+                        low_hdrs = [h.lower() for h in header_row]
+                        # A. Cohort / group / stage breakdown
+                        grp_idx = next((i for i, h in enumerate(low_hdrs) if any(k in h for k in ("tumor type", "group", "cohort", "diagnosis"))), None)
+                        stg_idx = next((i for i, h in enumerate(low_hdrs) if "stage" in h), None)
+                        if grp_idx is not None and len(data_rows) >= 10:
+                            grp_counts: dict[str, int] = {}
+                            for r in data_rows:
+                                g = r[grp_idx] if grp_idx < len(r) else ""
+                                if g:
+                                    grp_counts[g] = grp_counts.get(g, 0) + 1
+                            if grp_counts and len(grp_counts) <= 20:
+                                report["generic_checks"].append(
+                                    f"PASS: {rel} [{s_name}] cohort breakdown (n={sum(grp_counts.values())}): {grp_counts}."
+                                )
+                        if stg_idx is not None and len(data_rows) >= 10:
+                            stg_counts: dict[str, int] = {}
+                            for r in data_rows:
+                                s = r[stg_idx] if stg_idx < len(r) else ""
+                                if s and s.upper() != "NA":
+                                    stg_counts[s] = stg_counts.get(s, 0) + 1
+                            if stg_counts and len(stg_counts) <= 12:
+                                report["generic_checks"].append(
+                                    f"PASS: {rel} [{s_name}] stage breakdown (n={sum(stg_counts.values())}): {stg_counts}."
+                                )
+
+                        # B. Top-1 argmax probability classification reproduction
+                        prob_cols = [(i, re.sub(r"\s*(?:rf\s*)?probability\s*$", "", h, flags=re.IGNORECASE).strip()) for i, h in enumerate(header_row) if "probability" in h.lower()]
+                        if grp_idx is not None and len(prob_cols) >= 3:
+                            prob_labels = {lbl.lower(): lbl for _, lbl in prob_cols}
+                            ok_cnt, tot_cnt = 0, 0
+                            for r in data_rows:
+                                true_lbl = r[grp_idx] if grp_idx < len(r) else ""
+                                if not true_lbl:
+                                    continue
+                                mapped = true_lbl.lower()
+                                if mapped not in prob_labels and "upper gi" in prob_labels and mapped in {"esophagus", "stomach"}:
+                                    mapped = "upper gi"
+                                if mapped not in prob_labels:
+                                    continue
+                                scored = []
+                                for ci, lbl in prob_cols:
+                                    fv = _try_float(r[ci] if ci < len(r) else "")
+                                    if fv is not None:
+                                        scored.append((fv, lbl.lower()))
+                                if len(scored) == len(prob_cols):
+                                    tot_cnt += 1
+                                    if max(scored, key=lambda x: x[0])[1] == mapped:
+                                        ok_cnt += 1
+                            if tot_cnt > 0:
+                                report["generic_checks"].append(
+                                    f"PASS: {rel} [{s_name}] recomputed top-1 argmax classification accuracy = {ok_cnt}/{tot_cnt} ({ok_cnt / tot_cnt * 100:.2f}%)."
+                                )
+
+                        # C. Regression / model coefficient completeness
+                        coef_idx = next((i for i, h in enumerate(low_hdrs) if "coefficient" in h or "weight" in h), None)
+                        if coef_idx is not None:
+                            feats = [r[0] for r in data_rows if r and r[0] and _try_float(r[coef_idx] if coef_idx < len(r) else "") is not None]
+                            has_intercept = any("intercept" in f.lower() or "bias" in f.lower() for f in feats)
+                            if feats:
+                                report["generic_checks"].append(
+                                    f"PASS: {rel} [{s_name}] lists {len(feats)} model coefficients ({feats[:5]}...); intercept_present={has_intercept}."
+                                )
+
+                        # D. Proportion (%) vs count subtotal reproduction (e.g. Table S11)
+                        n_idx = next((i for i, h in enumerate(low_hdrs) if "patients" in h or h == "n"), None)
+                        pct_idx = next((i for i, h in enumerate(low_hdrs) if "proportion" in h or "%" in h), None)
+                        if n_idx is not None and pct_idx is not None:
+                            cur_group = ""
+                            sub_rows: list[tuple[int, float]] = []
+                            checked_groups = 0
+                            mismatches = 0
+                            total_patients = 0
+                            for r in data_rows:
+                                if r[0]:
+                                    cur_group = r[0]
+                                stg_val = r[stg_idx] if (stg_idx is not None and stg_idx < len(r)) else ""
+                                n_val = _try_float(r[n_idx] if n_idx < len(r) else "")
+                                p_val = _try_float(r[pct_idx] if pct_idx < len(r) else "")
+                                if n_val is None:
+                                    continue
+                                if stg_val in {"I-III", "Total", "All"} and sub_rows:
+                                    checked_groups += 1
+                                    total_patients += int(n_val)
+                                    if abs(sum(x for x, _ in sub_rows) - n_val) > 0.5:
+                                        mismatches += 1
+                                    for sn, sp in sub_rows:
+                                        if abs((sn / n_val * 100.0) - sp) > 0.5:
+                                            mismatches += 1
+                                    sub_rows = []
+                                elif p_val is not None:
+                                    sub_rows.append((int(n_val), p_val))
+                            if checked_groups > 0:
+                                if mismatches == 0:
+                                    report["generic_checks"].append(
+                                        f"PASS: {rel} [{s_name}] verified {checked_groups} group subtotals (total n={total_patients}) and all stage proportions within 0.5%."
+                                    )
+                                else:
+                                    report["generic_checks"].append(
+                                        f"FAIL: {rel} [{s_name}] found {mismatches} subtotal/proportion mismatches across {checked_groups} groups."
+                                    )
                 wb.close()
             except Exception as exc:
                 report["unreadable_or_binary"].append(f"presente pero no legible: {rel} ({exc}); las afirmaciones que dependen de él quedan como Cannot be assessed.")

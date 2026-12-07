@@ -5,18 +5,52 @@ export interface Citation {
   evidence_quote: string;
   pdf_page?: number | null;
   printed_page?: string | null;
+  paragraph?: string | null;
   figure_table?: string | null;
+  sheet_or_cells?: string | null;
   line_start?: number | null;
   line_end?: number | null;
+  why_relevant?: string | null;
   verified: boolean;
 }
 
+export interface SubClaimCheck {
+  subclaim_id: string;
+  text: string;
+  verdict: "Supported" | "Partially supported" | "Not supported" | "Cannot be assessed";
+  rationale: string;
+  citations: Citation[];
+}
+
 export interface ClaimCheck {
+  claim_id?: string | null;
   claim_number: number;
   claim_text: string;
   verdict: "Supported" | "Partially supported" | "Not supported" | "Cannot be assessed";
   rationale: string;
+  subclaims?: SubClaimCheck[];
   citations: Citation[];
+}
+
+export interface QuantitativeCheck {
+  claim_or_metric: string;
+  data_used: string;
+  procedure: string;
+  recomputed_result: string;
+  published_result: string;
+  difference: string;
+  conclusion: string;
+  status: "verified" | "discrepancy" | "not_reproducible";
+}
+
+export interface InconsistencyItem {
+  category: "confirmed_error" | "apparent_discrepancy" | "different_populations" | "insufficient_info";
+  description: string;
+  evidence_source: string;
+  locations: string[];
+  explanation: string;
+  severity: "high" | "medium" | "low";
+  confidence: "High" | "Medium" | "Low";
 }
 
 export interface ReviewDossier {
@@ -28,15 +62,23 @@ export interface ReviewDossier {
     verified: string[];
     failed: string[];
     could_not_run: string[];
+    quantitative_checks?: QuantitativeCheck[];
+    reproducible_with_available_data?: string[];
+    missing_for_full_reproduction?: string[];
   };
   reporting_gaps: {
     documented_problems: string[];
+    possible_inconsistencies?: InconsistencyItem[];
     missing_information: string[];
+    experimental_design_limitations?: string[];
   };
   questions_for_authors: string[];
   recommendation: "Accept" | "Minor revision" | "Major revision" | "Reject";
   confidence: "High" | "Medium" | "Low";
   recommendation_rationale: string;
+  strengths?: string[];
+  weaknesses?: string[];
+  audit_limitations?: string[];
 }
 
 export interface EvidenceChunk {

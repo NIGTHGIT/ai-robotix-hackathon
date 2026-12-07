@@ -203,11 +203,40 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-sm font-bold">{t("claim_label", { n: c.claim_number })}</span>
+                      <span className="text-sm font-bold">{c.claim_id ? `${c.claim_id} · ` : ""}{t("claim_label", { n: c.claim_number })}</span>
                       <StatusBadge label={c.verdict} t={t} kind="verdict" />
                     </div>
                     <p className="mt-1.5 text-sm font-medium">{c.claim_text}</p>
                     <p className="mt-1 text-xs text-muted-foreground">{c.rationale}</p>
+                    {safeArray(c.subclaims).length > 0 && (
+                      <div className="mt-3 space-y-2 border-l-2 border-primary/30 pl-3">
+                        {safeArray(c.subclaims).map((sub) => (
+                          <div key={sub.subclaim_id} className="rounded-md bg-muted/40 p-2.5 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold">{sub.subclaim_id}: {sub.text}</span>
+                              <StatusBadge label={sub.verdict} t={t} kind="verdict" />
+                            </div>
+                            <p className="mt-1 text-muted-foreground">{sub.rationale}</p>
+                            {safeArray(sub.citations).length > 0 && (
+                              <div className="mt-1.5 flex flex-wrap gap-1">
+                                {safeArray(sub.citations).map((scit, sIdx) => (
+                                  <Button
+                                    key={`${scit.chunk_id}-${sIdx}`}
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => onInspect(safeArray(sub.citations), sIdx)}
+                                    className="h-auto rounded-full px-2 py-0.5 text-[11px]"
+                                  >
+                                    {scit.verified ? "✓" : "?"} {scit.source_file} · {scit.location}
+                                  </Button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {c.verdict === "Cannot be assessed" && (
                       <div className="mt-2 rounded-md border bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
                         ⓘ {t("cannot_explain_specific")}
@@ -257,6 +286,32 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
                   </ul>
                 </div>
               ))}
+              {safeArray(dc.quantitative_checks).length > 0 && (
+                <div className="mt-3 overflow-x-auto rounded-lg border">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b bg-muted/50">
+                      <tr>
+                        <th className="px-3 py-2 font-semibold">Métrica / Afirmación</th>
+                        <th className="px-3 py-2 font-semibold">Recalculado</th>
+                        <th className="px-3 py-2 font-semibold">Publicado</th>
+                        <th className="px-3 py-2 font-semibold">Diferencia</th>
+                        <th className="px-3 py-2 font-semibold">Estado</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {safeArray(dc.quantitative_checks).map((qc, i) => (
+                        <tr key={i}>
+                          <td className="px-3 py-2 font-medium">{qc.claim_or_metric}<div className="text-[11px] font-normal text-muted-foreground">{qc.data_used}</div></td>
+                          <td className="px-3 py-2">{qc.recomputed_result}</td>
+                          <td className="px-3 py-2">{qc.published_result}</td>
+                          <td className="px-3 py-2">{qc.difference}</td>
+                          <td className="px-3 py-2"><Badge variant="outline">{qc.status}</Badge></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </SectionCard>
 
@@ -275,6 +330,30 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
                 </div>
               ))}
             </div>
+            {safeArray(rg.possible_inconsistencies).length > 0 && (
+              <div className="mt-4 space-y-2">
+                <strong className="text-xs tracking-wider uppercase">Posibles inconsistencias y poblaciones analíticas</strong>
+                {safeArray(rg.possible_inconsistencies).map((inc, i) => (
+                  <div key={i} className="rounded-lg border p-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="outline">{inc.category}</Badge>
+                      <Badge variant="secondary">{inc.severity}</Badge>
+                      <span className="font-semibold">{inc.description}</span>
+                    </div>
+                    <p className="mt-1 text-muted-foreground">{inc.explanation}</p>
+                    <p className="mt-1 text-[11px] text-muted-foreground">Fuente: {inc.evidence_source} · {safeArray(inc.locations).join(", ")}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+            {safeArray(rg.experimental_design_limitations).length > 0 && (
+              <div className="mt-4 rounded-lg border p-3.5 text-sm">
+                <strong className="text-xs tracking-wider uppercase">Limitaciones del diseño experimental</strong>
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-muted-foreground">
+                  {safeArray(rg.experimental_design_limitations).map((x, i) => <li key={i}>{x}</li>)}
+                </ul>
+              </div>
+            )}
           </SectionCard>
 
           <SectionCard id="sec-6" title={`6. ${t("sec_questions")}`}>
@@ -300,6 +379,19 @@ export function DossierView({ paper, t, onBack, onInspect, onToast }: Props) {
             <Separator className="my-3" />
             <h3 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">{t("rec_rationale")}</h3>
             <p className="mt-1 text-sm">{paper.recommendation_rationale || t("no_data")}</p>
+            {(safeArray(paper.strengths).length > 0 || safeArray(paper.weaknesses).length > 0 || safeArray(paper.audit_limitations).length > 0) && (
+              <div className="mt-4 grid gap-3 md:grid-cols-3 text-xs">
+                {safeArray(paper.strengths).length > 0 && (
+                  <div className="rounded-lg border p-3"><strong>Fortalezas</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.strengths).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                )}
+                {safeArray(paper.weaknesses).length > 0 && (
+                  <div className="rounded-lg border p-3"><strong>Debilidades</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.weaknesses).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                )}
+                {safeArray(paper.audit_limitations).length > 0 && (
+                  <div className="rounded-lg border p-3"><strong>Limitaciones de la auditoría</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.audit_limitations).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                )}
+              </div>
+            )}
           </SectionCard>
         </div>
       </div>

@@ -53,23 +53,51 @@ class Citation(BaseModel):
     )
     pdf_page: int | None = None
     printed_page: str | None = None
+    paragraph: str | None = None
     figure_table: str | None = None
+    sheet_or_cells: str | None = None
     line_start: int | None = None
     line_end: int | None = None
+    why_relevant: str | None = None
     verified: bool = Field(
         default=False,
         description="True only if deterministic grounding check confirmed chunk_id and quote",
     )
 
 
+class SubClaimCheck(BaseModel):
+    """Atomic verifiable sub-claim decomposed from a complex main claim."""
+
+    subclaim_id: str
+    text: str
+    verdict: VerdictType
+    rationale: str
+    citations: list[Citation] = Field(default_factory=list)
+
+
 class ClaimCheck(BaseModel):
     """Assessment of a single numbered claim from the paper."""
 
+    claim_id: str | None = None
     claim_number: int
     claim_text: str
     verdict: VerdictType
     rationale: str
+    subclaims: list[SubClaimCheck] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
+
+
+class QuantitativeCheck(BaseModel):
+    """Independent deterministic or statistical verification against supplied data."""
+
+    claim_or_metric: str
+    data_used: str
+    procedure: str
+    recomputed_result: str
+    published_result: str
+    difference: str
+    conclusion: str
+    status: Literal["verified", "discrepancy", "not_reproducible"] = "verified"
 
 
 class DataCodeCheck(BaseModel):
@@ -78,13 +106,35 @@ class DataCodeCheck(BaseModel):
     verified: list[str] = Field(default_factory=list)
     failed: list[str] = Field(default_factory=list)
     could_not_run: list[str] = Field(default_factory=list)
+    quantitative_checks: list[QuantitativeCheck] = Field(default_factory=list)
+    reproducible_with_available_data: list[str] = Field(default_factory=list)
+    missing_for_full_reproduction: list[str] = Field(default_factory=list)
+
+
+class InconsistencyItem(BaseModel):
+    """Structured analysis of a potential numerical or methodological inconsistency."""
+
+    category: Literal[
+        "confirmed_error",
+        "apparent_discrepancy",
+        "different_populations",
+        "insufficient_info",
+    ]
+    description: str
+    evidence_source: str
+    locations: list[str] = Field(default_factory=list)
+    explanation: str
+    severity: Literal["high", "medium", "low"] = "medium"
+    confidence: ConfidenceType = "Medium"
 
 
 class ReportingGaps(BaseModel):
-    """Separates documented problems from missing information."""
+    """Separates documented problems, inconsistencies, missing info, and design limitations."""
 
     documented_problems: list[str] = Field(default_factory=list)
+    possible_inconsistencies: list[InconsistencyItem] = Field(default_factory=list)
     missing_information: list[str] = Field(default_factory=list)
+    experimental_design_limitations: list[str] = Field(default_factory=list)
 
 
 class ReviewDossier(BaseModel):
@@ -100,6 +150,9 @@ class ReviewDossier(BaseModel):
     recommendation: RecommendationType
     confidence: ConfidenceType
     recommendation_rationale: str
+    strengths: list[str] = Field(default_factory=list)
+    weaknesses: list[str] = Field(default_factory=list)
+    audit_limitations: list[str] = Field(default_factory=list)
 
 
 class CollectionSummary(BaseModel):

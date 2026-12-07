@@ -38,10 +38,10 @@ def verify_dossier_grounding(
     total_citations = 0
     verified_citations = 0
 
-    updated_checks: list[ClaimCheck] = []
-    for check in dossier.evidence_check:
-        valid_cits = []
-        for cit in check.citations:
+    def _verify_cit_list(cits: list) -> list:
+        nonlocal total_citations, verified_citations
+        valid = []
+        for cit in cits:
             total_citations += 1
             chunk = chunks_by_id.get(cit.chunk_id)
             if chunk is not None and verify_quote_in_chunk(cit.evidence_quote, chunk):
@@ -68,7 +68,21 @@ def verify_dossier_grounding(
                     printed = f", printed p. {chunk.printed_page}" if chunk.printed_page else ""
                     cit.location = f"PDF p. {chunk.page}{printed}, {chunk.section}"
                 verified_citations += 1
-                valid_cits.append(cit)
+                valid.append(cit)
+        return valid
+
+    updated_checks: list[ClaimCheck] = []
+    for check in dossier.evidence_check:
+        valid_cits = _verify_cit_list(check.citations)
+        for sub in check.subclaims:
+            sub_valid = _verify_cit_list(sub.citations)
+            if not sub_valid and sub.verdict != "Cannot be assessed":
+                sub.verdict = "Cannot be assessed"
+                sub.rationale = f"{sub.rationale} [Downgraded: no verified citation passed grounding check.]"
+            sub.citations = sub_valid
+            for vc in sub_valid:
+                if vc.chunk_id not in {c.chunk_id for c in valid_cits}:
+                    valid_cits.append(vc)
 
         if not valid_cits and check.verdict != "Cannot be assessed":
             check.verdict = "Cannot be assessed"

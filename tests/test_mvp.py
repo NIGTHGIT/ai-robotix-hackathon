@@ -298,3 +298,77 @@ def test_resolve_provider_openai_and_gemini(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("PAPERAUDIT_PROVIDER", "openai")
     assert resolve_provider("anything") == "openai"
 
+
+def test_subclaim_grounding_and_excel_quantitative_checks(tmp_path: Path) -> None:
+    import openpyxl
+    from data_checker import inspect_paper_assets
+    from models import Citation, ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier, SubClaimCheck
+    from verifier import verify_dossier_grounding
+
+    p = tmp_path / "Paper_X"
+    (p / "data").mkdir(parents=True)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Table S8"
+    ws.append(["Patient ID", "Sample", "Tumor type", "Breast Probability", "Lung Probability", "Colorectum Probability"])
+    ws.append(["P1", "S1", "Breast", 0.8, 0.1, 0.1])
+    ws.append(["P2", "S2", "Lung", 0.1, 0.7, 0.2])
+    ws.append(["P3", "S3", "Colorectum", 0.2, 0.2, 0.6])
+    wb.save(p / "data" / "tables.xlsx")
+
+    assets = inspect_paper_assets(p)
+    assert any("recomputed top-1 argmax classification accuracy = 3/3 (100.00%)" in g for g in assets["generic_checks"])
+
+    chunks = {
+        "c1": EvidenceChunk(
+            chunk_id="c1",
+            paper_id="Paper_X",
+            source_file="paper.pdf",
+            source_type="pdf",
+            page=2,
+            section="Results",
+            text="The combined test achieved 100% accuracy in this synthetic sample.",
+        )
+    }
+    dossier = ReviewDossier(
+        paper_id="Paper_X",
+        summary="Summary.",
+        main_claims=["Claim 1"],
+        evidence_check=[
+            ClaimCheck(
+                claim_id="C1",
+                claim_number=1,
+                claim_text="Claim 1",
+                verdict="Supported",
+                rationale="Supported.",
+                subclaims=[
+                    SubClaimCheck(
+                        subclaim_id="1a",
+                        text="Subclaim supported",
+                        verdict="Supported",
+                        rationale="Quoted",
+                        citations=[Citation(chunk_id="c1", source_file="paper.pdf", location="p2", evidence_quote="achieved 100% accuracy")],
+                    ),
+                    SubClaimCheck(
+                        subclaim_id="1b",
+                        text="Subclaim ungrounded",
+                        verdict="Supported",
+                        rationale="Invented",
+                        citations=[Citation(chunk_id="c1", source_file="paper.pdf", location="p2", evidence_quote="never appears")],
+                    ),
+                ],
+                citations=[Citation(chunk_id="c1", source_file="paper.pdf", location="p2", evidence_quote="achieved 100% accuracy")],
+            )
+        ],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(),
+        questions_for_authors=["Q1?"],
+        recommendation="Minor revision",
+        confidence="High",
+        recommendation_rationale="Rationale.",
+    )
+    verified, stats = verify_dossier_grounding(dossier, chunks)
+    assert verified.evidence_check[0].subclaims[0].verdict == "Supported"
+    assert verified.evidence_check[0].subclaims[1].verdict == "Cannot be assessed"
+    assert stats["verified_citations"] == 2.0
+
