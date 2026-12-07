@@ -81,3 +81,122 @@ def test_api_export_markdown_and_json(web_server: str) -> None:
     with _OPENER.open(f"{web_server}/api/export/collection.md") as resp:
         assert resp.status == 200
         assert "# Collection" in resp.read().decode("utf-8")
+
+
+def _multipart_body(fields: dict[str, str], file_field: str, filename: str, payload: bytes) -> tuple[bytes, str]:
+    boundary = "----PaperAuditTestBoundary123"
+    parts: list[bytes] = []
+    for k, v in fields.items():
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+        )
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\n"
+        f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+        + payload
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def test_scan_detects_five_papers_structure(tmp_path: Path) -> None:
+    col = tmp_path / "AI_Robotix_Hackathon_Papers"
+    col.mkdir()
+    (col / "README.md").write_text("# Collection\nhttps://doi.org/10.1056/NEJMoa0804742", encoding="utf-8")
+    (col / "sources.csv").write_text("id,doi\n1,10.1126/science.aar3247\n", encoding="utf-8")
+
+    p1 = col / "01_Meigs_2008_Type_2_Diabetes"
+    (p1 / "data").mkdir(parents=True)
+    (p1 / "supplements").mkdir()
+    (p1 / "paper.pdf").write_bytes(b"%PDF")
+    (p1 / "README.md").write_text("# Meigs 2008", encoding="utf-8")
+    (p1 / "data" / "t3.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (p1 / "supplements" / "correction.pdf").write_bytes(b"%PDF")
+
+    for name in ("02_Cohen_2018_CancerSEEK", "03_Strittmatter_1993_APOE_Alzheimers"):
+        d = col / name
+        (d / "data").mkdir(parents=True)
+        (d / "paper.pdf").write_bytes(b"%PDF")
+        (d / "data" / "d.csv").write_text("x\n1\n", encoding="utf-8")
+
+    p4 = col / "04_Parsons_2008_Glioblastoma"
+    (p4 / "data" / "bioconductor_documentation").mkdir(parents=True)
+    (p4 / "paper.pdf").write_bytes(b"%PDF")
+    (p4 / "data" / "ParsonsGBM08.rda").write_bytes(b"RDA2")
+    (p4 / "data" / "bioconductor_documentation" / "DESCRIPTION").write_text("Package: GBM", encoding="utf-8")
+
+    p5 = col / "05_Mathys_2019_Alzheimers_Single_Cell"
+    (p5 / "data").mkdir(parents=True)
+    (p5 / "supplements").mkdir()
+    (p5 / "paper.pdf").write_bytes(b"%PDF")
+    (p5 / "data" / "s1.xlsx").write_bytes(b"PK")
+    (p5 / "supplements" / "author_correction.pdf").write_bytes(b"%PDF")
+
+    res = web_mod.scan_collection(tmp_path)
+    assert res["valid_papers"] == 5
+    assert [p["id"] for p in res["papers"]] == [
+        "01_Meigs_2008_Type_2_Diabetes",
+        "02_Cohen_2018_CancerSEEK",
+        "03_Strittmatter_1993_APOE_Alzheimers",
+        "04_Parsons_2008_Glioblastoma",
+        "05_Mathys_2019_Alzheimers_Single_Cell",
+    ]
+    assert "README.md" in res["collection_metadata"]["files"]
+    p4_info = next(p for p in res["papers"] if p["id"] == "04_Parsons_2008_Glioblastoma")
+    assert any("ParsonsGBM08.rda es binario de R" in w for w in p4_info["warnings"])
+
+
+def test_scan_tolerates_wrapper_folder_and_single_paper(tmp_path: Path) -> None:
+    wrapped = tmp_path / "wrapped" / "Outer" / "Inner" / "PaperA"
+    wrapped.mkdir(parents=True)
+    (wrapped / "paper.pdf").write_bytes(b"%PDF")
+    res_w = web_mod.scan_collection(tmp_path / "wrapped")
+    assert res_w["valid_papers"] == 1
+    assert res_w["papers"][0]["id"] == "PaperA"
+
+    single = tmp_path / "SinglePaper"
+    single.mkdir()
+    (single / "paper.pdf").write_bytes(b"%PDF")
+    res_s = web_mod.scan_collection(single)
+    assert res_s["valid_papers"] == 1
+    assert res_s["papers"][0]["id"] == "SinglePaper"
+
+
+def test_upload_zip_rejects_zip_slip(web_server: str, tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("../../evil.txt", "owned")
+    body, ctype = _multipart_body({"session_id": "s_zip"}, "zip_file", "bad.zip", buf.getvalue())
+    req = urllib.request.Request(f"{web_server}/api/upload-zip", data=body, headers={"Content-Type": ctype}, method="POST")
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _OPENER.open(req)
+    assert exc_info.value.code == 400
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_upload_rejects_relative_path_traversal(web_server: str) -> None:
+    body, ctype = _multipart_body(
+        {"session_id": "s_up", "relative_path": "../../escape.pdf"},
+        "file",
+        "escape.pdf",
+        b"%PDF",
+    )
+    req = urllib.request.Request(f"{web_server}/api/upload", data=body, headers={"Content-Type": ctype}, method="POST")
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _OPENER.open(req)
+    assert exc_info.value.code == 400
+
+
+def test_scan_warns_on_missing_paper_pdf_without_crashing(tmp_path: Path) -> None:
+    p = tmp_path / "NoPdfPaper"
+    (p / "data").mkdir(parents=True)
+    (p / "data" / "metrics.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    res = web_mod.scan_collection(tmp_path)
+    assert res["valid_papers"] == 0
+    assert len(res["papers"]) == 1
+    assert res["papers"][0]["valid"] is False
+    assert any("Sin paper.pdf" in w for w in res["papers"][0]["warnings"])

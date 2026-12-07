@@ -131,6 +131,10 @@
     inspectorPaperId: null,
     showPdfFrame: false,
     filters: { q: "", rec: "", verdict: "" },
+    uploadSessionId: localStorage.getItem("pa_session") || `sess_${Date.now()}`,
+    scanResult: null,
+    excludedPapers: new Set(),
+    uploadProgress: { active: false, done: 0, total: 0, currentItems: {} },
   };
 
   const t = (k) => (I18N[STATE.lang] && I18N[STATE.lang][k]) || I18N.es[k] || k;
@@ -214,29 +218,282 @@
     });
   }
 
-  // ---------------- VIEW 1: UPLOAD ----------------
+  // ---------------- VIEW 1: UPLOAD + PREVIEW ----------------
+  function formatBytes(b) {
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+    return `${b} B`;
+  }
+
+  function newSessionId() {
+    STATE.uploadSessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    localStorage.setItem("pa_session", STATE.uploadSessionId);
+    STATE.excludedPapers = new Set();
+    return STATE.uploadSessionId;
+  }
+
+  async function readAllDirectoryEntries(dirReader) {
+    const entries = [];
+    while (true) {
+      const batch = await new Promise((resolve, reject) => dirReader.readEntries(resolve, reject));
+      if (!batch || batch.length === 0) break;
+      entries.push(...batch);
+    }
+    return entries;
+  }
+
+  async function collectDroppedFiles(dataTransfer) {
+    const collected = [];
+    const items = Array.from(dataTransfer.items || []);
+    const entries = items.map((it) => (it.webkitGetAsEntry ? it.webkitGetAsEntry() : null)).filter(Boolean);
+
+    if (entries.length === 0) {
+      for (const f of Array.from(dataTransfer.files || [])) {
+        collected.push({ file: f, relativePath: f.webkitRelativePath || f.name });
+      }
+      return collected;
+    }
+
+    async function walkEntry(entry, prefix) {
+      if (entry.name === "__MACOSX" || entry.name === ".DS_Store" || entry.name.startsWith(".")) return;
+      if (entry.isFile) {
+        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+        collected.push({ file, relativePath: prefix ? `${prefix}/${file.name}` : file.name });
+      } else if (entry.isDirectory) {
+        const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const children = await readAllDirectoryEntries(entry.createReader());
+        for (const child of children) {
+          await walkEntry(child, nextPrefix);
+        }
+      }
+    }
+
+    for (const entry of entries) {
+      await walkEntry(entry, "");
+    }
+    return collected;
+  }
+
+  function xhrUpload(url, formData, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100));
+      };
+      xhr.onload = () => {
+        let parsed = {};
+        try { parsed = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+        if (xhr.status >= 200 && xhr.status < 300) resolve(parsed);
+        else reject(new Error(parsed.error || `HTTP ${xhr.status}`));
+      };
+      xhr.onerror = () => reject(new Error("Error de red al subir archivo"));
+      xhr.send(formData);
+    });
+  }
+
+  async function uploadWithRetry(url, makeForm, onProgress, retries = 2) {
+    let lastErr;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await xhrUpload(url, makeForm(), onProgress);
+      } catch (err) {
+        lastErr = err;
+        if (err.message && (err.message.includes("35 MB") || err.message.includes("inválida"))) break;
+      }
+    }
+    throw lastErr;
+  }
+
+  function updateUploadProgressUI() {
+    const box = document.getElementById("upload-progress-box");
+    if (!box) return;
+    const p = STATE.uploadProgress;
+    if (!p.active) { box.innerHTML = ""; return; }
+    const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
+    const activeLines = Object.entries(p.currentItems).slice(0, 4).map(([name, val]) =>
+      `<div style="display:flex;justify-content:space-between;font-size:0.8rem;margin-top:4px;"><span>${esc(name)}</span><span>${esc(val)}</span></div>`
+    ).join("");
+    box.innerHTML = `
+      <div class="claim-card" style="margin-top:12px;">
+        <div style="display:flex;justify-content:space-between;font-size:0.85rem;">
+          <strong>Subiendo ${p.done} / ${p.total} archivos (${pct}%)</strong>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        ${activeLines}
+      </div>
+    `;
+  }
+
+  async function handleFileEntries(items) {
+    if (!items || !items.length) return;
+    const sessionId = newSessionId();
+
+    // Check if single ZIP file
+    if (items.length === 1 && items[0].file.name.toLowerCase().endsWith(".zip")) {
+      const zf = items[0].file;
+      STATE.uploadProgress = { active: true, done: 0, total: 1, currentItems: { [zf.name]: "0%" } };
+      updateUploadProgressUI();
+      try {
+        await uploadWithRetry(
+          "/api/upload-zip",
+          () => {
+            const fd = new FormData();
+            fd.append("session_id", sessionId);
+            fd.append("zip_file", zf);
+            return fd;
+          },
+          (pct) => {
+            STATE.uploadProgress.currentItems[zf.name] = `${pct}%`;
+            updateUploadProgressUI();
+          },
+          1
+        );
+        STATE.uploadProgress = { active: false, done: 1, total: 1, currentItems: {} };
+        await scanAndRenderPreview(sessionId);
+      } catch (err) {
+        STATE.uploadProgress.active = false;
+        updateUploadProgressUI();
+        showToast(err.message);
+      }
+      return;
+    }
+
+    // Filter ignored/hidden files client-side too
+    const filtered = items.filter(({ relativePath }) => {
+      const parts = relativePath.split("/");
+      return !parts.some((p) => p === "__MACOSX" || p === ".DS_Store" || p.startsWith("."));
+    });
+
+    STATE.uploadProgress = { active: true, done: 0, total: filtered.length, currentItems: {} };
+    updateUploadProgressUI();
+
+    let cursor = 0;
+    const errors = [];
+    async function worker() {
+      while (cursor < filtered.length) {
+        const idx = cursor++;
+        const { file, relativePath } = filtered[idx];
+        STATE.uploadProgress.currentItems[relativePath] = "0%";
+        updateUploadProgressUI();
+        try {
+          await uploadWithRetry(
+            "/api/upload",
+            () => {
+              const fd = new FormData();
+              fd.append("session_id", sessionId);
+              fd.append("relative_path", relativePath);
+              fd.append("file", file);
+              return fd;
+            },
+            (pct) => {
+              STATE.uploadProgress.currentItems[relativePath] = `${pct}%`;
+              updateUploadProgressUI();
+            }
+          );
+          STATE.uploadProgress.currentItems[relativePath] = "✓";
+        } catch (err) {
+          errors.push(`${relativePath}: ${err.message}`);
+          STATE.uploadProgress.currentItems[relativePath] = "✕";
+        }
+        STATE.uploadProgress.done++;
+        updateUploadProgressUI();
+      }
+    }
+
+    await Promise.all([worker(), worker(), worker()]); // 3 parallel uploads
+    STATE.uploadProgress.active = false;
+    updateUploadProgressUI();
+    if (errors.length) showToast(`Algunos archivos fallaron: ${errors[0]}`);
+    await scanAndRenderPreview(sessionId);
+  }
+
+  async function scanAndRenderPreview(sessionId) {
+    const res = await fetch(`/api/scan?session=${encodeURIComponent(sessionId)}`);
+    const json = await res.json();
+    if (!res.ok) { showToast(json.error || "Error al escanear"); return; }
+    STATE.scanResult = json;
+    STATE.excludedPapers = new Set();
+    renderUpload();
+  }
+
   async function renderUpload() {
     setActiveNav("upload");
     const data = await fetchDashboard();
-    const uploaded = data.uploaded_papers || [];
     const hasKey = Boolean(data.has_api_key);
+    const scan = STATE.scanResult;
 
-    const listHtml = uploaded.length
-      ? uploaded.map((u) => {
-          const hasPdf = u.files.some((f) => f.toLowerCase() === "paper.pdf");
-          return `
-            <div class="claim-card">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                <strong>${esc(u.paper_id)}</strong>
-                ${hasPdf ? badgeHtml("paper.pdf OK") : `<span class="badge badge-partial">${iconSvg("partial")}<span>${esc(t("missing_pdf_warn"))}</span></span>`}
+    let previewHtml = "";
+    if (scan) {
+      const visiblePapers = (scan.papers || []).filter((p) => !STATE.excludedPapers.has(p.id));
+      const validCount = visiblePapers.filter((p) => p.valid).length;
+      const meta = scan.collection_metadata || {};
+
+      const cardsHtml = visiblePapers.length
+        ? visiblePapers.map((p) => {
+            const c = p.counts || {};
+            const warns = (p.warnings || []).map((w) => `<div class="notice" style="margin-top:6px;border-left:3px solid var(--amber);">⚠ ${esc(w)}</div>`).join("");
+            return `
+              <div class="claim-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <div>
+                    <strong>${esc(p.id)}</strong>
+                    <div style="font-size:0.82rem;color:var(--muted);">${esc(p.short_title)}</div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:8px;">
+                    ${p.valid ? badgeHtml("Listo") : badgeHtml("Not supported")}
+                    <button class="btn btn-sm btn-remove-paper" data-pid="${esc(p.id)}" type="button">✕ Quitar</button>
+                  </div>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
+                  <span class="step-pill">📄 ${c.paper || 0} paper</span>
+                  <span class="step-pill">📎 ${c.supplement || 0} supl.</span>
+                  <span class="step-pill">📊 ${c.data || 0} datos</span>
+                  <span class="step-pill">💻 ${c.code || 0} código</span>
+                  <span class="step-pill">📝 ${c.documentation || 0} docs</span>
+                  <span class="step-pill">${formatBytes(p.total_bytes || 0)}</span>
+                </div>
+                ${warns}
               </div>
-              <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
-                ${u.files.map((f) => `<span class="step-pill">${fileIcon(f)} ${esc(f)}</span>`).join("")}
-              </div>
+            `;
+          }).join("")
+        : `
+          <div class="notice">
+            <strong>No se detectó ningún paper válido con <code>paper.pdf</code>.</strong>
+            <pre style="margin:8px 0 0;font-size:0.8rem;overflow-x:auto;">Mi_Coleccion/
+├── README.md / sources.csv   (opcional, metadatos)
+└── 01_Paper_Ejemplo/
+    ├── paper.pdf             (obligatorio)
+    ├── data/*.csv|xlsx
+    ├── supplements/*.pdf
+    └── code/*.py|R</pre>
+          </div>
+        `;
+
+      previewHtml = `
+        <div class="card" style="margin-top:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+            <h2 style="margin:0;font-size:1.05rem;">Vista previa (${visiblePapers.length} papers · ${formatBytes(scan.total_bytes || 0)})</h2>
+            <span class="step-pill">Sesión: ${esc(scan.session)}</span>
+          </div>
+          ${(meta.files || []).length ? `<div class="notice" style="margin-bottom:12px;">Metadatos de colección detectados (no evaluados como resultados): <strong>${esc(meta.files.join(", "))}</strong>${(meta.dois || []).length ? ` · DOIs: ${esc(meta.dois.slice(0, 3).join(", "))}` : ""}</div>` : ""}
+          ${cardsHtml}
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-top:14px;">
+            <div style="display:flex;gap:14px;flex-wrap:wrap;">
+              <label style="display:flex;align-items:center;gap:6px;font-size:0.85rem;cursor:pointer;">
+                <input type="checkbox" id="up-dry-run" ${!hasKey ? "checked" : ""} />
+                <span>${esc(t("demo_mode"))}</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:0.85rem;cursor:pointer;">
+                <input type="checkbox" id="up-use-cache" checked />
+                <span>Reutilizar caché por hash</span>
+              </label>
             </div>
-          `;
-        }).join("")
-      : `<div class="notice">${esc(t("empty_papers"))}</div>`;
+            <button class="btn btn-primary" id="btn-audit-session" type="button" ${validCount === 0 ? "disabled" : ""}>Auditar ${validCount} paper${validCount === 1 ? "" : "s"}</button>
+          </div>
+        </div>
+      `;
+    }
 
     document.getElementById("app").innerHTML = `
       <section class="hero">
@@ -249,91 +506,73 @@
       <div class="card">
         <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="${esc(t("drop_hint"))}">
           <div style="font-weight:600;margin-bottom:6px;">${esc(t("drop_hint"))}</div>
-          <div style="font-size:0.84rem;color:var(--muted);">ZIP, paper.pdf, supplements/*.pdf, data/*.csv|xlsx, code/*.py</div>
-          <input type="file" id="dz-files" multiple accept=".zip,.pdf,.csv,.xlsx,.xls,.py,.r,.R,.sh,.md,.txt" style="margin-top:12px;" />
-        </div>
-
-        <div class="two-col" style="margin-top:16px;">
-          <div>
-            <label style="display:block;font-size:0.8rem;color:var(--muted);margin-bottom:4px;">Paper ID</label>
-            <input class="input" style="width:100%;" id="up-paper-id" value="custom_paper_01" />
+          <div style="font-size:0.84rem;color:var(--muted);">Carpeta completa (recursiva), archivo .ZIP, o colección de ejemplo</div>
+          <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:14px;">
+            <button class="btn" id="btn-pick-folder" type="button">Elegir carpeta</button>
+            <button class="btn" id="btn-pick-zip" type="button">Elegir .ZIP</button>
+            <button class="btn btn-primary" id="btn-use-sample" type="button">${esc(t("sample_btn"))}</button>
           </div>
-          <div style="display:flex;align-items:end;gap:10px;flex-wrap:wrap;">
-            <label style="display:flex;align-items:center;gap:6px;font-size:0.86rem;cursor:pointer;">
-              <input type="checkbox" id="up-dry-run" ${!hasKey ? "checked" : ""} />
-              <span>${esc(t("demo_mode"))}</span>
-            </label>
-          </div>
+          <input type="file" id="in-folder" webkitdirectory directory multiple hidden />
+          <input type="file" id="in-zip" accept=".zip" hidden />
         </div>
-
-        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
-          <button class="btn" id="btn-upload-files" type="button">1. ${esc(t("nav_upload"))}</button>
-          <button class="btn btn-primary" id="btn-audit-uploads" type="button">2. ${esc(t("audit_btn"))}</button>
-          <button class="btn" id="btn-audit-sample" type="button">${esc(t("sample_btn"))}</button>
-        </div>
-        <div id="upload-feedback" style="margin-top:12px;font-size:0.86rem;color:var(--accent);"></div>
+        <div id="upload-progress-box"></div>
       </div>
 
-      <div class="card" style="margin-top:16px;">
-        <h2 style="margin-top:0;font-size:1rem;">${esc(t("nav_upload"))} (${uploaded.length})</h2>
-        ${listHtml}
-      </div>
+      ${previewHtml}
     `;
 
     const dz = document.getElementById("dropzone");
-    const fileInput = document.getElementById("dz-files");
+    const inFolder = document.getElementById("in-folder");
+    const inZip = document.getElementById("in-zip");
+
+    document.getElementById("btn-pick-folder").onclick = (e) => { e.stopPropagation(); inFolder.click(); };
+    document.getElementById("btn-pick-zip").onclick = (e) => { e.stopPropagation(); inZip.click(); };
+    document.getElementById("btn-use-sample").onclick = (e) => { e.stopPropagation(); scanAndRenderPreview("sample"); };
+
+    inFolder.onchange = () => {
+      const items = Array.from(inFolder.files || []).map((f) => ({ file: f, relativePath: f.webkitRelativePath || f.name }));
+      handleFileEntries(items);
+    };
+    inZip.onchange = () => {
+      const items = Array.from(inZip.files || []).map((f) => ({ file: f, relativePath: f.name }));
+      handleFileEntries(items);
+    };
+
     dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
     dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
-    dz.addEventListener("drop", (e) => {
+    dz.addEventListener("drop", async (e) => {
       e.preventDefault();
       dz.classList.remove("dragover");
-      if (e.dataTransfer.files.length) {
-        fileInput.files = e.dataTransfer.files;
-        doUpload(fileInput.files);
-      }
+      const items = await collectDroppedFiles(e.dataTransfer);
+      handleFileEntries(items);
     });
 
-    document.getElementById("btn-upload-files").onclick = () => doUpload(fileInput.files);
-    document.getElementById("btn-audit-uploads").onclick = () => startRun("uploads");
-    document.getElementById("btn-audit-sample").onclick = () => startRun("data");
+    document.querySelectorAll(".btn-remove-paper").forEach((btn) => {
+      btn.onclick = () => {
+        STATE.excludedPapers.add(btn.dataset.pid);
+        renderUpload();
+      };
+    });
+
+    const auditBtn = document.getElementById("btn-audit-session");
+    if (auditBtn) {
+      auditBtn.onclick = () => startRun(scan.session);
+    }
   }
 
-  async function doUpload(fileList) {
-    if (!fileList || !fileList.length) {
-      showToast("Selecciona al menos un archivo.");
-      return;
-    }
-    const paperId = (document.getElementById("up-paper-id")?.value || "custom_paper_01").trim();
-    const form = new FormData();
-    form.append("paper_id", paperId);
-    for (const f of fileList) {
-      const n = f.name.toLowerCase();
-      if (n.endsWith(".zip")) form.append("zip_file", f);
-      else if (n === "paper.pdf") form.append("paper_pdf", f);
-      else if (n.endsWith(".pdf")) form.append("supplements", f);
-      else if (n.endsWith(".csv") || n.endsWith(".xlsx") || n.endsWith(".xls")) form.append("data_files", f);
-      else if (n.endsWith(".py") || n.endsWith(".r") || n.endsWith(".sh")) form.append("code_files", f);
-      else form.append("other", f);
-    }
-    const fb = document.getElementById("upload-feedback");
-    if (fb) fb.textContent = "Subiendo...";
-    const res = await fetch("/api/upload", { method: "POST", body: form });
-    const json = await res.json();
-    if (!res.ok) {
-      showToast(json.error || "Error al subir");
-      return;
-    }
-    showToast(`Subido: ${json.saved_files.length} archivo(s)`);
-    await fetchDashboard(true);
-    renderUpload();
-  }
-
-  async function startRun(source) {
+  async function startRun(sessionId) {
     const dryRun = Boolean(document.getElementById("up-dry-run")?.checked);
+    const useCache = document.getElementById("up-use-cache") ? Boolean(document.getElementById("up-use-cache").checked) : true;
     const res = await fetch("/api/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source, dry_run: dryRun, use_cache: false, async: true }),
+      body: JSON.stringify({
+        session_id: sessionId,
+        exclude_papers: Array.from(STATE.excludedPapers || []),
+        dry_run: dryRun,
+        use_cache: useCache,
+        async: true,
+      }),
     });
     const json = await res.json();
     if (!res.ok) {

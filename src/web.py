@@ -1,13 +1,16 @@
-"""Lightweight local web server for PaperAudit (upload, live status, safe file serving, exports)."""
+"""Lightweight local web server for PaperAudit (chunked/zip upload, collection scan, live status, safe file serving, exports)."""
 
 from __future__ import annotations
 
 import argparse
+import csv
+import importlib.util
 import io
 import json
 import mimetypes
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -17,11 +20,21 @@ from email.policy import default as email_default
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_DIR / "web"
 UPLOADS_DIR = PROJECT_DIR / "uploads"
+
+MAX_FILE_BYTES = 35 * 1024 * 1024  # 35 MB per file (supports ~24-30 MB Excel supplements)
+MAX_ZIP_BYTES = 250 * 1024 * 1024  # 250 MB uncompressed limit
+SESSION_TTL_SECONDS = 24 * 3600
+
+ALLOWED_EXTS = {
+    ".pdf", ".csv", ".xlsx", ".xls", ".tsv", ".rda", ".rds", ".rdata",
+    ".py", ".r", ".ipynb", ".sh", ".md", ".txt", ".rd", ".json", ".yaml", ".yml",
+}
+ALLOWED_NAMES = {"DESCRIPTION", "LICENSE", "README"}
 
 sys.path.insert(0, str(PROJECT_DIR / "src"))
 from indexer import discover_paper_dirs
@@ -44,6 +57,25 @@ RUN_STATE: dict[str, object] = {
 }
 
 
+def cleanup_old_sessions(uploads_dir: Path = UPLOADS_DIR, max_age_seconds: int = SESSION_TTL_SECONDS) -> int:
+    """Remove upload session directories older than max_age_seconds."""
+    if not uploads_dir.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    for item in uploads_dir.iterdir():
+        if not item.is_dir():
+            continue
+        try:
+            age = now - item.stat().st_mtime
+            if age > max_age_seconds:
+                shutil.rmtree(item, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _load_json(path: Path) -> dict | list:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -60,9 +92,37 @@ def _load_chunks(path: Path) -> dict[str, dict]:
     return chunks
 
 
-def _sanitize_name(raw: str, fallback: str = "uploaded_paper") -> str:
+def _sanitize_segment(raw: str, fallback: str = "item") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw.strip()).strip("._")
     return cleaned or fallback
+
+
+def _is_ignored_part(name: str) -> bool:
+    return name in {"__MACOSX", ".DS_Store"} or name.startswith(".")
+
+
+def _is_allowed_file(filename: str) -> bool:
+    p = Path(filename)
+    return p.suffix.lower() in ALLOWED_EXTS or p.name.upper() in ALLOWED_NAMES
+
+
+def _sanitize_relative_path(raw_path: str) -> Path | None:
+    """Validate and sanitize a relative upload path; return None if unsafe or hidden."""
+    norm = raw_path.replace("\\", "/").strip().lstrip("/")
+    if not norm:
+        return None
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        return None
+    if any(_is_ignored_part(p) for p in parts):
+        return None
+    if ":" in parts[0]:
+        return None
+    safe_parts = [_sanitize_segment(p, fallback="file") for p in parts]
+    rel = Path(*safe_parts)
+    if not _is_allowed_file(rel.name):
+        return None
+    return rel
 
 
 def _parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], list[tuple[str, str, bytes]]]:
@@ -86,58 +146,287 @@ def _parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], li
     return fields, files
 
 
-def _resolve_paper_root(paper_id: str) -> Path | None:
-    """Find the source directory for a paper_id across uploads/ and data/."""
-    safe_id = Path(paper_id).name
-    if not safe_id or safe_id != paper_id or safe_id in {".", ".."}:
-        return None
-    candidates = [
-        UPLOADS_DIR / safe_id,
-        PROJECT_DIR / "data" / "AI_Robotix_Hackathon_Papers" / safe_id,
-        PROJECT_DIR / "data" / safe_id,
-    ]
-    for cand in candidates:
-        if cand.is_dir():
-            return cand.resolve()
-    return None
-
-
-def _safe_extract_zip(zip_bytes: bytes, dest_root: Path, fallback_paper_id: str) -> list[str]:
-    """Extract a ZIP archive safely into uploads/, preventing zip-slip."""
+def _safe_extract_zip(zip_bytes: bytes, session_dir: Path) -> list[str]:
+    """Extract ZIP into session_dir, rejecting zip-slip, hidden files, and oversized payloads."""
     saved: list[str] = []
-    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        members = [m for m in zf.infolist() if not m.is_dir() and not m.filename.startswith("__MACOSX")]
-        if not members:
-            return saved
-        # Check if all files share a top-level folder
-        top_parts = {Path(m.filename).parts[0] for m in members if Path(m.filename).parts}
-        wrap_in_paper = len(top_parts) > 1 or any(p.lower().endswith(".pdf") for p in top_parts)
+    total_uncompressed = 0
+    base = session_dir.resolve()
+    base.mkdir(parents=True, exist_ok=True)
 
-        base = (dest_root / fallback_paper_id).resolve() if wrap_in_paper else dest_root.resolve()
-        base.mkdir(parents=True, exist_ok=True)
-        for member in members:
-            rel = Path(member.filename)
-            if rel.is_absolute() or ".." in rel.parts:
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            raw_name = member.filename.replace("\\", "/")
+            if raw_name.startswith("/") or ":" in raw_name.split("/")[0]:
+                raise ValueError(f"Unsafe absolute path in ZIP: {member.filename}")
+            parts = [p for p in raw_name.split("/") if p]
+            if any(p == ".." for p in parts):
+                raise ValueError(f"Path traversal rejected in ZIP: {member.filename}")
+            if not parts or any(_is_ignored_part(p) for p in parts):
+                continue
+
+            total_uncompressed += int(member.file_size or 0)
+            if total_uncompressed > MAX_ZIP_BYTES:
+                raise ValueError("ZIP exceeds maximum uncompressed limit (250 MB).")
+            if int(member.file_size or 0) > MAX_FILE_BYTES:
+                raise ValueError(f"File '{parts[-1]}' exceeds 35 MB limit.")
+
+            rel = _sanitize_relative_path(raw_name)
+            if rel is None:
                 continue
             target = (base / rel).resolve()
             if not target.is_relative_to(base):
-                continue
+                raise ValueError(f"Path traversal rejected in ZIP: {member.filename}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(zf.read(member.filename))
-            saved.append(target.relative_to(dest_root.resolve()).as_posix())
+            saved.append(rel.as_posix())
     return saved
+
+
+def _classify_file(rel_posix: str) -> str:
+    """Classify a file inside a paper folder into paper|supplement|data|code|documentation."""
+    p = Path(rel_posix)
+    low = rel_posix.lower()
+    ext = p.suffix.lower()
+    if low == "paper.pdf":
+        return "paper"
+    if "supplements/" in low or (ext == ".pdf" and ("supplement" in p.name.lower() or "correction" in p.name.lower())):
+        return "supplement"
+    if ext in {".csv", ".xlsx", ".xls", ".tsv", ".rda", ".rds", ".rdata"}:
+        return "data"
+    if ext in {".py", ".r", ".ipynb", ".sh"}:
+        return "code"
+    if ext in {".rd", ".md", ".txt"} or p.name.upper() in ALLOWED_NAMES:
+        return "documentation"
+    if ext == ".pdf":
+        return "supplement"
+    return "documentation"
+
+
+def _find_collection_root(session_root: Path) -> tuple[Path, list[Path]]:
+    """Locate the collection root and paper directories, tolerating wrappers or single papers."""
+    def _has_paper_pdf(d: Path) -> bool:
+        return any(f.is_file() and f.name.lower() == "paper.pdf" for f in d.iterdir())
+
+    def _is_candidate_paper(d: Path) -> bool:
+        if _has_paper_pdf(d):
+            return True
+        # Also treat as a paper folder if it has data/supplements/code or a single root PDF
+        root_pdfs = [f for f in d.iterdir() if f.is_file() and f.suffix.lower() == ".pdf"]
+        if len(root_pdfs) == 1:
+            return True
+        if any((d / sub).is_dir() for sub in ("data", "supplements", "code")):
+            return True
+        return False
+
+    # Case 1: session_root itself is a single paper folder
+    if _has_paper_pdf(session_root):
+        return session_root, [session_root]
+
+    # Case 2: descend single wrapper folders (e.g. AI_Robotix_Hackathon_Papers/)
+    curr = session_root
+    for _ in range(4):
+        subdirs = sorted(d for d in curr.iterdir() if d.is_dir() and not _is_ignored_part(d.name))
+        if not subdirs:
+            break
+        candidates = [d for d in subdirs if _is_candidate_paper(d)]
+        if candidates:
+            return curr, candidates
+        if len(subdirs) == 1:
+            curr = subdirs[0]
+            if _has_paper_pdf(curr):
+                return curr, [curr]
+        else:
+            break
+
+    # Fallback: return any non-hidden subdirectories at curr
+    fallback_dirs = sorted(d for d in curr.iterdir() if d.is_dir() and not _is_ignored_part(d.name))
+    return curr, fallback_dirs
+
+
+def _extract_collection_metadata(root_dir: Path) -> dict[str, object]:
+    """Extract metadata from loose root files (README.md, sources.csv) without treating them as papers."""
+    meta_files: list[str] = []
+    dois: list[str] = []
+    notes: list[str] = []
+
+    for f in sorted(root_dir.iterdir()):
+        if not f.is_file() or _is_ignored_part(f.name):
+            continue
+        meta_files.append(f.name)
+        if f.suffix.lower() in {".md", ".txt"}:
+            txt = f.read_text(encoding="utf-8", errors="replace")
+            notes.extend([ln.strip() for ln in txt.splitlines() if ln.strip()][:3])
+            dois.extend(re.findall(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", txt))
+        elif f.suffix.lower() == ".csv":
+            try:
+                with f.open(newline="", encoding="utf-8-sig", errors="replace") as fp:
+                    rows = list(csv.DictReader(fp))
+                for r in rows[:20]:
+                    for v in r.values():
+                        if v and "10." in v:
+                            dois.extend(re.findall(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", v))
+            except Exception:
+                pass
+
+    return {
+        "files": meta_files,
+        "dois": sorted(set(dois))[:10],
+        "preview": " ".join(notes)[:260],
+    }
+
+
+def _short_title_for_paper(paper_dir: Path) -> str:
+    """Derive a clean short title from README.md or folder name."""
+    readme = next((f for f in paper_dir.iterdir() if f.is_file() and f.name.lower().startswith("readme")), None)
+    if readme:
+        for line in readme.read_text(encoding="utf-8", errors="replace").splitlines():
+            clean = line.strip().lstrip("#").strip()
+            if len(clean) >= 6:
+                return clean[:90]
+    return paper_dir.name.replace("_", " ")
+
+
+def scan_collection(session_root: Path) -> dict[str, object]:
+    """Scan an uploaded or sample collection and return structured paper cards + warnings."""
+    if not session_root.is_dir():
+        return {
+            "collection_metadata": {"files": [], "dois": [], "preview": ""},
+            "papers": [],
+            "total_files": 0,
+            "total_bytes": 0,
+            "valid_papers": 0,
+            "has_wrapper": False,
+        }
+
+    collection_root, paper_dirs = _find_collection_root(session_root)
+    has_wrapper = collection_root != session_root
+    col_meta = _extract_collection_metadata(collection_root) if collection_root != (paper_dirs[0] if paper_dirs else None) else {"files": [], "dois": [], "preview": ""}
+
+    has_xlrd = importlib.util.find_spec("xlrd") is not None
+    papers_out: list[dict[str, object]] = []
+    total_files = 0
+    total_bytes = 0
+    valid_papers = 0
+
+    for p_dir in paper_dirs:
+        counts = {"paper": 0, "supplement": 0, "data": 0, "code": 0, "documentation": 0}
+        bytes_by_type = {"paper": 0, "supplement": 0, "data": 0, "code": 0, "documentation": 0}
+        files_info: list[dict[str, object]] = []
+        warnings: list[str] = []
+
+        root_pdfs: list[str] = []
+        has_exact_paper_pdf = False
+
+        for f in sorted(p_dir.rglob("*")):
+            if not f.is_file() or any(_is_ignored_part(part) for part in f.parts):
+                continue
+            rel = f.relative_to(p_dir).as_posix()
+            size = int(f.stat().st_size)
+            ftype = _classify_file(rel)
+            if rel.lower() == "paper.pdf":
+                has_exact_paper_pdf = True
+            if "/" not in rel and f.suffix.lower() == ".pdf":
+                root_pdfs.append(rel)
+
+            counts[ftype] += 1
+            bytes_by_type[ftype] += size
+            total_files += 1
+            total_bytes += size
+            files_info.append({"path": rel, "type": ftype, "bytes": size})
+
+            ext = f.suffix.lower()
+            if ext in {".rda", ".rds", ".rdata"}:
+                warnings.append(
+                    f"Formato no legible: {f.name} es binario de R. Se listará, pero sus valores no se leerán; las afirmaciones que dependan de él quedarán como 'Cannot be assessed'."
+                )
+            if size >= 15 * 1024 * 1024:
+                mb = size / (1024 * 1024)
+                warnings.append(f"Archivo grande ({mb:.1f} MB): {f.name} se leerá por hojas con límite de tiempo.")
+            if ext == ".xls" and not has_xlrd:
+                warnings.append(f"{f.name}: .xls requiere xlrd para leerse.")
+
+        valid = True
+        if not has_exact_paper_pdf:
+            if len(root_pdfs) == 1:
+                warnings.insert(0, f"No hay paper.pdf; se usará '{root_pdfs[0]}' como paper principal.")
+                counts["paper"] = 1
+            else:
+                warnings.insert(0, "Sin paper.pdf: este paper no se podrá revisar.")
+                valid = False
+
+        if valid:
+            valid_papers += 1
+
+        papers_out.append(
+            {
+                "id": p_dir.name,
+                "short_title": _short_title_for_paper(p_dir),
+                "valid": valid,
+                "counts": counts,
+                "bytes_by_type": bytes_by_type,
+                "total_bytes": sum(bytes_by_type.values()),
+                "files": files_info,
+                "warnings": warnings,
+            }
+        )
+
+    return {
+        "collection_metadata": col_meta,
+        "papers": papers_out,
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "valid_papers": valid_papers,
+        "has_wrapper": has_wrapper,
+    }
+
+
+def _resolve_paper_root(paper_id: str) -> Path | None:
+    """Find the source directory for a paper_id across uploads/ (including wrappers) and data/."""
+    safe_id = Path(paper_id).name
+    if not safe_id or safe_id != paper_id or safe_id in {".", ".."}:
+        return None
+    direct = [
+        PROJECT_DIR / "data" / "AI_Robotix_Hackathon_Papers" / safe_id,
+        PROJECT_DIR / "data" / safe_id,
+    ]
+    for cand in direct:
+        if cand.is_dir():
+            return cand.resolve()
+    if UPLOADS_DIR.is_dir():
+        for sess in sorted(UPLOADS_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if not sess.is_dir():
+                continue
+            _, pdirs = _find_collection_root(sess)
+            for p in pdirs:
+                if p.name == safe_id:
+                    return p.resolve()
+    return None
 
 
 def _clear_output_papers(out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     for item in out_dir.iterdir():
         if item.is_dir() and not item.name.startswith("."):
-            for sub in sorted(item.rglob("*"), reverse=True):
-                if sub.is_file():
-                    sub.unlink()
-                elif sub.is_dir():
-                    sub.rmdir()
-            item.rmdir()
+            shutil.rmtree(item, ignore_errors=True)
+
+
+def _prepare_filtered_collection(
+    collection_root: Path,
+    paper_dirs: list[Path],
+    exclude_papers: set[str],
+    staging_dir: Path,
+) -> Path:
+    """Create a symlinked collection directory excluding removed papers without copying large files."""
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    for p in paper_dirs:
+        if p.name in exclude_papers:
+            continue
+        (staging_dir / p.name).symlink_to(p.resolve())
+    return staging_dir
 
 
 def _run_background_audit(
@@ -176,8 +465,7 @@ def _run_background_audit(
             done = 0
             statuses: dict[str, str] = {}
             for p in paper_dirs:
-                report_file = out_dir / p.name / "report.json"
-                if report_file.is_file():
+                if (out_dir / p.name / "report.json").is_file():
                     statuses[p.name] = "done"
                     done += 1
                 else:
@@ -249,7 +537,9 @@ def make_handler(out_dir: Path):
             return
 
         def do_GET(self) -> None:
-            req_path = unquote(self.path.split("?", 1)[0])
+            parsed_path, _, query_str = self.path.partition("?")
+            req_path = unquote(parsed_path)
+            qs = parse_qs(query_str)
 
             if req_path in ("/", "/index.html"):
                 self._send_bytes((WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
@@ -269,6 +559,27 @@ def make_handler(out_dir: Path):
                 self._send_json(snapshot)
                 return
 
+            if req_path == "/api/scan":
+                sess = (qs.get("session") or [""])[0].strip()
+                if not sess:
+                    self._send_json({"error": "Missing session parameter"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if sess == "sample":
+                    target_root = PROJECT_DIR / "data"
+                else:
+                    safe_sess = _sanitize_segment(sess, fallback="")
+                    if not safe_sess or safe_sess != sess:
+                        self._send_json({"error": "Invalid session"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    target_root = (UPLOADS_DIR / safe_sess).resolve()
+                    if not target_root.is_relative_to(UPLOADS_DIR.resolve()):
+                        self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+                        return
+                result = scan_collection(target_root)
+                result["session"] = sess
+                self._send_json(result)
+                return
+
             if req_path == "/api/dashboard":
                 metrics_path = out_dir / "run_metrics.json"
                 summary_path = out_dir / "collection_summary.json"
@@ -282,23 +593,11 @@ def make_handler(out_dir: Path):
                         if p_dir.is_dir() and not p_dir.name.startswith(".") and dossier_path.is_file():
                             papers.append(_load_json(dossier_path))
 
-                uploaded_papers = []
-                if UPLOADS_DIR.is_dir():
-                    for p in sorted(UPLOADS_DIR.iterdir()):
-                        if p.is_dir() and not p.name.startswith("."):
-                            files = [
-                                f.relative_to(p).as_posix()
-                                for f in sorted(p.rglob("*"))
-                                if f.is_file()
-                            ]
-                            uploaded_papers.append({"paper_id": p.name, "files": files})
-
                 self._send_json(
                     {
                         "metrics": metrics,
                         "collection_summary": summary,
                         "papers": papers,
-                        "uploaded_papers": uploaded_papers,
                         "has_api_key": bool(os.environ.get("GEMINI_API_KEY")),
                     }
                 )
@@ -324,7 +623,6 @@ def make_handler(out_dir: Path):
                 if paper_root is None:
                     self._send_json({"error": "Paper not found"}, status=HTTPStatus.NOT_FOUND)
                     return
-                # Path traversal protection
                 if ".." in Path(rel_file).parts or Path(rel_file).is_absolute():
                     self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
                     return
@@ -376,44 +674,63 @@ def make_handler(out_dir: Path):
         def do_POST(self) -> None:
             req_path = unquote(self.path.split("?", 1)[0])
             length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > MAX_FILE_BYTES + 2 * 1024 * 1024:
+                self._send_json(
+                    {"error": "Archivo demasiado grande (máximo 35 MB por petición)."},
+                    status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                )
+                return
             body = self.rfile.read(length) if length > 0 else b""
 
             if req_path == "/api/upload":
-                ctype = self.headers.get("Content-Type", "")
-                fields, files = _parse_multipart(ctype, body)
+                fields, files = _parse_multipart(self.headers.get("Content-Type", ""), body)
                 if not files:
-                    self._send_json({"error": "Debes adjuntar al menos un archivo."}, status=HTTPStatus.BAD_REQUEST)
+                    self._send_json({"error": "Falta el archivo en la petición."}, status=HTTPStatus.BAD_REQUEST)
                     return
 
-                paper_id = _sanitize_name(fields.get("paper_id", ""), fallback="custom_paper")
-                UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-                saved: list[str] = []
+                session_id = _sanitize_segment(fields.get("session_id", ""), fallback="default_session")
+                raw_rel = fields.get("relative_path", "") or files[0][1]
+                rel = _sanitize_relative_path(raw_rel)
+                if rel is None:
+                    self._send_json(
+                        {"error": "Ruta relativa inválida, oculta o extensión no permitida."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
 
-                for field_name, fname, payload in files:
-                    if fname.lower().endswith(".zip") or field_name == "zip_file":
-                        saved.extend(_safe_extract_zip(payload, UPLOADS_DIR, paper_id))
-                        continue
+                _, _, payload = files[0]
+                if len(payload) > MAX_FILE_BYTES:
+                    self._send_json({"error": "El archivo excede el límite de 35 MB."}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                    return
 
-                    paper_dir = UPLOADS_DIR / paper_id
-                    paper_dir.mkdir(parents=True, exist_ok=True)
-                    safe_fname = _sanitize_name(fname, fallback="file.bin")
-                    if field_name == "paper_pdf":
-                        target = paper_dir / "paper.pdf"
-                    elif field_name == "supplements":
-                        (paper_dir / "supplements").mkdir(exist_ok=True)
-                        target = paper_dir / "supplements" / safe_fname
-                    elif field_name == "data_files":
-                        (paper_dir / "data").mkdir(exist_ok=True)
-                        target = paper_dir / "data" / safe_fname
-                    elif field_name == "code_files":
-                        (paper_dir / "code").mkdir(exist_ok=True)
-                        target = paper_dir / "code" / safe_fname
-                    else:
-                        target = paper_dir / safe_fname
-                    target.write_bytes(payload)
-                    saved.append(target.relative_to(UPLOADS_DIR).as_posix())
+                session_dir = (UPLOADS_DIR / session_id).resolve()
+                session_dir.mkdir(parents=True, exist_ok=True)
+                target = (session_dir / rel).resolve()
+                if not target.is_relative_to(session_dir):
+                    self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+                    return
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+                self._send_json({"ok": True, "session_id": session_id, "saved_path": rel.as_posix()})
+                return
 
-                self._send_json({"ok": True, "paper_id": paper_id, "saved_files": saved})
+            if req_path == "/api/upload-zip":
+                fields, files = _parse_multipart(self.headers.get("Content-Type", ""), body)
+                if not files:
+                    self._send_json({"error": "Falta el archivo ZIP."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                session_id = _sanitize_segment(fields.get("session_id", ""), fallback="zip_session")
+                _, _, payload = files[0]
+                if len(payload) > MAX_FILE_BYTES:
+                    self._send_json({"error": "El ZIP excede el límite de 35 MB."}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                    return
+                session_dir = (UPLOADS_DIR / session_id).resolve()
+                try:
+                    saved = _safe_extract_zip(payload, session_dir)
+                except (zipfile.BadZipFile, ValueError) as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "session_id": session_id, "saved_files": saved})
                 return
 
             if req_path == "/api/run":
@@ -427,18 +744,34 @@ def make_handler(out_dir: Path):
                         self._send_json({"error": "Ya hay una auditoría en ejecución."}, status=HTTPStatus.CONFLICT)
                         return
 
-                source = payload.get("source", "uploads")
-                collection_dir = UPLOADS_DIR if source == "uploads" else (PROJECT_DIR / "data")
-                if not collection_dir.is_dir() or not any(p.is_dir() for p in collection_dir.iterdir()):
-                    self._send_json(
-                        {"error": f"No hay papers en '{collection_dir.name}/'. Sube al menos un paper primero."},
-                        status=HTTPStatus.BAD_REQUEST,
-                    )
+                session_id = str(payload.get("session_id") or payload.get("source") or "sample").strip()
+                if session_id in ("sample", "data"):
+                    base_dir = PROJECT_DIR / "data"
+                    source_label = "sample"
+                else:
+                    safe_sess = _sanitize_segment(session_id, fallback="")
+                    base_dir = (UPLOADS_DIR / safe_sess).resolve()
+                    source_label = safe_sess
+
+                if not base_dir.is_dir():
+                    self._send_json({"error": "Sesión o colección no encontrada."}, status=HTTPStatus.BAD_REQUEST)
                     return
+
+                col_root, paper_dirs = _find_collection_root(base_dir)
+                if not paper_dirs:
+                    self._send_json({"error": "No se detectaron papers válidos en la colección."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                exclude = set(payload.get("exclude_papers") or [])
+                run_dir = col_root
+                if exclude:
+                    run_dir = _prepare_filtered_collection(
+                        col_root, paper_dirs, exclude, UPLOADS_DIR / ".staging_run"
+                    )
 
                 dry_run = bool(payload.get("dry_run", False))
                 model_name = str(payload.get("model") or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"))
-                use_cache = bool(payload.get("use_cache", False))
+                use_cache = bool(payload.get("use_cache", True))
                 run_async = bool(payload.get("async", False))
 
                 _clear_output_papers(out_dir)
@@ -446,7 +779,7 @@ def make_handler(out_dir: Path):
                 if run_async:
                     t = threading.Thread(
                         target=_run_background_audit,
-                        args=(collection_dir, out_dir, source, model_name, dry_run, use_cache),
+                        args=(run_dir, out_dir, source_label, model_name, dry_run, use_cache),
                         daemon=True,
                     )
                     t.start()
@@ -455,7 +788,7 @@ def make_handler(out_dir: Path):
 
                 try:
                     meta = run_pipeline(
-                        collection_dir=collection_dir,
+                        collection_dir=run_dir,
                         out_dir=out_dir,
                         model_name=model_name,
                         dry_run=dry_run,
@@ -473,6 +806,7 @@ def make_handler(out_dir: Path):
 
 def main() -> None:
     _load_dotenv()
+    cleanup_old_sessions()
     parser = argparse.ArgumentParser(description="Serve PaperAudit Web Dashboard")
     parser.add_argument("--out", type=Path, default=PROJECT_DIR / "outputs", help="Outputs directory")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host")
