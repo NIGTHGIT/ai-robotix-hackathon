@@ -115,7 +115,7 @@ def review_paper_gemini(
     paper_id: str,
     chunks: list[EvidenceChunk],
     assets: dict[str, list[str]],
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = "gemini-3.5-flash-lite",
 ) -> ReviewDossier:
     """Generate a structured ReviewDossier using the Google GenAI SDK."""
     from google import genai

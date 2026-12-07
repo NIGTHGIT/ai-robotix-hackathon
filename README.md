@@ -8,7 +8,7 @@ Sistema automatizado para revisar colecciones de artículos científicos, verifi
 - `src/indexer.py` — Indexador con proveniencia exacta para PDFs (`PyMuPDF`: `page`, `section`, `char_start`, `char_end`), CSVs (`line_start`, `line_end`), Excel `.xlsx`/`.xls` (`openpyxl`/`xlrd`), documentos R (`.Rd`) y código.
 - `src/data_checker.py` — Inspección determinística de archivos suplementarios, fe de erratas (`correction*.pdf`), tablas y binarios R (`.rda`).
 - `src/verifier.py` — Validador determinístico de citas (*grounding check*): elimina cualquier cita cuyo `chunk_id` o `evidence_quote` no exista en la fuente indexada y degrada claims sin evidencia verificada a `Cannot be assessed`.
-- `src/reviewer.py` — Generación de dossiers de 7 secciones (`gemini-2.5-flash` vía `google-genai`, más modo `--dry-run` offline).
+- `src/reviewer.py` — Generación de dossiers de 7 secciones (`gemini-3.5-flash-lite` vía `google-genai`, más modo `--dry-run` offline).
 - `src/main.py` — Punto de entrada de un solo comando.
 
 ## Ejecución (un solo comando)
@@ -19,7 +19,7 @@ python src/main.py --collection data --out outputs --dry-run
 
 # Modo completo con Gemini API (sin búsqueda web externa)
 export GEMINI_API_KEY="tu_api_key"
-python src/main.py --collection data --out outputs --model gemini-2.5-flash
+python src/main.py --collection data --out outputs --model gemini-3.5-flash-lite
 ```
 
 ## Tests

@@ -22,10 +22,27 @@ from reviewer import (
 from verifier import verify_dossier_grounding
 
 
+def _load_dotenv() -> None:
+    """Load key=value pairs from .env if present without overwriting existing env vars."""
+    project_root = Path(__file__).resolve().parent.parent
+    for candidate in (Path.cwd() / ".env", project_root / ".env", project_root.parent / ".env"):
+        if not candidate.is_file():
+            continue
+        for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and val:
+                os.environ.setdefault(key, val)
+
+
 def run_pipeline(
     collection_dir: Path,
     out_dir: Path,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = "gemini-3.5-flash-lite",
     dry_run: bool = False,
 ) -> dict[str, object]:
     """Index, review, ground-verify, and export dossiers for all papers in a collection."""
@@ -87,10 +104,11 @@ def run_pipeline(
 
 
 def main() -> None:
+    _load_dotenv()
     parser = argparse.ArgumentParser(description="AI Robotix Scientific Paper Reviewer MVP")
     parser.add_argument("--collection", type=Path, default=Path("data"), help="Collection directory")
     parser.add_argument("--out", type=Path, default=Path("outputs"), help="Output directory")
-    parser.add_argument("--model", type=str, default="gemini-2.5-flash", help="Gemini model")
+    parser.add_argument("--model", type=str, default="gemini-3.5-flash-lite", help="Gemini model")
     parser.add_argument("--dry-run", action="store_true", help="Run offline without LLM API calls")
     args = parser.parse_args()
 
