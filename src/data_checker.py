@@ -55,12 +55,15 @@ def _generic_csv_checks(csv_path: Path, rel: str) -> list[str]:
         uc = re.sub(r"lower", "upper", lc, flags=re.IGNORECASE)
         if uc not in headers:
             continue
-        stem = re.sub(r"_?lower_?", "", lc, flags=re.IGNORECASE).strip("_")
+        stem = re.sub(r"(?:ci\d*_?)?lower_?", "", lc, flags=re.IGNORECASE).strip("_")
         est_candidates = [
             c for c in headers
-            if c not in (lc, uc) and (
+            if c not in (lc, uc)
+            and "lower" not in c.lower()
+            and "upper" not in c.lower()
+            and (
                 (stem and stem.lower() in c.lower())
-                or any(k in c.lower() for k in ("est", "mean", "or_", "_or", "hr_", "rr_", "stat", "auc"))
+                or (not stem and any(k in c.lower() for k in ("est", "mean", "or_", "_or", "hr_", "rr_", "stat", "auc")))
             )
         ]
         if est_candidates:
@@ -70,7 +73,41 @@ def _generic_csv_checks(csv_path: Path, rel: str) -> list[str]:
                 if lo is not None and hi is not None and est is not None and not (lo <= est <= hi):
                     findings.append(f"FAIL: {rel}:L{idx} estimate {ec}={est} outside CI [{lo}, {hi}].")
 
-    # 3. Generic 2xN count/total chi-square check
+    # 3. Generic fraction (a/b) vs percentage column reproduction
+    frac_re = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*$")
+    for col in headers:
+        if "count" in col.lower() or "frac" in col.lower():
+            pct_col = re.sub(r"(?:_tumor)?_?count", "_pct", col, flags=re.IGNORECASE)
+            if pct_col in headers and pct_col != col:
+                mismatches = 0
+                checked = 0
+                for idx, r in enumerate(rows, start=2):
+                    m = frac_re.match(r.get(col, ""))
+                    pct_v = _try_float(r.get(pct_col, ""))
+                    if m and pct_v is not None and int(m.group(2)) > 0:
+                        checked += 1
+                        calc = int(m.group(1)) / int(m.group(2)) * 100.0
+                        if abs(calc - pct_v) > 1.5:
+                            mismatches += 1
+                            findings.append(
+                                f"FAIL: {rel}:L{idx} {col}={r[col]} ({calc:.1f}%) disagrees with {pct_col}={pct_v}%."
+                            )
+                if checked > 0 and mismatches == 0:
+                    findings.append(f"PASS: {rel} reproduced {checked} '{col}' fractions against '{pct_col}'.")
+
+    # 4. Generic frequency / proportion column sum check (simplex = 1.0)
+    for col in headers:
+        if any(k in col.lower() for k in ("frequency", "proportion", "share")):
+            vals = [_try_float(r.get(col, "")) for r in rows]
+            clean_vals = [v for v in vals if v is not None]
+            if len(clean_vals) >= 2 and all(0.0 <= v <= 1.0 for v in clean_vals):
+                total = sum(clean_vals)
+                if 0.995 <= total <= 1.005:
+                    findings.append(f"PASS: {rel} column '{col}' sums to {total:.3f} (consistent simplex).")
+                elif 0.95 <= total <= 1.05:
+                    findings.append(f"PROBLEM: {rel} column '{col}' sums to {total:.3f} (rounding/sum discrepancy from 1.00).")
+
+    # 5. Generic 2xN count/total chi-square check
     case_cols = [c for c in headers if any(k in c.lower() for k in ("case", "event", "positive", "survived"))]
     tot_cols = [c for c in headers if any(k in c.lower() for k in ("at_risk", "total", "participants", "n_total"))]
     if case_cols and tot_cols:
@@ -178,8 +215,37 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
             try:
                 wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
                 sheets = wb.sheetnames
-                wb.close()
                 report["excel_checks"].append(f"{rel}: {len(sheets)} sheets {sheets[:6]}")
+                is_huge = path.stat().st_size >= 10 * 1024 * 1024
+                row_cap = 200 if is_huge else 3000
+                for s_name in sheets[:6]:
+                    ws = wb[s_name]
+                    non_empty = 0
+                    header_row: list[str] = []
+                    first_col_vals: set[str] = set()
+                    yes_counts: dict[str, int] = {}
+                    for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
+                        if r_idx >= row_cap:
+                            break
+                        vals = [str(c).strip() if c is not None else "" for c in row[:10]]
+                        if not any(vals):
+                            continue
+                        non_empty += 1
+                        if not header_row and sum(1 for v in vals if v) >= 2:
+                            header_row = vals
+                            continue
+                        if vals[0]:
+                            first_col_vals.add(vals[0])
+                        for c_i, v in enumerate(vals):
+                            if v.lower() == "yes" and c_i < len(header_row) and header_row[c_i]:
+                                yes_counts[header_row[c_i]] = yes_counts.get(header_row[c_i], 0) + 1
+                    summary_parts = [f"rows>={non_empty}" if non_empty >= row_cap else f"rows={non_empty}"]
+                    if first_col_vals:
+                        summary_parts.append(f"unique_col0={len(first_col_vals)}")
+                    if yes_counts:
+                        summary_parts.append(f"yes_counts={yes_counts}")
+                    report["generic_checks"].append(f"PASS: {rel} [{s_name}] {', '.join(summary_parts)}.")
+                wb.close()
             except Exception as exc:
                 report["unreadable_or_binary"].append(f"{rel}: XLSX read error ({exc})")
 
@@ -205,6 +271,10 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                 )
                 report["r_and_code_checks"].append(f"{rel}: R data ({size_kb:.1f} KB) objects=[{desc}]")
                 report["generic_checks"].append(f"PASS: {rel}:L1 parsed R binary objects [{desc}].")
+                for k, v in items:
+                    if hasattr(v, "shape") and hasattr(v, "columns") and v.shape[0] <= 5000:
+                        cols = [str(c) for c in list(v.columns)[:8]]
+                        report["generic_checks"].append(f"PASS: {rel} object '{k}' ({v.shape[0]}x{v.shape[1]}) columns={cols}.")
             except ImportError:
                 report["r_and_code_checks"].append(
                     f"{rel}: R binary data ({size_kb:.1f} KB) — requires R/rdata to execute/inspect values"
@@ -273,6 +343,15 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                     "FAIL: Official correction supersedes Figure 1A because the curves were incorrect; corrected figure itself is not included and cannot be assessed. Source: "
                     + correction.relative_to(paper_dir).as_posix() + " PDF p. 1."
                 )
+            else:
+                corr_lines = [
+                    ln.strip() for ln in correction_text.splitlines()
+                    if any(w in ln.lower() for w in ("instead of", "should read", "should have", "incorrect", "corrected", "mislabelled", "mislabeled"))
+                ]
+                if corr_lines:
+                    report["generic_checks"].append(
+                        f"PROBLEM: {correction.relative_to(paper_dir).as_posix()} PDF p. 1 correction notice: {' '.join(corr_lines[:3])[:260]}"
+                    )
         except Exception as exc:
             report["unreadable_or_binary"].append(f"{correction.name}: correction check failed ({exc})")
 

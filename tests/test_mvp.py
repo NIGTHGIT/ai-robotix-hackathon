@@ -183,3 +183,20 @@ def test_summary_clamp_and_disk_cache(tmp_path: Path) -> None:
     assert (out_dir / "run_stats.json").is_file()
     assert (out_dir / "collection_summary.md").is_file()
 
+
+def test_generic_fraction_and_simplex_checks(tmp_path: Path) -> None:
+    from data_checker import inspect_paper_assets
+
+    paper = tmp_path / "frac_paper"
+    (paper / "data").mkdir(parents=True)
+    (paper / "data" / "genes.csv").write_text(
+        "gene,mut_count,mut_pct,allele_frequency\n"
+        "TP53,37/105,35,0.50\n"
+        "KRAS,10/100,45,0.49\n",
+        encoding="utf-8",
+    )
+    report = inspect_paper_assets(paper)
+    joined = "\n".join(report["generic_checks"])
+    assert "disagrees with mut_pct=45.0%" in joined
+    assert "sums to 0.990" in joined
+
