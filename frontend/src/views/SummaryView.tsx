@@ -1,4 +1,4 @@
-import { AlertTriangle, Download, Network } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, Database, Download, FileQuestion, FileText, Network, ShieldCheck, Sparkles } from "lucide-react";
 import type { DashboardData } from "../types";
 import type { TFunc } from "../i18n";
 import { ContingencyBadge, StatusBadge } from "../components/Badge";
@@ -24,17 +24,23 @@ function papersMentioned(text: string, paperIds: string[]): string[] {
 function LinkedItem({ text, paperIds, onOpenPaper }: { text: string; paperIds: string[]; onOpenPaper: (id: string) => void }) {
   const mentioned = papersMentioned(text, paperIds);
   return (
-    <li className="text-sm">
-      <span>{text}</span>
-      {mentioned.length > 0 && (
-        <span className="mt-1 flex flex-wrap gap-1.5">
-          {mentioned.map((id) => (
-            <Button key={id} variant="outline" size="sm" onClick={() => onOpenPaper(id)} className="h-6 rounded-full px-2 font-mono text-[11px]">
-              {id} ↗
-            </Button>
-          ))}
-        </span>
-      )}
+    <li className="group rounded-xl border border-border/60 bg-background/30 p-3 text-sm transition-colors hover:border-primary/25 hover:bg-primary/[0.03]">
+      <div className="flex gap-2.5">
+        <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-primary/60" aria-hidden="true" />
+        <div className="min-w-0">
+          <p className="leading-relaxed">{text}</p>
+          {mentioned.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {mentioned.map((id) => (
+                <Button key={id} variant="outline" size="sm" onClick={() => onOpenPaper(id)} className="h-6 gap-1 rounded-full px-2 font-mono text-[10px]">
+                  {id}
+                  <ArrowUpRight className="size-2.5" aria-hidden="true" />
+                </Button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
     </li>
   );
 }
@@ -73,35 +79,109 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
   const hasMatrix = involved.length > 0;
   const hasSummary = conflicts.length > 0 || shared.length > 0 || further.length > 0;
 
-  const listBlock = (title: string, items: string[], emptyText = t("no_data")) => (
-    <Card className="gap-3 py-5">
-      <CardHeader className="px-5">
-        <CardTitle className="text-base">{title}</CardTitle>
-      </CardHeader>
-      <CardContent className="px-5">
-        {items.length ? (
-          <ul className="list-disc space-y-2 pl-5">
-            {items.map((x, i) => <LinkedItem key={i} text={x} paperIds={paperIds} onOpenPaper={onOpenPaper} />)}
-          </ul>
-        ) : (
-          <p className="text-sm text-muted-foreground">{emptyText}</p>
-        )}
-      </CardContent>
-    </Card>
-  );
+  const kpis = [
+    {
+      label: t("summary_kpi_conflicts"),
+      value: String(conflicts.length),
+      icon: AlertTriangle,
+      tile: "border-rose-500/25 bg-rose-500/10 text-rose-600 dark:text-rose-300",
+    },
+    {
+      label: t("summary_kpi_shared"),
+      value: String(shared.length),
+      icon: Database,
+      tile: "border-blue-500/25 bg-blue-500/10 text-blue-600 dark:text-blue-300",
+    },
+    {
+      label: t("summary_kpi_further"),
+      value: String(further.length),
+      icon: FileQuestion,
+      tile: "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-300",
+    },
+    {
+      label: t("summary_kpi_papers"),
+      value: String(papers.length),
+      icon: FileText,
+      tile: "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300",
+    },
+  ];
+
+  const listBlock = (
+    title: string,
+    items: string[],
+    emptyText: string,
+    icon: typeof AlertTriangle,
+    tone: string,
+  ) => {
+    const Icon = icon;
+    return (
+      <Card className="gap-3 py-5">
+        <CardHeader className="px-5">
+          <div className="flex items-center gap-3">
+            <span className={`flex size-9 shrink-0 items-center justify-center rounded-xl border ${tone}`}>
+              <Icon className="size-4" aria-hidden="true" />
+            </span>
+            <CardTitle className="flex-1 text-base">{title}</CardTitle>
+            <Badge variant="secondary" className="font-mono text-[11px]">{items.length}</Badge>
+          </div>
+        </CardHeader>
+        <CardContent className="px-5">
+          {items.length ? (
+            <ul className="space-y-2">
+              {items.map((x, i) => <LinkedItem key={i} text={x} paperIds={paperIds} onOpenPaper={onOpenPaper} />)}
+            </ul>
+          ) : (
+            <div className="rounded-xl border border-dashed border-border/70 bg-muted/20 px-4 py-6 text-center">
+              <ShieldCheck className="mx-auto size-6 text-emerald-500/80" aria-hidden="true" />
+              <p className="mt-2 text-xs text-muted-foreground">{emptyText}</p>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    );
+  };
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-bold tracking-tight">{t("summary_title")}</h1>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" asChild>
-            <a href="/api/export/collection.md"><Download className="size-4" /> {t("download_md")}</a>
-          </Button>
-          <Button variant="outline" size="sm" asChild>
-            <a href="/api/export/collection.json"><Download className="size-4" /> {t("download_json")}</a>
-          </Button>
+      <section className="hero-panel p-5 sm:p-7">
+        <div className="relative z-10 flex flex-wrap items-end justify-between gap-5">
+          <div className="min-w-0 max-w-2xl">
+            <div className="inline-flex items-center gap-2 rounded-full border border-primary/25 bg-primary/10 px-2.5 py-1 text-[10px] font-semibold tracking-[0.16em] text-primary uppercase">
+              <Sparkles className="size-3" aria-hidden="true" />
+              AI Robotix Hackathon
+            </div>
+            <h1 className="mt-3 text-3xl font-bold tracking-tight sm:text-4xl">
+              <span className="text-gradient">{t("summary_title")}</span>
+            </h1>
+            <p className="mt-3 text-sm leading-relaxed text-muted-foreground sm:text-base">{t("summary_sub")}</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" asChild className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
+              <a href="/api/export/collection.md"><Download className="size-4" /> {t("download_md")}</a>
+            </Button>
+            <Button variant="outline" size="sm" asChild className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
+              <a href="/api/export/collection.json"><Download className="size-4" /> {t("download_json")}</a>
+            </Button>
+          </div>
         </div>
+        <div className="pointer-events-none absolute -top-28 -right-16 size-64 rounded-full bg-primary/20 blur-3xl animate-float-slow" aria-hidden="true" />
+        <div className="pointer-events-none absolute -bottom-28 left-1/3 size-56 rounded-full bg-cyan-400/10 blur-3xl" aria-hidden="true" />
+      </section>
+
+      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4">
+        {kpis.map(({ label, value, icon: Icon, tile }) => (
+          <Card key={label} className="card-hover gap-1 py-4">
+            <CardContent className="flex items-center justify-between gap-2 px-4">
+              <div>
+                <div className="text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">{label}</div>
+                <div className="mt-1.5 text-2xl font-bold tracking-tight">{value}</div>
+              </div>
+              <span className={`flex size-9 shrink-0 items-center justify-center rounded-xl border ${tile}`}>
+                <Icon className="size-4" aria-hidden="true" />
+              </span>
+            </CardContent>
+          </Card>
+        ))}
       </div>
 
       {hasContingency && (
@@ -115,65 +195,92 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
       {!hasSummary ? (
         <Card className="py-10 text-center">
           <CardContent className="px-6">
-            <p className="text-sm font-semibold">{t("summary_empty_title")}</p>
+            <span className="mx-auto flex size-12 items-center justify-center rounded-2xl border border-primary/20 bg-primary/10 text-primary">
+              <Network className="size-5" aria-hidden="true" />
+            </span>
+            <p className="mt-3 text-sm font-semibold">{t("summary_empty_title")}</p>
             <p className="mt-1 text-xs text-muted-foreground">{t("summary_empty_body")}</p>
           </CardContent>
         </Card>
       ) : (
         <>
-          <div className="grid gap-4 md:grid-cols-2">
-            {listBlock(t("conflicts_title"), conflicts)}
-            {listBlock(t("further_title"), further)}
+          <div className="grid items-start gap-4 md:grid-cols-2">
+            {listBlock(t("conflicts_title"), conflicts, t("summary_no_conflicts"), AlertTriangle, "border-rose-500/25 bg-rose-500/10 text-rose-600 dark:text-rose-300")}
+            {listBlock(t("further_title"), further, t("summary_no_further"), FileQuestion, "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-300")}
           </div>
 
           <Card className="gap-3 py-5">
             <CardHeader className="px-5">
-              <CardTitle className="flex items-center gap-1.5 text-base">
-                <Network className="size-4 text-primary" aria-hidden="true" /> {t("shared_title")}
-              </CardTitle>
-              <CardDescription>{t("shared_matrix_caption")}</CardDescription>
+              <div className="flex items-center gap-3">
+                <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-blue-500/25 bg-blue-500/10 text-blue-600 dark:text-blue-300">
+                  <Network className="size-4" aria-hidden="true" />
+                </span>
+                <div className="flex-1">
+                  <CardTitle className="text-base">{t("shared_title")}</CardTitle>
+                  <CardDescription>{t("shared_matrix_caption")}</CardDescription>
+                </div>
+                <Badge variant="secondary" className="font-mono text-[11px]">{shared.length}</Badge>
+              </div>
             </CardHeader>
             <CardContent className="space-y-4 px-5">
               {shared.length ? (
                 <>
-                  <ul className="list-disc space-y-2 pl-5">
+                  <ul className="space-y-2">
                     {shared.map((x, i) => <LinkedItem key={i} text={x} paperIds={paperIds} onOpenPaper={onOpenPaper} />)}
                   </ul>
                   {hasMatrix ? (
-                    <Table className="w-auto">
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead>{t("matrix_paper")}</TableHead>
-                          {involved.map((id) => (
-                            <TableHead key={id} className="font-mono text-[10px]" title={id}>{id.slice(0, 8)}</TableHead>
-                          ))}
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {involved.map((row) => (
-                          <TableRow key={row}>
-                            <TableHead scope="row" className="font-mono text-[11px] font-semibold normal-case" title={row}>{row}</TableHead>
-                            {involved.map((col) => (
-                              <TableCell key={col} className="text-center">
-                                {row === col ? (
-                                  <span className="text-muted-foreground/40" aria-hidden="true">·</span>
-                                ) : pairs.get(row)?.has(col) ? (
-                                  <span className="text-primary" aria-label={`${row} ↔ ${col}`}>●</span>
-                                ) : (
-                                  <span className="text-muted-foreground/30" aria-hidden="true">○</span>
-                                )}
-                              </TableCell>
+                    <div className="overflow-x-auto rounded-xl border border-border/60 bg-background/25 p-3">
+                      <Table className="w-auto">
+                        <TableHeader>
+                          <TableRow className="hover:bg-transparent">
+                            <TableHead>{t("matrix_paper")}</TableHead>
+                            {involved.map((id) => (
+                              <TableHead key={id} className="font-mono text-[10px]" title={id}>{id.slice(0, 8)}</TableHead>
                             ))}
                           </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
+                        </TableHeader>
+                        <TableBody>
+                          {involved.map((row) => (
+                            <TableRow key={row}>
+                              <TableHead scope="row" className="font-mono text-[11px] font-semibold normal-case" title={row}>{row}</TableHead>
+                              {involved.map((col) => (
+                                <TableCell key={col} className="text-center">
+                                  {row === col ? (
+                                    <span className="text-muted-foreground/30" aria-hidden="true">·</span>
+                                  ) : pairs.get(row)?.has(col) ? (
+                                    <span
+                                      className="inline-block size-2.5 rounded-[3px] bg-gradient-to-br from-primary to-cyan-400 shadow-sm"
+                                      aria-label={`${row} ↔ ${col}`}
+                                    />
+                                  ) : (
+                                    <span className="inline-block size-2.5 rounded-[3px] border border-border/70 bg-muted/30" aria-hidden="true" />
+                                  )}
+                                </TableCell>
+                              ))}
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                      <div className="mt-3 flex flex-wrap gap-4 text-[10px] text-muted-foreground">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="inline-block size-2.5 rounded-[3px] bg-gradient-to-br from-primary to-cyan-400" aria-hidden="true" />
+                          {t("summary_matrix_legend_shared")}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="inline-block size-2.5 rounded-[3px] border border-border/70 bg-muted/30" aria-hidden="true" />
+                          {t("summary_matrix_legend_none")}
+                        </span>
+                      </div>
+                    </div>
                   ) : (
                     <p className="text-xs text-muted-foreground">{t("matrix_none")}</p>
                   )}
                 </>
               ) : (
-                <p className="text-sm text-muted-foreground">{t("no_data")}</p>
+                <div className="rounded-xl border border-dashed border-border/70 bg-muted/20 px-4 py-6 text-center">
+                  <ShieldCheck className="mx-auto size-6 text-emerald-500/80" aria-hidden="true" />
+                  <p className="mt-2 text-xs text-muted-foreground">{t("summary_no_shared")}</p>
+                </div>
               )}
             </CardContent>
           </Card>
@@ -183,30 +290,49 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
       {papers.length > 0 && (
         <Card className="gap-3 py-5">
           <CardHeader className="px-5">
-            <CardTitle className="text-base">{t("nav_collection")}</CardTitle>
+            <div className="flex items-center gap-3">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-border/70 bg-muted/50 text-muted-foreground">
+                <FileText className="size-4" aria-hidden="true" />
+              </span>
+              <div className="flex-1">
+                <CardTitle className="text-base">{t("nav_collection")}</CardTitle>
+                <CardDescription>{t("table_caption")}</CardDescription>
+              </div>
+              <Badge variant="secondary" className="font-mono text-[11px]">{papers.length}</Badge>
+            </div>
           </CardHeader>
           <CardContent className="px-5">
             <Table>
               <TableHeader>
-                <TableRow>
-                  <TableHead>{t("col_paper")}</TableHead>
-                  <TableHead>{t("col_rec")}</TableHead>
-                  <TableHead>{t("problems_found")}</TableHead>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="text-[10px] tracking-wider uppercase">{t("col_paper")}</TableHead>
+                  <TableHead className="text-[10px] tracking-wider uppercase">{t("col_rec")}</TableHead>
+                  <TableHead className="text-[10px] tracking-wider uppercase">{t("problems_found")}</TableHead>
+                  <TableHead className="w-10"><span className="sr-only">{t("next")}</span></TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {papers.map((p) => (
-                  <TableRow key={p.paper_id}>
-                    <TableCell>
-                      <Button variant="link" className="h-auto p-0 font-semibold" onClick={() => onOpenPaper(p.paper_id)}>
-                        {p.paper_id}
-                      </Button>
+                  <TableRow
+                    key={p.paper_id}
+                    tabIndex={0}
+                    onClick={() => onOpenPaper(p.paper_id)}
+                    onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpenPaper(p.paper_id); } }}
+                    className="group cursor-pointer transition-colors hover:bg-primary/[0.04] focus-visible:bg-muted/50"
+                  >
+                    <TableCell className="py-3">
+                      <div className="font-semibold transition-colors group-hover:text-primary">{p.paper_id}</div>
                     </TableCell>
                     <TableCell>
                       {contingencyIds.has(p.paper_id) ? <ContingencyBadge t={t} /> : <StatusBadge label={p.recommendation} t={t} kind="recommendation" />}
                     </TableCell>
                     <TableCell>
                       <Badge variant="secondary" className="font-mono">{safeArray(p.reporting_gaps?.documented_problems).length}</Badge>
+                    </TableCell>
+                    <TableCell>
+                      <span className="flex size-7 items-center justify-center rounded-full border border-transparent text-muted-foreground transition-all group-hover:border-primary/30 group-hover:bg-primary/10 group-hover:text-primary">
+                        <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                      </span>
                     </TableCell>
                   </TableRow>
                 ))}

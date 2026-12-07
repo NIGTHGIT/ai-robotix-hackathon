@@ -74,13 +74,12 @@ export function AppShell({
     { href: "#/summary", key: "summary", label: t("nav_summary"), icon: Layers },
     { href: "#/metrics", key: "metrics", label: t("nav_metrics"), icon: Gauge },
     { href: "#/run", key: "run", label: t("nav_run"), icon: Activity },
-    { href: "#/eval", key: "eval", label: "Evaluation Center", icon: BadgeCheck },
   ];
 
   const sectionLabel = activePaperId
     ? activePaperId
     : activeRoute === "eval"
-      ? "Evaluation Center"
+      ? t("nav_eval")
       : activeRoute === "collection"
         ? t("nav_collection")
         : t(`nav_${activeRoute}`) || t("nav_upload");
@@ -127,7 +126,7 @@ export function AppShell({
         )}>
           <BadgeCheck className="size-3.5" aria-hidden="true" />
         </span>
-        <span className="flex-1">Evaluation Center</span>
+        <span className="flex-1">{t("nav_eval")}</span>
         {activeRoute === "eval" && <ChevronRight className="size-3.5 text-primary" aria-hidden="true" />}
       </a>
 
@@ -318,10 +317,9 @@ export function AppShell({
             {activeRoute !== "upload" && (
               <div className="hidden min-w-0 items-center gap-1.5 text-[10px] text-muted-foreground xl:flex">
                 <span className="font-semibold tracking-[0.12em] uppercase">{lang === "es" ? "Auditoría" : "Audit"}</span>
-                <span className="max-w-[240px] truncate font-medium text-foreground/80">
+                <span className="max-w-[340px] truncate font-medium text-foreground/80" title={activeRunId}>
                   {activeRun ? runTitle(activeRun) : lang === "es" ? "Actual" : "Current"}
                 </span>
-                {activeRunId !== "current" && <span className="truncate font-mono text-[9px] opacity-60">{activeRunId}</span>}
               </div>
             )}
           </div>

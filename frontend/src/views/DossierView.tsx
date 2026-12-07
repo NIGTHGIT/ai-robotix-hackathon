@@ -1,9 +1,28 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, ArrowLeft, Copy, Download, Link2, MousePointerClick } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  BadgeCheck,
+  CheckCircle2,
+  CircleHelp,
+  Copy,
+  Download,
+  FileText,
+  GitCompare,
+  Link2,
+  ListChecks,
+  MessageSquare,
+  MousePointerClick,
+  Scale,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
 import type { Citation, ReviewDossier } from "../types";
-import type { TFunc } from "../i18n";
-import { ConfidenceBadge, ContingencyBadge, StatusBadge } from "../components/Badge";
+import { confidenceKey, type TFunc } from "../i18n";
+import { ConfidenceBadge, ContingencyBadge, StatusBadge, statusKind } from "../components/Badge";
 import { safeArray } from "../lib/format";
+import { cn } from "@/lib/utils";
 import { shortTitle } from "./CollectionView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -27,6 +46,13 @@ interface PaperMeta {
   doi?: string;
 }
 
+const VERDICT_BAR: Record<ReturnType<typeof statusKind>, string> = {
+  supported: "bg-emerald-500",
+  partial: "bg-amber-500",
+  not: "bg-rose-500",
+  cannot: "bg-slate-400",
+};
+
 async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
@@ -36,14 +62,45 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-function SectionCard({ id, title, children, className }: { id: string; title: string; children: ReactNode; className?: string }) {
+function SectionCard({
+  id,
+  index,
+  title,
+  icon: Icon,
+  children,
+  className,
+}: {
+  id: string;
+  index: number;
+  title: string;
+  icon: typeof FileText;
+  children: ReactNode;
+  className?: string;
+}) {
   return (
     <Card id={id} className={`dossier-sec gap-3 py-5 ${className || ""}`}>
       <CardHeader className="px-5">
-        <CardTitle className="text-base">{title}</CardTitle>
+        <div className="flex items-center gap-3">
+          <span className="section-index">{String(index).padStart(2, "0")}</span>
+          <div className="flex min-w-0 items-center gap-2">
+            <Icon className="size-4 shrink-0 text-primary" aria-hidden="true" />
+            <CardTitle className="truncate text-base">{title}</CardTitle>
+          </div>
+        </div>
       </CardHeader>
       <CardContent className="px-5">{children}</CardContent>
     </Card>
+  );
+}
+
+function StatTile({ icon: Icon, label, value, mono }: { icon: typeof FileText; label: string; value: string; mono?: boolean }) {
+  return (
+    <div className="rounded-xl border border-border/60 bg-background/40 p-2.5 backdrop-blur-sm">
+      <div className="flex items-center gap-1.5 text-[9px] font-semibold tracking-[0.12em] text-muted-foreground uppercase">
+        <Icon className="size-3 text-primary" aria-hidden="true" /> {label}
+      </div>
+      <div className={cn("mt-1 truncate font-semibold", mono ? "font-mono text-[11px]" : "text-sm")} title={value}>{value}</div>
+    </div>
   );
 }
 
@@ -96,17 +153,28 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
   }, [checks.length]);
 
   const sections = [
-    ["sec-1", `1. ${t("sec_summary")}`],
-    ["sec-2", `2. ${t("sec_claims")}`],
-    ["sec-3", `3. ${t("sec_evidence")}`],
-    ["sec-4", `4. ${t("sec_data")}`],
-    ["sec-5", `5. ${t("sec_gaps")}`],
-    ["sec-6", `6. ${t("sec_questions")}`],
-    ["sec-7", `7. ${isContingency ? t("status_contingency") : t("sec_rec")}`],
+    { id: "sec-1", label: t("sec_summary"), icon: FileText },
+    { id: "sec-2", label: t("sec_claims"), icon: ListChecks },
+    { id: "sec-3", label: t("sec_evidence"), icon: BadgeCheck },
+    { id: "sec-4", label: t("sec_data"), icon: GitCompare },
+    { id: "sec-5", label: t("sec_gaps"), icon: AlertTriangle },
+    { id: "sec-6", label: t("sec_questions"), icon: MessageSquare },
+    { id: "sec-7", label: isContingency ? t("status_contingency") : t("sec_rec"), icon: Scale },
   ];
 
   const dc = paper.data_and_code_check || { verified: [], failed: [], could_not_run: [] };
   const rg = paper.reporting_gaps || { documented_problems: [], missing_information: [] };
+
+  const verdictCounts = { supported: 0, partial: 0, not: 0, cannot: 0 };
+  let totalCitations = 0;
+  let verifiedCitations = 0;
+  checks.forEach((c) => {
+    verdictCounts[statusKind(c.verdict)]++;
+    safeArray(c.citations).forEach((cit) => {
+      totalCitations++;
+      if (cit.verified) verifiedCitations++;
+    });
+  });
 
   const copy = async (text: string, okMsg: string) => {
     const ok = await copyText(text);
@@ -115,18 +183,44 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
 
   const title = meta?.title || shortTitle(paper.paper_id);
 
+  const citationChip = (cit: Citation, citations: Citation[], idx: number) => (
+    <Button
+      key={`${cit.chunk_id}-${idx}`}
+      type="button"
+      variant="outline"
+      size="sm"
+      onClick={() => onInspect(citations, idx)}
+      title={`${cit.source_file} · ${cit.location}`}
+      className={cn(
+        "h-auto max-w-full gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium",
+        cit.verified
+          ? "border-emerald-500/30 bg-emerald-500/[0.06] text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+          : "border-amber-500/30 bg-amber-500/[0.06] text-amber-700 hover:bg-amber-500/10 dark:text-amber-300",
+      )}
+    >
+      {cit.verified ? <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" /> : <CircleHelp className="size-3.5 shrink-0" aria-hidden="true" />}
+      <span className="truncate">{cit.source_file} · {cit.location}</span>
+    </Button>
+  );
+
   return (
     <div className="space-y-4">
-      <Card className="gap-3 py-5">
-        <CardContent className="px-5">
-          <Button variant="link" size="sm" onClick={onBack} className="h-auto px-0 text-xs">
-            <ArrowLeft className="size-3.5" /> {t("back_collection")}
+      <Card className="hero-panel overflow-hidden py-0">
+        <CardContent className="p-5 sm:p-6">
+          <Button variant="link" size="sm" onClick={onBack} className="h-auto gap-1.5 px-0 text-xs text-muted-foreground hover:text-foreground">
+            <ArrowLeft className="size-3.5" aria-hidden="true" /> {t("back_collection")}
           </Button>
-          <div className="mt-1 flex flex-wrap items-start justify-between gap-4">
+          <div className="mt-2 flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0">
-              <h1 className="text-xl font-bold break-words">{title}</h1>
-              <div className="mt-0.5 font-mono text-xs text-muted-foreground">{paper.paper_id}</div>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-2 rounded-full border border-primary/25 bg-primary/10 px-2.5 py-1 text-[10px] font-semibold tracking-[0.16em] text-primary uppercase">
+                <Sparkles className="size-3" aria-hidden="true" />
+                {t("dossier_label")}
+              </div>
+              <h1 className="mt-2 text-2xl font-bold tracking-tight break-words sm:text-3xl">
+                <span className="text-gradient">{title}</span>
+              </h1>
+              <div className="mt-1 font-mono text-xs text-muted-foreground">{paper.paper_id}</div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
                 {isContingency ? (
                   <>
                     <ContingencyBadge t={t} title={errorCause || undefined} />
@@ -138,24 +232,33 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
                     <ConfidenceBadge value={paper.confidence} t={t} />
                   </>
                 )}
-                <Badge variant="outline" className="gap-1 rounded-full font-normal text-muted-foreground">
+                <Badge variant="outline" className="max-w-full gap-1 truncate rounded-full bg-background/40 font-normal text-muted-foreground backdrop-blur">
                   <span className="font-semibold">{t("doi_label")}:</span> {meta?.doi || t("doi_missing")}
                 </Badge>
               </div>
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" asChild>
+              <Button variant="outline" size="sm" asChild className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
                 <a href={`/api/export/${encodeURIComponent(paper.paper_id)}.md`}><Download className="size-4" /> {t("download_md")}</a>
               </Button>
-              <Button variant="outline" size="sm" asChild>
+              <Button variant="outline" size="sm" asChild className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
                 <a href={`/api/export/${encodeURIComponent(paper.paper_id)}.json`}><Download className="size-4" /> {t("download_json")}</a>
               </Button>
-              <Button variant="outline" size="sm" onClick={() => copy(location.href, t("toast_link_copied"))}>
+              <Button variant="outline" size="sm" onClick={() => copy(location.href, t("toast_link_copied"))} className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
                 <Link2 className="size-4" /> {t("copy_link")}
               </Button>
             </div>
           </div>
+
+          <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <StatTile icon={ListChecks} label={t("stat_claims")} value={String(checks.length)} />
+            <StatTile icon={BadgeCheck} label={t("stat_citations")} value={`${verifiedCitations} / ${totalCitations}`} />
+            <StatTile icon={ShieldCheck} label={t("stat_confidence")} value={t(confidenceKey(paper.confidence))} />
+            <StatTile icon={FileText} label={t("stat_doi")} value={meta?.doi || "—"} mono />
+          </div>
         </CardContent>
+        <div className="pointer-events-none absolute -top-28 -right-16 size-64 rounded-full bg-primary/20 blur-3xl animate-float-slow" aria-hidden="true" />
+        <div className="pointer-events-none absolute -bottom-28 left-1/3 size-56 rounded-full bg-cyan-400/10 blur-3xl" aria-hidden="true" />
       </Card>
 
       {isContingency && (
@@ -169,11 +272,12 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
         </Alert>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-[220px_1fr]">
+      <div className="grid gap-4 lg:grid-cols-[250px_1fr]">
         <aside className="lg:sticky lg:top-20 lg:self-start" aria-label={t("toc_label")}>
-          <Card className="gap-0 py-2">
-            <nav className="flex gap-1 overflow-x-auto px-2 lg:block lg:space-y-0.5">
-              {sections.map(([id, label]) => (
+          <Card className="gap-0 overflow-hidden py-2">
+            <div className="px-3 pb-2 text-[10px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">{t("toc_label")}</div>
+            <nav className="flex gap-1 overflow-x-auto px-2 pb-1 lg:block lg:space-y-0.5 lg:overflow-visible">
+              {sections.map(({ id, label, icon: Icon }, idx) => (
                 <a
                   key={id}
                   href={`#${id}`}
@@ -182,37 +286,69 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
                     e.preventDefault();
                     document.getElementById(id)?.scrollIntoView({ behavior: "smooth" });
                   }}
-                  className={`block shrink-0 rounded-md border-l-2 px-3 py-1.5 text-xs whitespace-nowrap transition-colors ${
+                  className={cn(
+                    "group flex shrink-0 items-center gap-2 rounded-lg border border-transparent px-2 py-1.5 text-xs whitespace-nowrap transition-colors lg:whitespace-normal lg:leading-snug",
                     activeSec === id
-                      ? "border-primary bg-accent font-semibold text-accent-foreground"
-                      : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
-                  }`}
+                      ? "border-primary/20 bg-primary/10 font-semibold text-foreground"
+                      : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                  )}
                 >
-                  {label}
+                  <span className={cn(
+                    "flex size-5 shrink-0 items-center justify-center rounded-md border font-mono text-[9px]",
+                    activeSec === id ? "border-primary/30 bg-primary/15 text-primary" : "border-border/60 bg-muted/40 text-muted-foreground",
+                  )}>
+                    {idx + 1}
+                  </span>
+                  <Icon className={cn("size-3.5 shrink-0", activeSec === id ? "text-primary" : "text-muted-foreground/70")} aria-hidden="true" />
+                  <span className="min-w-0">{label}</span>
                 </a>
               ))}
             </nav>
+            <div className="mt-2 hidden items-center gap-1.5 border-t border-border/60 px-3 pt-2 text-[10px] text-muted-foreground lg:flex">
+              <span className="rounded border border-border/60 bg-muted/40 px-1 py-0.5 font-mono text-[9px]">j/k</span>
+              {t("footer_shortcuts")}
+            </div>
           </Card>
         </aside>
 
         <div ref={bodyRef} className="min-w-0 space-y-4">
-          <SectionCard id="sec-1" title={`1. ${t("sec_summary")}`}>
-            <p className="text-sm leading-relaxed text-muted-foreground">{paper.summary || t("no_data")}</p>
+          <SectionCard id="sec-1" index={1} title={t("sec_summary")} icon={FileText}>
+            <div className="rounded-xl border border-border/60 bg-muted/20 p-4 text-sm leading-relaxed text-muted-foreground">
+              {paper.summary || t("no_data")}
+            </div>
           </SectionCard>
 
-          <SectionCard id="sec-2" title={`2. ${t("sec_claims")}`}>
+          <SectionCard id="sec-2" index={2} title={t("sec_claims")} icon={ListChecks}>
             {safeArray(paper.main_claims).length ? (
-              <ol className="list-decimal space-y-1.5 pl-5 text-sm">
-                {safeArray(paper.main_claims).map((c, i) => <li key={i}>{c}</li>)}
+              <ol className="space-y-2">
+                {safeArray(paper.main_claims).map((c, i) => (
+                  <li key={i} className="flex gap-3 rounded-xl border border-border/60 bg-background/25 p-3 text-sm">
+                    <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-primary/25 bg-primary/10 font-mono text-[10px] font-bold text-primary">
+                      {i + 1}
+                    </span>
+                    <span className="leading-relaxed">{c}</span>
+                  </li>
+                ))}
               </ol>
             ) : (
               <p className="text-sm text-muted-foreground">{t("no_claims")}</p>
             )}
           </SectionCard>
 
-          <SectionCard id="sec-3" title={`3. ${t("sec_evidence")}`}>
-            <div className="mb-3 flex items-start gap-2 rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-              <MousePointerClick className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" /> {t("inspector_hint")}
+          <SectionCard id="sec-3" index={3} title={t("sec_evidence")} icon={BadgeCheck}>
+            <div className="mb-3 flex flex-wrap items-center gap-2">
+              <div className="flex flex-1 items-start gap-2 rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+                <MousePointerClick className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" /> {t("inspector_hint")}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(["supported", "partial", "not", "cannot"] as const).map((kind) => (
+                  <span key={kind} className="inline-flex items-center gap-1 rounded-full border border-border/60 bg-background/30 px-2 py-0.5 text-[10px] text-muted-foreground">
+                    <span className={cn("size-1.5 rounded-full", VERDICT_BAR[kind])} aria-hidden="true" />
+                    {t(`verdict_${kind}`)}
+                    <span className="font-mono font-semibold text-foreground">{verdictCounts[kind]}</span>
+                  </span>
+                ))}
+              </div>
             </div>
             {checks.length === 0 ? (
               <p className="text-sm text-muted-foreground">{t("no_data")}</p>
@@ -223,20 +359,22 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
                     key={`${c.claim_number}-${idx}`}
                     id={`claim-card-${idx}`}
                     aria-label={t("claim_label", { n: c.claim_number })}
-                    className={`rounded-lg border p-4 transition-shadow ${
-                      focusedClaim === idx ? "border-primary ring-2 ring-primary/20" : ""
-                    }`}
+                    className={cn(
+                      "relative overflow-hidden rounded-xl border border-border/70 bg-card/40 p-4 pl-5 transition-all",
+                      focusedClaim === idx ? "border-primary/40 ring-2 ring-primary/20" : "hover:border-primary/20",
+                    )}
                   >
+                    <span className={cn("absolute inset-y-3 left-0 w-1 rounded-full", VERDICT_BAR[statusKind(c.verdict)])} aria-hidden="true" />
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-sm font-bold">{c.claim_id ? `${c.claim_id} · ` : ""}{t("claim_label", { n: c.claim_number })}</span>
                       <StatusBadge label={c.verdict} t={t} kind="verdict" />
                     </div>
                     <p className="mt-1.5 text-sm font-medium">{c.claim_text}</p>
-                    <p className="mt-1 text-xs text-muted-foreground">{c.rationale}</p>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{c.rationale}</p>
                     {safeArray(c.subclaims).length > 0 && (
-                      <div className="mt-3 space-y-2 border-l-2 border-primary/30 pl-3">
+                      <div className="mt-3 space-y-2 border-l-2 border-primary/25 pl-3">
                         {safeArray(c.subclaims).map((sub) => (
-                          <div key={sub.subclaim_id} className="rounded-md bg-muted/40 p-2.5 text-xs">
+                          <div key={sub.subclaim_id} className="rounded-lg border border-border/60 bg-muted/30 p-2.5 text-xs">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <span className="font-semibold">{sub.subclaim_id}: {sub.text}</span>
                               <StatusBadge label={sub.verdict} t={t} kind="verdict" />
@@ -244,18 +382,7 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
                             <p className="mt-1 text-muted-foreground">{sub.rationale}</p>
                             {safeArray(sub.citations).length > 0 && (
                               <div className="mt-1.5 flex flex-wrap gap-1">
-                                {safeArray(sub.citations).map((scit, sIdx) => (
-                                  <Button
-                                    key={`${scit.chunk_id}-${sIdx}`}
-                                    type="button"
-                                    variant="outline"
-                                    size="sm"
-                                    onClick={() => onInspect(safeArray(sub.citations), sIdx)}
-                                    className="h-auto rounded-full px-2 py-0.5 text-[11px]"
-                                  >
-                                    {scit.verified ? "✓" : "?"} {scit.source_file} · {scit.location}
-                                  </Button>
-                                ))}
+                                {safeArray(sub.citations).map((scit, sIdx) => citationChip(scit, safeArray(sub.citations), sIdx))}
                               </div>
                             )}
                           </div>
@@ -263,28 +390,16 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
                       </div>
                     )}
                     {c.verdict === "Cannot be assessed" && (
-                      <div className="mt-2 rounded-md border bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-                        ⓘ {t("cannot_explain_specific")}
+                      <div className="mt-2 flex gap-2 rounded-lg border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                        <CircleHelp className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                        <span>{t("cannot_explain_specific")}</span>
                       </div>
                     )}
                     <div className="mt-2.5 flex flex-wrap gap-1.5">
                       {safeArray(c.citations).length === 0 ? (
                         <span className="text-xs text-muted-foreground">{t("no_citations")}</span>
                       ) : (
-                        safeArray(c.citations).map((cit, cIdx) => (
-                          <Button
-                            key={`${cit.chunk_id}-${cIdx}`}
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => onInspect(safeArray(c.citations), cIdx)}
-                            title={`${cit.source_file} · ${cit.location}`}
-                            className="h-auto max-w-full gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium"
-                          >
-                            <span aria-hidden="true">{cit.verified ? "✓" : "?"}</span>
-                            <span className="truncate">{cit.source_file} · {cit.location}</span>
-                          </Button>
-                        ))
+                        safeArray(c.citations).map((cit, cIdx) => citationChip(cit, safeArray(c.citations), cIdx))
                       )}
                     </div>
                   </article>
@@ -293,62 +408,85 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
             )}
           </SectionCard>
 
-          <SectionCard id="sec-4" title={`4. ${t("sec_data")}`}>
-            <div className="space-y-3 text-sm">
+          <SectionCard id="sec-4" index={4} title={t("sec_data")} icon={GitCompare}>
+            <div className="grid gap-3 md:grid-cols-3">
               {[
-                { label: t("verified_lbl"), items: safeArray(dc.verified), tone: "text-emerald-700 dark:text-emerald-300" },
-                { label: t("failed_lbl"), items: safeArray(dc.failed), tone: "text-rose-700 dark:text-rose-300" },
-                { label: t("not_run_lbl"), items: safeArray(dc.could_not_run), tone: "text-muted-foreground" },
-              ].map(({ label, items, tone }) => (
-                <div key={label}>
+                { label: t("verified_lbl"), items: safeArray(dc.verified), icon: CheckCircle2, tone: "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300", text: "text-emerald-700 dark:text-emerald-300" },
+                { label: t("failed_lbl"), items: safeArray(dc.failed), icon: AlertTriangle, tone: "border-rose-500/25 bg-rose-500/10 text-rose-600 dark:text-rose-300", text: "text-rose-700 dark:text-rose-300" },
+                { label: t("not_run_lbl"), items: safeArray(dc.could_not_run), icon: CircleHelp, tone: "border-slate-500/25 bg-slate-500/10 text-slate-600 dark:text-slate-300", text: "text-muted-foreground" },
+              ].map(({ label, items, icon: Icon, tone, text }) => (
+                <div key={label} className="min-w-0 overflow-hidden rounded-xl border border-border/60 bg-background/25 p-3.5">
                   <div className="flex items-center gap-2">
-                    <strong>{label}</strong>
-                    <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{items.length}</Badge>
+                    <span className={`flex size-7 shrink-0 items-center justify-center rounded-lg border ${tone}`}>
+                      <Icon className="size-3.5" aria-hidden="true" />
+                    </span>
+                    <strong className="truncate text-xs tracking-wider uppercase">{label}</strong>
+                    <Badge variant="secondary" className="ml-auto h-5 shrink-0 px-1.5 font-mono text-[10px]">{items.length}</Badge>
                   </div>
-                  <ul className={`mt-1 list-disc pl-5 ${tone}`}>
-                    {items.map((x, i) => <li key={i}>{x}</li>)}
+                  <ul className={`mt-2 list-disc space-y-1 pl-4 text-xs ${text}`}>
+                    {items.map((x, i) => <li key={i} className="break-words [overflow-wrap:anywhere]">{x}</li>)}
                     {!items.length && <li className="list-none text-muted-foreground">{t("no_data")}</li>}
                   </ul>
                 </div>
               ))}
-              {safeArray(dc.quantitative_checks).length > 0 && (
-                <div className="mt-3 overflow-x-auto rounded-lg border">
-                  <table className="w-full text-left text-xs">
-                    <thead className="border-b bg-muted/50">
-                      <tr>
-                        <th className="px-3 py-2 font-semibold">Métrica / Afirmación</th>
-                        <th className="px-3 py-2 font-semibold">Recalculado</th>
-                        <th className="px-3 py-2 font-semibold">Publicado</th>
-                        <th className="px-3 py-2 font-semibold">Diferencia</th>
-                        <th className="px-3 py-2 font-semibold">Estado</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y">
-                      {safeArray(dc.quantitative_checks).map((qc, i) => (
-                        <tr key={i}>
-                          <td className="px-3 py-2 font-medium">{qc.claim_or_metric}<div className="text-[11px] font-normal text-muted-foreground">{qc.data_used}</div></td>
-                          <td className="px-3 py-2">{qc.recomputed_result}</td>
-                          <td className="px-3 py-2">{qc.published_result}</td>
-                          <td className="px-3 py-2">{qc.difference}</td>
-                          <td className="px-3 py-2"><Badge variant="outline">{qc.status}</Badge></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
             </div>
+            {safeArray(dc.quantitative_checks).length > 0 && (
+              <div className="mt-3 overflow-x-auto rounded-xl border border-border/70">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border/70 bg-muted/50">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">{t("data_table_metric")}</th>
+                      <th className="px-3 py-2 font-semibold">{t("data_table_recomputed")}</th>
+                      <th className="px-3 py-2 font-semibold">{t("data_table_published")}</th>
+                      <th className="px-3 py-2 font-semibold">{t("data_table_difference")}</th>
+                      <th className="px-3 py-2 font-semibold">{t("data_table_status")}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/60">
+                    {safeArray(dc.quantitative_checks).map((qc, i) => (
+                      <tr key={i} className="transition-colors hover:bg-primary/[0.03]">
+                        <td className="px-3 py-2 font-medium">{qc.claim_or_metric}<div className="text-[11px] font-normal text-muted-foreground">{qc.data_used}</div></td>
+                        <td className="px-3 py-2 font-mono text-[11px]">{qc.recomputed_result}</td>
+                        <td className="px-3 py-2 font-mono text-[11px]">{qc.published_result}</td>
+                        <td className="px-3 py-2">{qc.difference}</td>
+                        <td className="px-3 py-2">
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              "rounded-full font-normal",
+                              qc.status === "verified"
+                                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                : qc.status === "discrepancy"
+                                  ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                                  : "border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+                            )}
+                          >
+                            {qc.status}
+                          </Badge>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </SectionCard>
 
-          <SectionCard id="sec-5" title={`5. ${t("sec_gaps")}`}>
-            <div className="grid gap-4 md:grid-cols-2">
+          <SectionCard id="sec-5" index={5} title={t("sec_gaps")} icon={AlertTriangle}>
+            <div className="grid gap-3 md:grid-cols-2">
               {[
-                { label: t("problems_found"), items: safeArray(rg.documented_problems) },
-                { label: t("missing_info"), items: safeArray(rg.missing_information) },
-              ].map(({ label, items }) => (
-                <div key={label} className="rounded-lg border p-3.5 text-sm">
-                  <strong className="text-xs tracking-wider uppercase">{label}</strong>
-                  <ul className="mt-2 list-disc space-y-1 pl-4 text-muted-foreground">
+                { label: t("problems_found"), items: safeArray(rg.documented_problems), icon: AlertTriangle, tone: "border-rose-500/25 bg-rose-500/10 text-rose-600 dark:text-rose-300" },
+                { label: t("missing_info"), items: safeArray(rg.missing_information), icon: CircleHelp, tone: "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-300" },
+              ].map(({ label, items, icon: Icon, tone }) => (
+                <div key={label} className="rounded-xl border border-border/60 bg-background/25 p-3.5 text-sm">
+                  <div className="flex items-center gap-2">
+                    <span className={`flex size-7 items-center justify-center rounded-lg border ${tone}`}>
+                      <Icon className="size-3.5" aria-hidden="true" />
+                    </span>
+                    <strong className="text-xs tracking-wider uppercase">{label}</strong>
+                    <Badge variant="secondary" className="ml-auto h-5 px-1.5 font-mono text-[10px]">{items.length}</Badge>
+                  </div>
+                  <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-muted-foreground">
                     {items.map((x, i) => <li key={i}>{x}</li>)}
                     {!items.length && <li className="list-none">{t("no_data")}</li>}
                   </ul>
@@ -357,46 +495,70 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
             </div>
             {safeArray(rg.possible_inconsistencies).length > 0 && (
               <div className="mt-4 space-y-2">
-                <strong className="text-xs tracking-wider uppercase">Posibles inconsistencias y poblaciones analíticas</strong>
-                {safeArray(rg.possible_inconsistencies).map((inc, i) => (
-                  <div key={i} className="rounded-lg border p-3 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="outline">{inc.category}</Badge>
-                      <Badge variant="secondary">{inc.severity}</Badge>
-                      <span className="font-semibold">{inc.description}</span>
+                <div className="flex items-center gap-2 text-xs font-semibold tracking-wider text-muted-foreground uppercase">
+                  <GitCompare className="size-3.5 text-primary" aria-hidden="true" />
+                  {t("possible_inconsistencies")}
+                </div>
+                {safeArray(rg.possible_inconsistencies).map((inc, i) => {
+                  const tone = inc.severity === "high"
+                    ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                    : inc.severity === "medium"
+                      ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                      : "border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-300";
+                  return (
+                    <div key={i} className="rounded-xl border border-border/60 bg-background/25 p-3.5 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="outline">{inc.category}</Badge>
+                        <Badge variant="outline" className={tone}>{inc.severity}</Badge>
+                        <span className="text-sm font-semibold">{inc.description}</span>
+                      </div>
+                      <p className="mt-1 text-muted-foreground">{inc.explanation}</p>
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        <span className="font-semibold">{t("source_label")}:</span> {inc.evidence_source} · {safeArray(inc.locations).join(", ")}
+                      </p>
                     </div>
-                    <p className="mt-1 text-muted-foreground">{inc.explanation}</p>
-                    <p className="mt-1 text-[11px] text-muted-foreground">Fuente: {inc.evidence_source} · {safeArray(inc.locations).join(", ")}</p>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
             {safeArray(rg.experimental_design_limitations).length > 0 && (
-              <div className="mt-4 rounded-lg border p-3.5 text-sm">
-                <strong className="text-xs tracking-wider uppercase">Limitaciones del diseño experimental</strong>
-                <ul className="mt-2 list-disc space-y-1 pl-4 text-muted-foreground">
+              <div className="mt-4 rounded-xl border border-border/60 bg-background/25 p-3.5 text-sm">
+                <div className="flex items-center gap-2">
+                  <span className="flex size-7 items-center justify-center rounded-lg border border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-300">
+                    <ShieldAlert className="size-3.5" aria-hidden="true" />
+                  </span>
+                  <strong className="text-xs tracking-wider uppercase">{t("design_limitations")}</strong>
+                </div>
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-muted-foreground">
                   {safeArray(rg.experimental_design_limitations).map((x, i) => <li key={i}>{x}</li>)}
                 </ul>
               </div>
             )}
           </SectionCard>
 
-          <SectionCard id="sec-6" title={`6. ${t("sec_questions")}`}>
+          <SectionCard id="sec-6" index={6} title={t("sec_questions")} icon={MessageSquare}>
             <div className="mb-2 flex justify-end">
-              <Button variant="outline" size="sm" onClick={() => copy(safeArray(paper.questions_for_authors).join("\n"), t("toast_questions_copied"))}>
+              <Button variant="outline" size="sm" onClick={() => copy(safeArray(paper.questions_for_authors).join("\n"), t("toast_questions_copied"))} className="gap-1.5 rounded-xl">
                 <Copy className="size-4" /> {t("copy_questions")}
               </Button>
             </div>
             {safeArray(paper.questions_for_authors).length ? (
-              <ul className="list-disc space-y-1 pl-5 text-sm">
-                {safeArray(paper.questions_for_authors).map((q, i) => <li key={i}>{q}</li>)}
+              <ul className="space-y-2">
+                {safeArray(paper.questions_for_authors).map((q, i) => (
+                  <li key={i} className="flex gap-2.5 rounded-xl border border-border/60 bg-background/25 p-3 text-sm">
+                    <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border border-primary/25 bg-primary/10 font-mono text-[9px] font-bold text-primary">
+                      {i + 1}
+                    </span>
+                    <span className="leading-relaxed">{q}</span>
+                  </li>
+                ))}
               </ul>
             ) : (
               <p className="text-sm text-muted-foreground">{t("no_questions")}</p>
             )}
           </SectionCard>
 
-          <SectionCard id="sec-7" title={`7. ${isContingency ? t("status_contingency") : t("sec_rec")}`}>
+          <SectionCard id="sec-7" index={7} title={isContingency ? t("status_contingency") : t("sec_rec")} icon={Scale}>
             {isContingency ? (
               <>
                 <div className="flex flex-wrap items-center gap-2">
@@ -412,24 +574,32 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
               </>
             ) : (
               <>
-                <div className="flex flex-wrap items-center gap-2">
-                  <StatusBadge label={paper.recommendation} t={t} kind="recommendation" />
-                  <ConfidenceBadge value={paper.confidence} t={t} />
+                <div className="rounded-xl border border-primary/20 bg-gradient-to-br from-primary/[0.08] via-transparent to-cyan-500/[0.04] p-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusBadge label={paper.recommendation} t={t} kind="recommendation" />
+                    <ConfidenceBadge value={paper.confidence} t={t} />
+                  </div>
+                  <p className="mt-2 text-sm leading-relaxed">{paper.recommendation_rationale || t("no_data")}</p>
                 </div>
-                <Separator className="my-3" />
-                <h3 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">{t("rec_rationale")}</h3>
-                <p className="mt-1 text-sm">{paper.recommendation_rationale || t("no_data")}</p>
                 {(safeArray(paper.strengths).length > 0 || safeArray(paper.weaknesses).length > 0 || safeArray(paper.audit_limitations).length > 0) && (
-                  <div className="mt-4 grid gap-3 md:grid-cols-3 text-xs">
-                    {safeArray(paper.strengths).length > 0 && (
-                      <div className="rounded-lg border p-3"><strong>Fortalezas</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.strengths).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
-                    )}
-                    {safeArray(paper.weaknesses).length > 0 && (
-                      <div className="rounded-lg border p-3"><strong>Debilidades</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.weaknesses).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
-                    )}
-                    {safeArray(paper.audit_limitations).length > 0 && (
-                      <div className="rounded-lg border p-3"><strong>Limitaciones de la auditoría</strong><ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">{safeArray(paper.audit_limitations).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
-                    )}
+                  <div className="mt-4 grid gap-3 text-xs md:grid-cols-3">
+                    {[
+                      { label: t("strengths"), items: safeArray(paper.strengths), icon: ShieldCheck, tone: "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300" },
+                      { label: t("weaknesses"), items: safeArray(paper.weaknesses), icon: AlertTriangle, tone: "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-300" },
+                      { label: t("audit_limitations"), items: safeArray(paper.audit_limitations), icon: ShieldAlert, tone: "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-300" },
+                    ].map(({ label, items, icon: Icon, tone }) => items.length > 0 && (
+                      <div key={label} className="rounded-xl border border-border/60 bg-background/25 p-3">
+                        <div className="flex items-center gap-2">
+                          <span className={`flex size-6 items-center justify-center rounded-md border ${tone}`}>
+                            <Icon className="size-3" aria-hidden="true" />
+                          </span>
+                          <strong>{label}</strong>
+                        </div>
+                        <ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted-foreground">
+                          {items.map((x, i) => <li key={i}>{x}</li>)}
+                        </ul>
+                      </div>
+                    ))}
                   </div>
                 )}
               </>

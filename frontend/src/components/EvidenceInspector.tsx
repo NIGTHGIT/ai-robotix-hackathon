@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, ChevronLeft, ChevronRight, Copy, ExternalLink, FileText, X, XCircle } from "lucide-react";
 import type { Citation, EvidenceChunk } from "../types";
 import type { TFunc } from "../i18n";
@@ -18,9 +18,71 @@ interface Props {
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
 }
 
+/** Mirrors the backend grounding normalization: whitespace, dashes and soft PDF hyphenation. */
+function normalizeText(text: string): string {
+  return text
+    .replace(/-\n/g, "")
+    .replace(/\u00ad/g, "")
+    .replace(/[–—−]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+/** Normalizes raw chunk text while keeping a map back to raw indices for highlighting. */
+function normalizeWithMap(text: string): { norm: string; map: number[] } {
+  let norm = "";
+  const map: number[] = [];
+  let lastWasSpace = false;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "-" && text[i + 1] === "\n") {
+      i += 2;
+      lastWasSpace = false;
+      continue;
+    }
+    if (ch === "\u00ad") {
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (!lastWasSpace) {
+        norm += " ";
+        map.push(i);
+        lastWasSpace = true;
+      }
+      i += 1;
+      continue;
+    }
+    norm += ch === "–" || ch === "—" || ch === "−" ? "-" : ch.toLowerCase();
+    map.push(i);
+    lastWasSpace = false;
+    i += 1;
+  }
+  let start = 0;
+  let end = norm.length;
+  while (start < end && norm[start] === " ") start += 1;
+  while (end > start && norm[end - 1] === " ") end -= 1;
+  return { norm: norm.slice(start, end), map: map.slice(start, end) };
+}
+
+function locateQuote(rawText: string, quote: string): { start: number; end: number } | null {
+  const normalized = normalizeWithMap(rawText);
+  const target = normalizeText(quote);
+  if (!target) return null;
+  const pos = normalized.norm.indexOf(target);
+  if (pos === -1) return null;
+  const start = normalized.map[pos];
+  const end = normalized.map[pos + target.length - 1] + 1;
+  if (start == null || end == null) return null;
+  return { start, end };
+}
+
 export function EvidenceInspector({ open, paperId, citations, initialIndex, chunks, t, onClose, onToast }: Props) {
   const [idx, setIdx] = useState(initialIndex);
   const [showPdf, setShowPdf] = useState(false);
+  const evidenceRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setIdx(initialIndex);
@@ -42,18 +104,32 @@ export function EvidenceInspector({ open, paperId, citations, initialIndex, chun
   const highlight = () => {
     if (!rawText) return t("no_data");
     if (!cit?.evidence_quote) return rawText;
-    const pos = rawText.toLowerCase().indexOf(cit.evidence_quote.toLowerCase());
-    if (pos === -1) return rawText;
+    const match = locateQuote(rawText, cit.evidence_quote);
+    if (!match) return rawText;
     return (
       <>
-        {rawText.slice(0, pos)}
-        <mark className="evidence-mark">{rawText.slice(pos, pos + cit.evidence_quote.length)}</mark>
-        {rawText.slice(pos + cit.evidence_quote.length)}
+        {rawText.slice(0, match.start)}
+        <mark className="evidence-mark">{rawText.slice(match.start, match.end)}</mark>
+        {rawText.slice(match.end)}
       </>
     );
   };
 
-  const quoteFound = Boolean(rawText && cit?.evidence_quote && rawText.toLowerCase().includes(cit.evidence_quote.toLowerCase()));
+  const quoteFound = Boolean(rawText && cit?.evidence_quote && locateQuote(rawText, cit.evidence_quote));
+
+  useEffect(() => {
+    if (!open) return;
+    const frame = requestAnimationFrame(() => {
+      const container = evidenceRef.current;
+      const mark = container?.querySelector<HTMLElement>("mark.evidence-mark");
+      if (!container || !mark) return;
+      const markRect = mark.getBoundingClientRect();
+      const containerRect = container.getBoundingClientRect();
+      const delta = markRect.top - containerRect.top;
+      container.scrollTop += delta - container.clientHeight / 2 + markRect.height / 2;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [idx, open, rawText]);
 
   return (
     <Sheet open={open} onOpenChange={(o) => { if (!o) onClose(); }}>
@@ -109,7 +185,7 @@ export function EvidenceInspector({ open, paperId, citations, initialIndex, chun
 
               <div>
                 <h3 className="mb-1.5 text-xs font-semibold tracking-wider text-muted-foreground uppercase">{t("evidence_label")}</h3>
-                <div className="max-h-64 overflow-y-auto rounded-lg border bg-muted/30 p-4 text-sm leading-relaxed whitespace-pre-wrap">
+                <div ref={evidenceRef} className="max-h-64 overflow-y-auto rounded-lg border bg-muted/30 p-4 text-sm leading-relaxed whitespace-pre-wrap">
                   {highlight()}
                 </div>
                 {rawText && !quoteFound && cit.evidence_quote && (
@@ -135,7 +211,8 @@ export function EvidenceInspector({ open, paperId, citations, initialIndex, chun
                   variant="outline"
                   onClick={async () => {
                     try {
-                      await navigator.clipboard.writeText(`${paperId} | ${cit.source_file} (${cit.location}): "${cit.evidence_quote}"`);
+                      const quoteForCopy = cit.evidence_quote || chunk?.text || "";
+                      await navigator.clipboard.writeText(`${paperId} | ${cit.source_file} (${cit.location}): "${quoteForCopy}"`);
                       onToast(t("toast_reference_copied"), "success");
                     } catch {
                       onToast(t("toast_copy_failed"), "error");
