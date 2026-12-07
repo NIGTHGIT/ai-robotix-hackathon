@@ -174,7 +174,8 @@ export function App() {
     }
   };
 
-  const activeRoute = hash.startsWith("#/paper/") ? "collection" : hash.replace("#/", "").split("/")[0] || "collection";
+  const rawRoute = hash.replace("#/", "").split("/")[0] || "upload";
+  const activeRoute = hash.startsWith("#/paper/") ? "collection" : rawRoute === "inicio" ? "upload" : rawRoute;
   const paperId = hash.startsWith("#/paper/") ? decodeURIComponent(hash.slice("#/paper/".length)) : null;
   const activePaper = paperId ? (data?.papers || []).find((p) => p.paper_id === paperId) : null;
 

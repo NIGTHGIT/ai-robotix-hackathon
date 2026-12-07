@@ -61,6 +61,7 @@ export function AppShell({
   const [menuOpen, setMenuOpen] = useState(false);
 
   const subTabs = [
+    { href: "#/upload", key: "upload", label: lang === "es" ? "Inicio" : "Home", icon: UploadCloud },
     { href: "#/collection", key: "collection", label: t("nav_collection"), icon: LayoutDashboard },
     { href: "#/summary", key: "summary", label: t("nav_summary"), icon: Layers },
     { href: "#/metrics", key: "metrics", label: t("nav_metrics"), icon: Gauge },
