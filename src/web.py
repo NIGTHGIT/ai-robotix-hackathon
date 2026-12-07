@@ -24,7 +24,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-WEB_DIR = PROJECT_DIR / "web"
 FRONTEND_DIST_DIR = PROJECT_DIR / "frontend" / "dist"
 UPLOADS_DIR = PROJECT_DIR / "uploads"
 
@@ -677,9 +676,15 @@ def make_handler(out_dir: Path):
             req_path = unquote(parsed_path)
             qs = parse_qs(query_str)
 
-            ui_root = FRONTEND_DIST_DIR if (FRONTEND_DIST_DIR / "index.html").is_file() else WEB_DIR
             if req_path in ("/", "/index.html"):
-                self._send_bytes((ui_root / "index.html").read_bytes(), "text/html; charset=utf-8")
+                idx_file = FRONTEND_DIST_DIR / "index.html"
+                if not idx_file.is_file():
+                    self._send_json(
+                        {"error": "Frontend not built. Run: cd frontend && npm run build"},
+                        status=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                    return
+                self._send_bytes(idx_file.read_bytes(), "text/html; charset=utf-8")
                 return
             if req_path.startswith("/assets/") and FRONTEND_DIST_DIR.is_dir():
                 rel_asset = req_path.lstrip("/")
@@ -693,12 +698,6 @@ def make_handler(out_dir: Path):
                             ctype = "text/css; charset=utf-8"
                         self._send_bytes(asset_file.read_bytes(), ctype or "application/octet-stream")
                         return
-            if req_path == "/styles.css" and (ui_root / "styles.css").is_file():
-                self._send_bytes((ui_root / "styles.css").read_bytes(), "text/css; charset=utf-8")
-                return
-            if req_path == "/app.js" and (ui_root / "app.js").is_file():
-                self._send_bytes((ui_root / "app.js").read_bytes(), "application/javascript; charset=utf-8")
-                return
 
             if req_path == "/api/status":
                 with RUN_STATE_LOCK:
