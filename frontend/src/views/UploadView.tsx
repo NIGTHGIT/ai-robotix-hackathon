@@ -279,14 +279,54 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
   const showProgress = prog.total > 0;
   const pct = prog.total ? Math.round((prog.done / prog.total) * 100) : 0;
 
+  const isEn = typeof document !== "undefined" && document.documentElement.lang === "en";
+  const howCards = isEn
+    ? [
+        {
+          title: "1. Provenance indexing",
+          body: "Reads paper.pdf (with OCR fallback), CSV/Excel/RDA tables, supplements, and code, preserving exact page, section, and line.",
+        },
+        {
+          title: "2. Grounded verification",
+          body: "Cross-checks data tables and sandboxed code, scores each main claim, and verifies every citation literally against the source.",
+        },
+        {
+          title: "3. 7-section dossier",
+          body: "Produces a structured peer-review report, separates real issues from missing info, and summarizes contradictions across papers.",
+        },
+      ]
+    : [
+        {
+          title: "1. Lectura e indexado exacto",
+          body: "Lee cada paper.pdf (con OCR si es escaneado), tablas CSV/Excel/RDA, suplementos y código, guardando página, sección y línea.",
+        },
+        {
+          title: "2. Verificación sin alucinaciones",
+          body: "Contrasta tablas y código en sandbox, evalúa cada afirmación y comprueba que toda cita aparezca literalmente en la fuente.",
+        },
+        {
+          title: "3. Dossier de 7 secciones",
+          body: "Genera un informe editorial trazable, separa errores reales de datos faltantes y resume contradicciones entre artículos.",
+        },
+      ];
+
   return (
     <div className="space-y-5">
-      <section className="max-w-2xl">
+      <section className="max-w-3xl">
         <div className="flex items-center gap-2 text-[11px] font-semibold tracking-[0.18em] text-primary uppercase">
           <span className="inline-block size-1.5 rounded-full bg-primary" aria-hidden="true" /> AI Robotix Hackathon
         </div>
         <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">{t("hero_title")}</h1>
         <p className="mt-2 text-sm text-muted-foreground">{t("hero_sub")}</p>
+      </section>
+
+      <section className="grid gap-3 md:grid-cols-3" aria-label={isEn ? "How it works" : "Cómo funciona"}>
+        {howCards.map((item) => (
+          <div key={item.title} className="rounded-xl border bg-card p-4">
+            <h2 className="text-sm font-bold text-foreground">{item.title}</h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{item.body}</p>
+          </div>
+        ))}
       </section>
 
       <PhaseSteps t={t} hasScan={Boolean(scan)} busy={busy} canAudit={validCount > 0 && !busy} />
