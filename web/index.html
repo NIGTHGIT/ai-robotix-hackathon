@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AI Robotix Hackathon — Evidence Review Dashboard</title>
+  <title>PaperAudit — AI Robotix Hackathon</title>
   <style>
     :root {
       --bg: #0b1020;
@@ -38,11 +38,71 @@
     }
     header h1 { margin: 0; font-size: 1.25rem; letter-spacing: 0.2px; }
     header .sub { color: var(--muted); font-size: 0.85rem; }
+    .sub { color: var(--muted); font-size: 0.84rem; }
+    .runner-bar {
+      margin: 18px 28px 0;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .runner-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      align-items: end;
+      margin-top: 10px;
+    }
+    .field label {
+      display: block;
+      font-size: 0.76rem;
+      color: var(--muted);
+      margin-bottom: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .field input[type="text"], .field select, .field input[type="file"] {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      font-size: 0.84rem;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-top: 12px;
+    }
+    .btn {
+      padding: 9px 15px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.85rem;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:disabled, .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .status-msg { font-size: 0.85rem; color: #93c5fd; }
     .kpis {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
       gap: 12px;
-      padding: 18px 28px 0;
+      padding: 16px 28px 0;
     }
     .kpi {
       background: var(--panel);
@@ -51,13 +111,13 @@
       padding: 14px 16px;
     }
     .kpi .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
-    .kpi .val { font-size: 1.45rem; font-weight: 700; margin-top: 4px; }
+    .kpi .val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
     .layout {
       display: grid;
       grid-template-columns: 300px 1fr 380px;
       gap: 16px;
       padding: 18px 28px 28px;
-      min-height: calc(100vh - 170px);
+      min-height: calc(100vh - 240px);
     }
     @media (max-width: 1180px) {
       .layout { grid-template-columns: 1fr; }
@@ -136,7 +196,6 @@
     }
     ul { margin: 6px 0 0 18px; padding: 0; }
     li { margin-bottom: 4px; font-size: 0.88rem; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
     .tab-btn {
       background: var(--panel-2);
       border: 1px solid var(--border);
@@ -152,11 +211,61 @@
 <body>
   <header>
     <div>
-      <h1>AI Robotix Hackathon — Scientific Paper Review Dashboard</h1>
-      <div class="sub">Trazabilidad verificada por chunk, inspección de datos y resumen de colección</div>
+      <h1>PaperAudit — AI Robotix Hackathon</h1>
+      <div class="sub">Sube un paper con sus datos/código, ejecuta la auditoría e inspecciona cada cita verificada</div>
     </div>
     <div id="run-badge" class="badge b-supported">Cargando...</div>
   </header>
+
+  <section class="runner-bar">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <strong style="color:#c7d7ff;">Cargar Paper y Ejecutar Auditoría</strong>
+      <span id="uploaded-list" class="sub">Papers subidos: ninguno</span>
+    </div>
+
+    <div class="runner-grid">
+      <div class="field">
+        <label>ID del Paper</label>
+        <input type="text" id="paper-id" placeholder="ej: mi_paper_2026" value="custom_paper_01" />
+      </div>
+      <div class="field">
+        <label>Paper Principal (.pdf)</label>
+        <input type="file" id="paper-pdf" accept=".pdf" />
+      </div>
+      <div class="field">
+        <label>Suplementos / Correction (.pdf)</label>
+        <input type="file" id="supplements-files" accept=".pdf" multiple />
+      </div>
+      <div class="field">
+        <label>Datos (.csv, .xlsx, .xls)</label>
+        <input type="file" id="data-files" accept=".csv,.xlsx,.xls" multiple />
+      </div>
+      <div class="field">
+        <label>Código (.py, .R, .sh)</label>
+        <input type="file" id="code-files" accept=".py,.r,.R,.sh" multiple />
+      </div>
+    </div>
+
+    <div class="actions">
+      <button class="btn" id="btn-upload" onclick="uploadPaper()">1. Subir Paper</button>
+
+      <div style="display:flex;align-items:center;gap:8px;margin-left:8px;">
+        <label class="sub" for="run-source">Colección a auditar:</label>
+        <select id="run-source" style="padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);">
+          <option value="uploads">Papers Subidos (uploads/)</option>
+          <option value="data">Colección de Prueba (data/ - 5 papers)</option>
+        </select>
+      </div>
+
+      <label class="sub" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input type="checkbox" id="dry-run-toggle" />
+        Modo offline (--dry-run)
+      </label>
+
+      <button class="btn btn-primary" id="btn-run" onclick="runAudit()">2. Iniciar Auditoría</button>
+      <span id="status-msg" class="status-msg"></span>
+    </div>
+  </section>
 
   <section class="kpis" id="kpis"></section>
 
@@ -170,7 +279,7 @@
     </aside>
 
     <section class="card" id="main-panel">
-      <div id="dossier-view">Selecciona un paper para ver su Review Dossier.</div>
+      <div id="dossier-view">Sube un paper o selecciona uno para ver su Review Dossier.</div>
     </section>
 
     <aside class="card">
@@ -197,12 +306,70 @@
       return (s || "").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
     }
 
-    async function loadDashboard() {
+    async function uploadPaper() {
+      const status = document.getElementById("status-msg");
+      const btn = document.getElementById("btn-upload");
+      const paperId = document.getElementById("paper-id").value.trim() || "custom_paper_01";
+      const form = new FormData();
+      form.append("paper_id", paperId);
+
+      const mainPdf = document.getElementById("paper-pdf").files[0];
+      if (mainPdf) form.append("paper_pdf", mainPdf);
+      for (const f of document.getElementById("supplements-files").files) form.append("supplements", f);
+      for (const f of document.getElementById("data-files").files) form.append("data_files", f);
+      for (const f of document.getElementById("code-files").files) form.append("code_files", f);
+
+      btn.disabled = true;
+      status.textContent = "Subiendo archivos...";
+      try {
+        const res = await fetch("/api/upload", { method: "POST", body: form });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || "Error al subir");
+        status.textContent = `Subido '${json.paper_id}': ${json.saved_files.join(", ")}`;
+        document.getElementById("run-source").value = "uploads";
+        await loadDashboard(false);
+      } catch (err) {
+        status.textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function runAudit() {
+      const status = document.getElementById("status-msg");
+      const btn = document.getElementById("btn-run");
+      const source = document.getElementById("run-source").value;
+      const dryRun = document.getElementById("dry-run-toggle").checked;
+
+      btn.disabled = true;
+      status.textContent = `Ejecutando PaperAudit sobre '${source}/'... esto puede tardar 10-35s.`;
+      try {
+        const res = await fetch("/api/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source, dry_run: dryRun, use_cache: false }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || "Error en ejecución");
+        CHUNKS_CACHE = {};
+        status.textContent = `Auditoría completada en ${json.metrics.elapsed_seconds}s (${json.metrics.papers_count} papers, costo $${json.metrics.cost_usd}).`;
+        await loadDashboard(true);
+      } catch (err) {
+        status.textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function loadDashboard(selectFirst = true) {
       const res = await fetch("/api/dashboard");
       DATA = await res.json();
+      const ups = DATA.uploaded_papers || [];
+      document.getElementById("uploaded-list").textContent =
+        ups.length ? `Papers subidos (${ups.length}): ${ups.join(", ")}` : "Papers subidos: ninguno (puedes usar la colección de prueba)";
       renderKPIs();
       renderPaperList();
-      if (DATA.papers && DATA.papers.length > 0) {
+      if (selectFirst && DATA.papers && DATA.papers.length > 0) {
         selectPaper(DATA.papers[0].paper_id);
       }
     }
@@ -217,18 +384,18 @@
       });
       const rate = totalCit ? ((verCit / totalCit) * 100).toFixed(1) + "%" : "100%";
 
-      document.getElementById("run-badge").textContent = m.mode || "offline";
+      document.getElementById("run-badge").textContent = m.mode || (DATA.has_api_key ? "Gemini listo" : "Modo offline");
       document.getElementById("kpis").innerHTML = `
         <div class="kpi"><div class="label">Papers Revisados</div><div class="val">${m.papers_count ?? DATA.papers.length}</div></div>
         <div class="kpi"><div class="label">Tiempo Total</div><div class="val">${m.elapsed_seconds ?? "-"}s</div></div>
         <div class="kpi"><div class="label">Citas Verificadas</div><div class="val">${verCit} / ${totalCit} (${rate})</div></div>
-        <div class="kpi"><div class="label">Modo / Modelo</div><div class="val" style="font-size:1.05rem;">${escapeHtml(m.mode || "-")}</div></div>
+        <div class="kpi"><div class="label">Tokens / Costo</div><div class="val" style="font-size:1rem;">${(m.input_tokens ?? 0) + (m.output_tokens ?? 0)} tok · $${m.cost_usd ?? 0}</div></div>
       `;
     }
 
     function renderPaperList() {
       const stats = (DATA.metrics && DATA.metrics.grounding_stats) || {};
-      const html = DATA.papers.map(p => {
+      const html = (DATA.papers || []).map(p => {
         const s = stats[p.paper_id] || {};
         const gRate = s.total_citations ? Math.round((s.verified_citations / s.total_citations) * 100) + "%" : "N/A";
         const active = ACTIVE_PAPER === p.paper_id ? "active" : "";
@@ -242,7 +409,7 @@
           </div>
         `;
       }).join("");
-      document.getElementById("paper-list").innerHTML = html;
+      document.getElementById("paper-list").innerHTML = html || '<div class="sub">Sin resultados aún.</div>';
     }
 
     async function selectPaper(paperId) {
@@ -292,12 +459,12 @@
         </div>
 
         <div class="section-block">
-          <h2>Evidence Check (Haz clic en una cita para ver el origen)</h2>
+          <h2>Verificación de Evidencias (Haz clic en una cita para ver el origen)</h2>
           ${claimsHtml}
         </div>
 
         <div class="section-block">
-          <h2>Data & Code Check</h2>
+          <h2>Verificación de Datos y Código</h2>
           <div><b>Verificado:</b></div>
           <ul>${(dc.verified || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
           <div style="margin-top:8px;"><b>Fallido:</b></div>
@@ -307,10 +474,10 @@
         </div>
 
         <div class="section-block">
-          <h2>Reporting Gaps & Questions</h2>
-          <div><b>Problemas documentados:</b></div>
+          <h2>Problemas de Documentación y Preguntas</h2>
+          <div><b>Problema encontrado:</b></div>
           <ul>${(rg.documented_problems || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
-          <div style="margin-top:8px;"><b>Información faltante:</b></div>
+          <div style="margin-top:8px;"><b>Información que falta:</b></div>
           <ul>${(rg.missing_information || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguna</li>"}</ul>
           <div style="margin-top:8px;"><b>Preguntas para los autores:</b></div>
           <ul>${(paper.questions_for_authors || []).map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>
@@ -347,22 +514,21 @@
         <h2>Collection Summary: ${escapeHtml(cs.collection_name || "Collection")}</h2>
         <p>${escapeHtml(cs.overall_notes || "")}</p>
         <div class="section-block">
-          <h2>Conflicting Findings / Documented Issues</h2>
+          <h2>Resultados Contradictorios</h2>
           <ul>${(cs.conflicting_findings || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
         </div>
         <div class="section-block">
-          <h2>Studies Sharing Data or Domain</h2>
+          <h2>Datos Compartidos</h2>
           <ul>${(cs.shared_data_studies || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguno</li>"}</ul>
         </div>
         <div class="section-block">
-          <h2>Further Evidence Needed</h2>
+          <h2>Evidencia Adicional Necesaria</h2>
           <ul>${(cs.further_evidence_needed || []).map(x => `<li>${escapeHtml(x)}</li>`).join("") || "<li>Ninguna</li>"}</ul>
         </div>
       `;
     }
 
-    loadDashboard();
+    loadDashboard(true);
   </script>
 </body>
 </html>
-
