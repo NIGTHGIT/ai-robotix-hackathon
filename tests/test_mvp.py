@@ -370,5 +370,72 @@ def test_subclaim_grounding_and_excel_quantitative_checks(tmp_path: Path) -> Non
     verified, stats = verify_dossier_grounding(dossier, chunks)
     assert verified.evidence_check[0].subclaims[0].verdict == "Supported"
     assert verified.evidence_check[0].subclaims[1].verdict == "Cannot be assessed"
+    assert verified.evidence_check[0].verdict == "Partially supported"
     assert stats["verified_citations"] == 2.0
+
+
+def test_global_collection_synthesis_sections_and_all_verdicts() -> None:
+    from indexer import _detect_section
+    from models import Citation, ClaimCheck, DataCodeCheck, ReportingGaps, ReviewDossier
+    from reviewer import build_collection_summary
+
+    assert _detect_section("2. Experimental Setup\nWe trained on ImageNet.", "Front Matter") == "Experimental Setup"
+    assert _detect_section("Statistical Analysis\nLogistic regression was used.", "Front Matter") == "Statistical Analysis"
+
+    d1 = ReviewDossier(
+        paper_id="ML_Paper_A",
+        summary="Evaluates logistic regression and cross-validation on ImageNet and UK Biobank.",
+        main_claims=["Model reaches 91.2% accuracy on ImageNet benchmark."],
+        evidence_check=[
+            ClaimCheck(
+                claim_id="C1",
+                claim_number=1,
+                claim_text="Model reaches 91.2% accuracy on ImageNet validation benchmark.",
+                verdict="Supported",
+                rationale="Verified on ImageNet.",
+                citations=[Citation(chunk_id="a::c1", source_file="paper.pdf", location="p.2", evidence_quote="91.2%", verified=True)],
+            ),
+            ClaimCheck(
+                claim_id="C2",
+                claim_number=2,
+                claim_text="Unreported ablation claim.",
+                verdict="Not supported",
+                rationale="Contradicted by Table 2.",
+                citations=[Citation(chunk_id="a::c2", source_file="paper.pdf", location="p.4", evidence_quote="Table 2", verified=True)],
+            ),
+        ],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(missing_information=["Training hyperparameters omitted."]),
+        questions_for_authors=["Share hyperparameters?"],
+        recommendation="Minor revision",
+        confidence="High",
+        recommendation_rationale="Solid.",
+    )
+    d2 = ReviewDossier(
+        paper_id="Bio_Paper_B",
+        summary="Re-evaluates logistic regression and cross-validation on ImageNet and UK Biobank.",
+        main_claims=["Model reaches 78.4% accuracy on ImageNet benchmark."],
+        evidence_check=[
+            ClaimCheck(
+                claim_id="C1",
+                claim_number=1,
+                claim_text="Model reaches 78.4% accuracy on ImageNet validation benchmark.",
+                verdict="Partially supported",
+                rationale="Depends on split.",
+                citations=[Citation(chunk_id="b::c1", source_file="paper.pdf", location="p.3", evidence_quote="78.4%", verified=True)],
+            ),
+        ],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(missing_information=["Code not provided."]),
+        questions_for_authors=["Share code?"],
+        recommendation="Major revision",
+        confidence="Medium",
+        recommendation_rationale="Needs code.",
+    )
+
+    cs = build_collection_summary("multi_domain", [d1, d2])
+    assert any("91.2%" in x and "78.4%" in x for x in cs.conflicting_findings)
+    assert any("ImageNet" in x for x in cs.shared_data_studies)
+    assert any("logistic regression" in x for x in cs.shared_data_studies)
+    assert len(cs.further_evidence_needed) == 2
 

@@ -14,9 +14,12 @@ import xlrd
 from models import EvidenceChunk
 
 SECTION_RE = re.compile(
-    r"^(?:\d+\.?\s+)?"
-    r"(abstract|introduction|background|methods|materials and methods|"
-    r"results|discussion|conclusions?|references|acknowledg(?:e)?ments|"
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?"
+    r"(abstract|summary|introduction|background|related work|literature review|"
+    r"methods|materials and methods|patients and methods|methodology|"
+    r"experimental setup|experiments|statistical analysis|results|findings|"
+    r"discussion|limitations|conclusions?|references(?: and notes)?|"
+    r"acknowledg(?:e)?ments|data availability|code availability|"
     r"author correction|correction|supplementary)\b",
     re.IGNORECASE,
 )

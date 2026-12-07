@@ -220,11 +220,11 @@ def _generic_pdf_checks(pages: list[str], rel: str) -> list[str]:
                 f"FAIL: {rel} observed range ({o_lo:g}–{o_hi:g}) falls outside theoretical range ({t_lo:g}–{t_hi:g})."
             )
 
-    # Distinct cohort sample sizes across pages (e.g. 2434 in Figure 1 vs 2377 in main analyses)
+    # Distinct cohort sample sizes across pages (flag for analytical-population investigation, not as automatic error)
     ns = sorted({int(m.group(1)) for m in COHORT_N_RE.finditer(joined)})
     if len(ns) >= 2:
         findings.append(
-            f"PROBLEM: {rel} reports multiple distinct sample sizes across text/figures: {ns[:5]}."
+            f"CHECK: {rel} reports multiple sample sizes across text/figures: {ns[:6]} (verify whether distinct analytical sub-cohorts or discrepancy)."
         )
 
     return findings
@@ -459,6 +459,21 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                                 else:
                                     report["generic_checks"].append(
                                         f"FAIL: {rel} [{s_name}] found {mismatches} subtotal/proportion mismatches across {checked_groups} groups."
+                                    )
+
+                        # E. Confusion matrix / probability matrix column simplex check (columns sum ~ 1.0)
+                        if len(data_rows) >= 3 and len(header_row) >= 4:
+                            num_cols: list[list[float]] = []
+                            for ci in range(len(header_row)):
+                                col_vals = [_try_float(r[ci]) for r in data_rows if ci < len(r)]
+                                floats = [v for v in col_vals if v is not None and 0.0 <= v <= 1.0]
+                                if len(floats) >= 3 and len(floats) >= len(data_rows) // 2:
+                                    num_cols.append(floats)
+                            if len(num_cols) >= 3:
+                                simplex_ok = sum(1 for col in num_cols if abs(sum(col) - 1.0) <= 0.02)
+                                if simplex_ok > 0:
+                                    report["generic_checks"].append(
+                                        f"PASS: {rel} [{s_name}] probability/confusion matrix has {simplex_ok}/{len(num_cols)} columns summing to 1.00 (±0.02)."
                                     )
                 wb.close()
             except Exception as exc:

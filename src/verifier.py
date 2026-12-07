@@ -10,8 +10,9 @@ WHITESPACE_RE = re.compile(r"\s+")
 
 
 def _normalize(text: str) -> str:
-    """Normalize whitespace and soft PDF hyphenation for quote matching."""
+    """Normalize whitespace, unicode dashes, and soft PDF hyphenation for quote matching."""
     text = text.replace("-\n", "").replace("\u00ad", "")
+    text = text.replace("–", "-").replace("—", "-").replace("−", "-")
     return WHITESPACE_RE.sub(" ", text).strip().lower()
 
 
@@ -89,6 +90,15 @@ def verify_dossier_grounding(
             check.rationale = (
                 f"{check.rationale} [Downgraded: no verified citation passed grounding check.]"
             )
+        elif check.subclaims:
+            sub_verdicts = {s.verdict for s in check.subclaims}
+            if sub_verdicts == {"Cannot be assessed"}:
+                check.verdict = "Cannot be assessed"
+            elif check.verdict == "Supported" and sub_verdicts != {"Supported"}:
+                check.verdict = "Partially supported"
+                check.rationale = (
+                    f"{check.rationale} [Adjusted: not all decomposed sub-claims are fully supported ({sorted(sub_verdicts)}).]"
+                )
         check.citations = valid_cits
         updated_checks.append(check)
 

@@ -131,11 +131,11 @@ def _extract_retry_after(exc: Exception) -> float | None:
 
 def _select_context_chunks(
     chunks: list[EvidenceChunk],
-    max_chunks: int = 24,
-    max_chars: int = 36000,
+    max_chunks: int = 28,
+    max_chars: int = 42000,
 ) -> tuple[list[EvidenceChunk], dict[str, object]]:
-    """Select high-signal chunks within a token-safe character budget, prioritizing summaries/headers over large dumps."""
-    corrections = [c for c in chunks if "correction" in c.source_file.lower()]
+    """Balance context across corrections, tabular/code summaries, early PDF pages, and BM25 Results/Methods chunks."""
+    corrections = [c for c in chunks if "correction" in c.source_file.lower()][:3]
     non_pdf_all = [c for c in chunks if c.source_type != "pdf"]
     non_pdf_priority = sorted(
         non_pdf_all,
@@ -143,8 +143,8 @@ def _select_context_chunks(
             0 if ("readme" in c.source_file.lower() or "summary" in c.section.lower() or "overview" in c.section.lower()) else 1,
             c.line_start or 0,
         ),
-    )[:10]
-    pdf_early = [c for c in chunks if c.source_type == "pdf" and (c.page or 0) <= 3]
+    )[:8]
+    pdf_early = [c for c in chunks if c.source_type == "pdf" and (c.page or 0) <= 3][:6]
     pdf_rest = [c for c in chunks if c.source_type == "pdf" and (c.page or 0) > 3]
 
     if pdf_rest:
@@ -688,24 +688,39 @@ def build_collection_summary(
     collection_name: str,
     dossiers: list[ReviewDossier],
 ) -> CollectionSummary:
-    """Find only textually comparable claims and explicit shared cohort/accession identifiers."""
-    import re
-    stop = {"with", "from", "that", "this", "were", "have", "been", "into", "among", "than", "study", "patients", "using", "after", "before"}
+    """Cross-paper synthesis: contradictions, shared datasets/cohorts, shared methods, and evidence gaps."""
+    stop = {"with", "from", "that", "this", "were", "have", "been", "into", "among", "than", "study", "patients", "using", "after", "before", "across"}
+    method_terms = (
+        "logistic regression", "random forest", "cox proportional", "kaplan-meier",
+        "chi-square", "fisher", "cross-validation", "single-nucleus rna", "rnaseq",
+        "transformer", "neural network", "bootstrap", "meta-analysis", "gwas",
+    )
     claims = []
     entity_mentions: dict[str, list[tuple[str, str]]] = {}
+    method_mentions: dict[str, list[str]] = {}
     further = []
+
     for dossier in dossiers:
+        doc_corpus_parts = [dossier.summary, *dossier.main_claims]
         for check in dossier.evidence_check:
             terms = set(re.findall(r"[a-z]{4,}", check.claim_text.lower())) - stop
             values = set(re.findall(r"(?<!\w)\d+(?:\.\d+)?", check.claim_text))
             claims.append((dossier, check, terms, values))
             sources = check.citations or []
             corpus = " ".join([check.claim_text, check.rationale, *(c.evidence_quote for c in sources)])
-            ids = set(re.findall(r"\b(?:GSE\d+|PRJNA\d+|phs\d+|10\.\d{4,9}/[^\s,)]+)\b", corpus, re.I))
-            ids.update(x for x in ("Framingham Offspring Study", "ARIC Study", "UK Biobank", "Nurses' Health Study") if x.lower() in corpus.lower())
+            doc_corpus_parts.append(corpus)
+            ids = set(re.findall(r"\b(?:GSE\d+|PRJNA\d+|phs\d+|NCT\d+|10\.\d{4,9}/[^\s,)]+|TCGA|MIMIC(?:-III|-IV)?|UK Biobank|ImageNet|CIFAR-\d+)\b", corpus, re.I))
+            for m in re.finditer(r"\b([A-Z][A-Za-z0-9'-]+(?:\s+[A-Z][A-Za-z0-9'-]+){0,2}\s+(?:Study|Cohort|Dataset|Database|Biobank|Consortium))\b", corpus):
+                ids.add(m.group(1))
             for entity in ids:
                 source = sources[0].source_file if sources else "report text"
                 entity_mentions.setdefault(entity, []).append((dossier.paper_id, source))
+
+        full_doc_text = " ".join(doc_corpus_parts).lower()
+        for mt in method_terms:
+            if mt in full_doc_text:
+                method_mentions.setdefault(mt, []).append(dossier.paper_id)
+
         for gap in dossier.reporting_gaps.missing_information[:3]:
             further.append(f"{dossier.paper_id}: {gap} (report: outputs/{dossier.paper_id}/report.md)")
 
@@ -715,17 +730,24 @@ def build_collection_summary(
             if paper_a.paper_id == paper_b.paper_id or not values_a or not values_b:
                 continue
             similarity = len(terms_a & terms_b) / max(1, len(terms_a | terms_b))
-            if similarity >= 0.6 and values_a != values_b:
+            if similarity >= 0.55 and values_a != values_b:
                 src_a = ", ".join(c.chunk_id for c in claim_a.citations) or "no verified citation"
                 src_b = ", ".join(c.chunk_id for c in claim_b.citations) or "no verified citation"
-                conflicts.append(f"Possible numeric disagreement ({similarity:.0%} text overlap): {paper_a.paper_id} claim {claim_a.claim_number} ({claim_a.claim_text}; {src_a}) versus {paper_b.paper_id} claim {claim_b.claim_number} ({claim_b.claim_text}; {src_b}).")
+                conflicts.append(
+                    f"Possible numeric disagreement ({similarity:.0%} text overlap): {paper_a.paper_id} claim {claim_a.claim_number} ({claim_a.claim_text}; {src_a}) versus {paper_b.paper_id} claim {claim_b.claim_number} ({claim_b.claim_text}; {src_b})."
+                )
 
     shared = []
     for entity, mentions in sorted(entity_mentions.items()):
         papers = sorted(set(p for p, _ in mentions))
         if len(papers) > 1:
             evidence = "; ".join(f"{pid}: {source}" for pid, source in mentions)
-            shared.append(f"{entity} appears in multiple dossiers ({evidence}).")
+            shared.append(f"Shared dataset/cohort `{entity}` across {len(papers)} papers ({evidence}).")
+
+    for mt, pids in sorted(method_mentions.items()):
+        uniq = sorted(set(pids))
+        if len(uniq) > 1:
+            shared.append(f"Shared methodology `{mt}` used in: {', '.join(uniq)}.")
 
     return CollectionSummary(
         collection_name=collection_name,
@@ -733,7 +755,7 @@ def build_collection_summary(
         conflicting_findings=conflicts,
         shared_data_studies=shared,
         further_evidence_needed=further,
-        overall_notes=f"Reviewed {len(dossiers)} papers; collection comparisons require matching claim text and verified source citations.",
+        overall_notes=f"Reviewed {len(dossiers)} papers; cross-paper synthesis tracks numeric contradictions, shared cohorts/datasets, shared methodologies, and missing evidence.",
     )
 
 
