@@ -931,7 +931,11 @@ def make_handler(out_dir: Path):
                     )
 
                 dry_run = bool(payload.get("dry_run", False))
-                model_name = str(payload.get("model") or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"))
+                model_name = str(
+                    payload.get("model")
+                    or os.environ.get("PAPERAUDIT_MODEL")
+                    or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+                )
                 use_cache = bool(payload.get("use_cache", False))
                 run_async = bool(payload.get("async", False))
 
