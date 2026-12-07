@@ -31,7 +31,7 @@ LLM_DETERMINISTIC_CONFIG: dict[str, Any] = {
     "temperature": 0.0,
     "top_p": 1.0,
     "seed": 42,
-    "max_output_tokens": 6000,
+    "max_output_tokens": 16384,
 }
 
 _STOPWORDS = {

@@ -447,7 +447,7 @@ def _openai_chat_json(
                 "temperature": 0.0,
                 "top_p": 1.0,
                 "seed": 42,
-                "max_tokens": 6000,
+                "max_tokens": 16384,
                 "response_format": {"type": "json_object"},
                 "messages": messages,
             }
