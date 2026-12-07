@@ -11,14 +11,17 @@
 
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="#/inicio" aria-label="PaperAudit">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-          <polyline points="14 2 14 8 20 8"/>
-          <path d="m9 15 2 2 4-4"/>
-        </svg>
-        <span>PaperAudit</span>
-      </a>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button class="btn btn-sm no-print" id="sidebar-toggle" type="button" aria-label="Mostrar u ocultar historial" title="Historial">☰</button>
+        <a class="brand" href="#/inicio" aria-label="PaperAudit">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <path d="m9 15 2 2 4-4"/>
+          </svg>
+          <span>PaperAudit</span>
+        </a>
+      </div>
 
       <nav class="nav-links" aria-label="Navegación principal">
         <a class="nav-link" href="#/inicio" data-route="inicio" data-i18n="nav_home">Inicio</a>
@@ -35,12 +38,22 @@
     </div>
   </header>
 
-  <main class="container" id="app" tabindex="-1">
-    <div class="card">
-      <div class="skeleton" style="width:40%;"></div>
-      <div class="skeleton" style="margin-top:12px;"></div>
+  <div class="workspace-shell">
+    <aside class="history-sidebar no-print" id="history-sidebar" aria-label="Historial de auditorías">
+      <button class="btn btn-primary history-new-btn" id="btn-new-audit" type="button" data-i18n="new_audit">+ Nueva auditoría</button>
+      <div class="history-section-label" data-i18n="history_title">Historial</div>
+      <div class="history-list" id="history-list"></div>
+    </aside>
+
+    <div class="workspace-main">
+      <main class="container" id="app" tabindex="-1">
+        <div class="card">
+          <div class="skeleton" style="width:40%;"></div>
+          <div class="skeleton" style="margin-top:12px;"></div>
+        </div>
+      </main>
     </div>
-  </main>
+  </div>
 
   <div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
   <aside class="drawer" id="evidence-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
@@ -66,3 +79,4 @@
   <script src="/app.js"></script>
 </body>
 </html>
+

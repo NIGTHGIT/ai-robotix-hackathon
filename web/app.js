@@ -70,6 +70,10 @@
       expand_details: "Ver razonamiento y citas",
       collapse_details: "Ocultar detalles",
       toc_btn: "Índice del informe (7 secciones)",
+      new_audit: "+ Nueva auditoría",
+      history_title: "Historial",
+      auto_audit: "Auditar al instante tras subir",
+      empty_history: "Aún no hay auditorías guardadas.",
     },
     en: {
       nav_home: "Home",
@@ -138,13 +142,21 @@
       expand_details: "Show rationale & citations",
       collapse_details: "Hide details",
       toc_btn: "Report index (7 sections)",
+      new_audit: "+ New audit",
+      history_title: "History",
+      auto_audit: "Audit immediately after upload",
+      empty_history: "No saved audits yet.",
     },
   };
 
   const STATE = {
     lang: localStorage.getItem("pa_lang") || "es",
     theme: localStorage.getItem("pa_theme") || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
+    activeRunId: "current",
     dashboard: null,
+    dashboardCache: {},
+    history: [],
+    autoStart: true,
     chunksCache: {},
     statusTimer: null,
     scanResult: null,
@@ -222,20 +234,116 @@
     return idx > 20 ? s.slice(0, idx + 1) : s;
   }
 
-  async function fetchDashboard(force = false) {
-    if (!STATE.dashboard || force) {
-      const res = await fetch("/api/dashboard");
-      STATE.dashboard = await res.json();
+  function runQuery(runId = STATE.activeRunId) {
+    return runId && runId !== "current" ? `?run=${encodeURIComponent(runId)}` : "";
+  }
+
+  async function fetchDashboard(force = false, runId = STATE.activeRunId) {
+    if (!STATE.dashboardCache[runId] || force) {
+      const res = await fetch(`/api/dashboard${runQuery(runId)}`);
+      const payload = await res.json();
+      STATE.dashboardCache[runId] = payload;
     }
-    return STATE.dashboard;
+    if (runId === STATE.activeRunId) {
+      STATE.dashboard = STATE.dashboardCache[runId];
+    }
+    return STATE.dashboardCache[runId];
   }
 
   async function fetchFragments(paperId) {
-    if (!STATE.chunksCache[paperId]) {
-      const res = await fetch(`/api/chunks/${encodeURIComponent(paperId)}`);
-      STATE.chunksCache[paperId] = res.ok ? (await res.json()).chunks || {} : {};
+    const cacheKey = `${STATE.activeRunId}:${paperId}`;
+    if (!STATE.chunksCache[cacheKey]) {
+      const res = await fetch(`/api/chunks/${encodeURIComponent(paperId)}${runQuery()}`);
+      STATE.chunksCache[cacheKey] = res.ok ? (await res.json()).chunks || {} : {};
     }
-    return STATE.chunksCache[paperId];
+    return STATE.chunksCache[cacheKey];
+  }
+
+  function formatRelativeTime(ts) {
+    if (!ts) return "";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    if (diff < 60) return STATE.lang === "es" ? "ahora" : "now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+    return new Date(ts * 1000).toLocaleDateString();
+  }
+
+  function renderHistorySidebar() {
+    const box = document.getElementById("history-list");
+    if (!box) return;
+    if (!STATE.history.length) {
+      box.innerHTML = `<div style="font-size:0.78rem;color:var(--muted);padding:6px;">${esc(t("empty_history"))}</div>`;
+      return;
+    }
+    box.innerHTML = STATE.history.map((r, idx) => {
+      const isActive = STATE.activeRunId === r.run_id || (STATE.activeRunId === "current" && idx === 0);
+      const countLabel = `${r.papers_count || 0} ${r.papers_count === 1 ? "paper" : "papers"}`;
+      return `
+        <div class="history-item ${isActive ? "active" : ""}" data-run="${esc(r.run_id)}" role="button" tabindex="0">
+          <div style="min-width:0;flex:1;">
+            <div class="history-item-title">${esc(r.title || r.source || r.run_id)}</div>
+            <div class="history-item-meta">${esc(countLabel)} · ${esc(formatRelativeTime(r.created_at))} · $${r.cost_usd ?? 0}</div>
+          </div>
+          <button class="history-del" data-del-run="${esc(r.run_id)}" type="button" title="Eliminar" aria-label="Eliminar">&times;</button>
+        </div>
+      `;
+    }).join("");
+
+    box.querySelectorAll(".history-item").forEach((el) => {
+      const pick = () => selectRun(el.dataset.run);
+      el.onclick = (e) => { if (!e.target.closest(".history-del")) pick(); };
+      el.onkeydown = (e) => { if ((e.key === "Enter" || e.key === " ") && !e.target.closest(".history-del")) { e.preventDefault(); pick(); } };
+    });
+    box.querySelectorAll(".history-del").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const rid = btn.dataset.delRun;
+        await fetch("/api/history/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ run_id: rid }),
+        });
+        delete STATE.dashboardCache[rid];
+        if (STATE.activeRunId === rid) STATE.activeRunId = "current";
+        await fetchHistory(true);
+        route();
+      };
+    });
+  }
+
+  async function fetchHistory(force = false) {
+    if (!STATE.history.length || force) {
+      try {
+        const res = await fetch("/api/history");
+        if (res.ok) {
+          const j = await res.json();
+          STATE.history = j.runs || [];
+        }
+      } catch (_) {}
+    }
+    renderHistorySidebar();
+    // Prefetch top 3 runs in background for 0ms switching
+    STATE.history.slice(0, 3).forEach((r, i) => {
+      if (!STATE.dashboardCache[r.run_id]) {
+        setTimeout(() => { void fetchDashboard(false, r.run_id); }, 100 + i * 80);
+      }
+    });
+  }
+
+  async function selectRun(runId) {
+    STATE.activeRunId = runId;
+    STATE.claimFilter = "";
+    STATE.expandedClaims.clear();
+    renderHistorySidebar();
+    const dash = await fetchDashboard(false, runId);
+    const papers = dash.papers || [];
+    if (papers.length === 1) {
+      location.hash = `#/paper/${encodeURIComponent(papers[0].paper_id)}`;
+    } else if (location.hash === "#/inicio" || location.hash === "#/ejecucion") {
+      location.hash = "#/coleccion";
+    } else {
+      route();
+    }
   }
 
   function setActiveNav(key) {
@@ -331,7 +439,7 @@
           return fd;
         }, null, 1);
         STATE.uploadProgress.active = false;
-        await scanSession(sessId);
+        await scanSession(sessId, STATE.autoStart);
       } catch (e) {
         STATE.uploadProgress.active = false;
         updateUploadBar();
@@ -364,15 +472,42 @@
     }
     await Promise.all([worker(), worker(), worker()]);
     STATE.uploadProgress.active = false;
-    await scanSession(sessId);
+    await scanSession(sessId, STATE.autoStart);
   }
 
-  async function scanSession(sessId) {
+  async function startAuditRun(sessionId, excludeList = [], dryRun = null, useCache = false) {
+    const dash = await fetchDashboard();
+    const effectiveDry = dryRun === null ? !Boolean(dash.has_api_key) : Boolean(dryRun);
+    const res = await fetch("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId,
+        exclude_papers: excludeList,
+        dry_run: effectiveDry,
+        use_cache: Boolean(useCache),
+        async: true,
+      }),
+    });
+    const j = await res.json();
+    if (!res.ok) { showToast(j.error || "Error"); return false; }
+    STATE.activeRunId = "current";
+    delete STATE.dashboardCache.current;
+    STATE.chunksCache = {};
+    location.hash = "#/ejecucion";
+    return true;
+  }
+
+  async function scanSession(sessId, autoLaunch = false) {
     const res = await fetch(`/api/scan?session=${encodeURIComponent(sessId)}`);
     const json = await res.json();
     if (!res.ok) { showToast(json.error || "Error"); return; }
     STATE.scanResult = json;
     STATE.excludedPapers = new Set();
+    if (autoLaunch && (json.valid_papers || 0) > 0) {
+      await startAuditRun(sessId, []);
+      return;
+    }
     renderInicio();
   }
 
@@ -452,10 +587,13 @@
           <div style="font-weight:600;">${esc(t("drop_hint"))}</div>
           <div style="font-size:0.8rem;color:var(--muted);margin-top:4px;">paper.pdf · data/*.csv|xlsx|rda · supplements/*.pdf · code/*.py</div>
           <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:14px;">
-            <button class="btn btn-primary" id="btn-sample" type="button">${esc(t("sample_btn"))}</button>
-            <button class="btn" id="btn-folder" type="button">${esc(t("pick_folder"))}</button>
+            <button class="btn btn-primary" id="btn-folder" type="button">${esc(t("pick_folder"))}</button>
             <button class="btn" id="btn-zip" type="button">${esc(t("pick_zip"))}</button>
+            <button class="btn" id="btn-sample" type="button">${esc(t("sample_btn"))}</button>
           </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;margin-top:12px;font-size:0.8rem;color:var(--muted);cursor:pointer;">
+            <input type="checkbox" id="in-autostart" ${STATE.autoStart ? "checked" : ""} /> ${esc(t("auto_audit"))}
+          </label>
           <input type="file" id="in-folder" webkitdirectory directory multiple hidden />
           <input type="file" id="in-zip" accept=".zip" hidden />
         </div>
@@ -474,7 +612,8 @@
     const dz = document.getElementById("dz");
     const inF = document.getElementById("in-folder");
     const inZ = document.getElementById("in-zip");
-    document.getElementById("btn-sample").onclick = () => scanSession("sample");
+    document.getElementById("btn-sample").onclick = () => scanSession("sample", false);
+    document.getElementById("in-autostart").onchange = (e) => { STATE.autoStart = e.target.checked; };
     document.getElementById("btn-folder").onclick = () => inF.click();
     document.getElementById("btn-zip").onclick = () => inZ.click();
     inF.onchange = () => handleUpload(Array.from(inF.files || []).map((f) => ({ file: f, relativePath: f.webkitRelativePath || f.name })));
@@ -490,23 +629,12 @@
     });
     const runBtn = document.getElementById("btn-run-audit");
     if (runBtn) {
-      runBtn.onclick = async () => {
-        const res = await fetch("/api/run", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            session_id: scan.session,
-            exclude_papers: Array.from(STATE.excludedPapers),
-            dry_run: Boolean(document.getElementById("in-dry")?.checked),
-            use_cache: Boolean(document.getElementById("in-cache")?.checked),
-            async: true,
-          }),
-        });
-        const j = await res.json();
-        if (!res.ok) { showToast(j.error || "Error"); return; }
-        STATE.chunksCache = {};
-        location.hash = "#/ejecucion";
-      };
+      runBtn.onclick = () => startAuditRun(
+        scan.session,
+        Array.from(STATE.excludedPapers),
+        Boolean(document.getElementById("in-dry")?.checked),
+        Boolean(document.getElementById("in-cache")?.checked),
+      );
     }
   }
 
@@ -551,7 +679,14 @@
           }).join("")}
         </div>
       `;
-      if (!st.running) clearInterval(STATE.statusTimer);
+      if (!st.running) {
+        clearInterval(STATE.statusTimer);
+        if (st.last_run_id) {
+          STATE.activeRunId = st.last_run_id;
+          STATE.dashboardCache[st.last_run_id] = dash;
+        }
+        void fetchHistory(true);
+      }
     };
     await draw();
     STATE.statusTimer = setInterval(draw, 1000);
@@ -560,7 +695,7 @@
   // ---------------- 4. COLECCIÓN ----------------
   async function renderColeccion() {
     setActiveNav("coleccion");
-    const data = await fetchDashboard(true);
+    const data = await fetchDashboard(false);
     const papers = data.papers || [];
     const m = data.metrics || {};
     const stats = m.grounding_stats || {};
@@ -655,7 +790,7 @@
       return;
     }
 
-    await fetchFragments(paperId);
+    void fetchFragments(paperId);
     const allChecks = paper.evidence_check || [];
     const cnt = { supported: 0, partial: 0, not: 0, cannot: 0 };
     allChecks.forEach((c) => { cnt[statusKind(c.verdict)]++; });
@@ -676,8 +811,8 @@
             </div>
           </div>
           <div class="no-print" style="display:flex;gap:6px;flex-wrap:wrap;">
-            <a class="btn btn-sm" href="/api/export/${encodeURIComponent(paperId)}.md">${esc(t("download_md"))}</a>
-            <a class="btn btn-sm" href="/api/export/${encodeURIComponent(paperId)}.json">${esc(t("download_json"))}</a>
+            <a class="btn btn-sm" href="/api/export/${encodeURIComponent(paperId)}.md${esc(runQuery())}">${esc(t("download_md"))}</a>
+            <a class="btn btn-sm" href="/api/export/${encodeURIComponent(paperId)}.json${esc(runQuery())}">${esc(t("download_json"))}</a>
             <button class="btn btn-sm" id="btn-copy-link" type="button">${esc(t("copy_link"))}</button>
             <button class="btn btn-sm" id="btn-print" type="button">${esc(t("print_btn"))}</button>
           </div>
@@ -889,8 +1024,8 @@
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:16px;">
         <h1 class="editorial" style="margin:0;">${esc(t("nav_summary"))}</h1>
         <div style="display:flex;gap:8px;">
-          <a class="btn btn-sm" href="/api/export/collection.md">${esc(t("download_md"))}</a>
-          <a class="btn btn-sm" href="/api/export/collection.json">${esc(t("download_json"))}</a>
+          <a class="btn btn-sm" href="/api/export/collection.md${esc(runQuery())}">${esc(t("download_md"))}</a>
+          <a class="btn btn-sm" href="/api/export/collection.json${esc(runQuery())}">${esc(t("download_json"))}</a>
         </div>
       </div>
 
@@ -935,7 +1070,7 @@
   // ---------------- 8. MÉTRICAS ----------------
   async function renderMetricas() {
     setActiveNav("metricas");
-    const data = await fetchDashboard(true);
+    const data = await fetchDashboard(false);
     const m = data.metrics || {};
     const perPaper = m.per_paper_seconds || {};
     const stats = m.grounding_stats || {};
@@ -1031,8 +1166,18 @@
     }
   });
 
+  document.getElementById("sidebar-toggle").onclick = () => {
+    document.getElementById("history-sidebar")?.classList.toggle("collapsed");
+  };
+  document.getElementById("btn-new-audit").onclick = () => {
+    STATE.scanResult = null;
+    location.hash = "#/inicio";
+  };
+
   window.addEventListener("hashchange", route);
   applyTheme();
   applyI18n();
+  void fetchHistory();
   route();
 })();
+

@@ -14,6 +14,7 @@ import shutil
 import sys
 import threading
 import time
+import uuid
 import zipfile
 from email.parser import BytesParser
 from email.policy import default as email_default
@@ -55,6 +56,7 @@ RUN_STATE: dict[str, object] = {
     "started_at": None,
     "paper_statuses": {},
     "last_error": None,
+    "last_run_id": None,
 }
 
 
@@ -421,6 +423,103 @@ def _clear_output_papers(out_dir: Path) -> None:
             shutil.rmtree(item, ignore_errors=True)
 
 
+def _archive_run(out_dir: Path, source: str, mode: str) -> str | None:
+    """Snapshot completed audit outputs into out_dir/.history/<run_id>/ for instant history switching."""
+    paper_dirs = [
+        p for p in sorted(out_dir.iterdir())
+        if p.is_dir() and not p.name.startswith(".") and (p / "dossier.json").is_file()
+    ]
+    if not paper_dirs:
+        return None
+
+    run_id = f"{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    hist_root = out_dir / ".history"
+    hist_dir = hist_root / run_id
+    hist_dir.mkdir(parents=True, exist_ok=True)
+
+    for fname in ("run_metrics.json", "collection_summary.json"):
+        src = out_dir / fname
+        if src.is_file():
+            shutil.copy2(src, hist_dir / fname)
+
+    first_title = None
+    paper_ids: list[str] = []
+    for p in paper_dirs:
+        paper_ids.append(p.name)
+        dst_p = hist_dir / p.name
+        dst_p.mkdir(parents=True, exist_ok=True)
+        for artifact in ("dossier.json", "chunks.jsonl", "report.md", "report.json"):
+            src_a = p / artifact
+            if src_a.is_file():
+                shutil.copy2(src_a, dst_p / artifact)
+        if first_title is None:
+            dossier = _load_json(p / "dossier.json")
+            if isinstance(dossier, dict):
+                first_title = dossier.get("title") or p.name
+
+    metrics_path = out_dir / "run_metrics.json"
+    metrics = _load_json(metrics_path) if metrics_path.is_file() else {}
+    if not isinstance(metrics, dict):
+        metrics = {}
+
+    if len(paper_ids) == 1:
+        label = str(first_title or paper_ids[0])[:80]
+    else:
+        label = f"{source} ({len(paper_ids)} papers)" if source and source != "sample" else f"Colección ({len(paper_ids)} papers)"
+
+    meta = {
+        "run_id": run_id,
+        "created_at": time.time(),
+        "source": source,
+        "mode": mode,
+        "title": label,
+        "papers_count": len(paper_ids),
+        "paper_ids": paper_ids,
+        "elapsed_seconds": metrics.get("total_elapsed_seconds", 0),
+        "cost_usd": metrics.get("total_estimated_cost_usd", 0),
+    }
+    (hist_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return run_id
+
+
+def _ensure_current_in_history(out_dir: Path) -> None:
+    """If outputs exist on disk without a .history entry yet, snapshot them once."""
+    if not out_dir.is_dir():
+        return
+    hist_root = out_dir / ".history"
+    existing = list(hist_root.glob("*/meta.json")) if hist_root.is_dir() else []
+    if existing:
+        return
+    _archive_run(out_dir, source="sample", mode="saved")
+
+
+def _list_history_runs(out_dir: Path) -> list[dict]:
+    _ensure_current_in_history(out_dir)
+    hist_root = out_dir / ".history"
+    if not hist_root.is_dir():
+        return []
+    runs: list[dict] = []
+    for meta_file in hist_root.glob("*/meta.json"):
+        data = _load_json(meta_file)
+        if isinstance(data, dict) and data.get("run_id"):
+            runs.append(data)
+    runs.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
+    return runs
+
+
+def _resolve_run_dir(out_dir: Path, run_id: str | None) -> Path | None:
+    if not run_id or run_id == "current":
+        return out_dir
+    safe_id = _sanitize_segment(run_id, fallback="")
+    if not safe_id or safe_id != run_id:
+        return None
+    hist_root = (out_dir / ".history").resolve()
+    target = (hist_root / safe_id).resolve()
+    if not target.is_relative_to(hist_root) or not target.is_dir():
+        return None
+    return target
+
+
 def _prepare_filtered_collection(
     collection_root: Path,
     paper_dirs: list[Path],
@@ -500,12 +599,14 @@ def _run_background_audit(
             dry_run=dry_run,
             use_cache=use_cache,
         )
+        run_id = _archive_run(out_dir, source=source, mode="dry-run" if dry_run else f"gemini:{model_name}")
         with RUN_STATE_LOCK:
             RUN_STATE["completed_papers"] = len(paper_dirs)
             RUN_STATE["progress_pct"] = 100
             RUN_STATE["stage"] = "done"
             RUN_STATE["current_paper"] = None
             RUN_STATE["paper_statuses"] = {p.name: "done" for p in paper_dirs}
+            RUN_STATE["last_run_id"] = run_id
     except Exception as exc:
         with RUN_STATE_LOCK:
             RUN_STATE["stage"] = "error"
@@ -614,21 +715,32 @@ def make_handler(out_dir: Path):
                 self._send_json({"paper_id": paper_id, "title": title, "doi": doi})
                 return
 
+            if req_path == "/api/history":
+                self._send_json({"runs": _list_history_runs(out_dir)})
+                return
+
             if req_path == "/api/dashboard":
-                metrics_path = out_dir / "run_metrics.json"
-                summary_path = out_dir / "collection_summary.json"
+                req_run = (qs.get("run") or [""])[0].strip() or None
+                target_out = _resolve_run_dir(out_dir, req_run)
+                if target_out is None:
+                    self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+
+                metrics_path = target_out / "run_metrics.json"
+                summary_path = target_out / "collection_summary.json"
                 metrics = _load_json(metrics_path) if metrics_path.is_file() else {}
                 summary = _load_json(summary_path) if summary_path.is_file() else {}
 
                 papers = []
-                if out_dir.is_dir():
-                    for p_dir in sorted(out_dir.iterdir()):
+                if target_out.is_dir():
+                    for p_dir in sorted(target_out.iterdir()):
                         dossier_path = p_dir / "dossier.json"
                         if p_dir.is_dir() and not p_dir.name.startswith(".") and dossier_path.is_file():
                             papers.append(_load_json(dossier_path))
 
                 self._send_json(
                     {
+                        "run_id": req_run or "current",
                         "metrics": metrics,
                         "collection_summary": summary,
                         "papers": papers,
@@ -642,8 +754,13 @@ def make_handler(out_dir: Path):
                 if not paper_id or Path(paper_id).name != paper_id or paper_id in {".", ".."}:
                     self._send_json({"error": "Invalid paper id"}, status=HTTPStatus.BAD_REQUEST)
                     return
-                chunks_path = (out_dir / paper_id / "chunks.jsonl").resolve()
-                if not chunks_path.is_relative_to(out_dir.resolve()) or not chunks_path.is_file():
+                req_run = (qs.get("run") or [""])[0].strip() or None
+                target_out = _resolve_run_dir(out_dir, req_run)
+                if target_out is None:
+                    self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                chunks_path = (target_out / paper_id / "chunks.jsonl").resolve()
+                if not chunks_path.is_relative_to(target_out.resolve()) or not chunks_path.is_file():
                     self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
                     return
                 self._send_json({"paper_id": paper_id, "chunks": _load_chunks(chunks_path)})
@@ -675,9 +792,14 @@ def make_handler(out_dir: Path):
                 return
 
             if req_path.startswith("/api/export/"):
+                req_run = (qs.get("run") or [""])[0].strip() or None
+                target_out = _resolve_run_dir(out_dir, req_run)
+                if target_out is None:
+                    self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
+                    return
                 target_name = req_path[len("/api/export/") :].strip("/")
                 if target_name in ("collection.md", "collection.json"):
-                    src = out_dir / f"collection_summary.{target_name.split('.')[-1]}"
+                    src = target_out / f"collection_summary.{target_name.split('.')[-1]}"
                     if not src.is_file():
                         self._send_json({"error": "Export not found"}, status=HTTPStatus.NOT_FOUND)
                         return
@@ -692,7 +814,7 @@ def make_handler(out_dir: Path):
                 if "." in target_name:
                     paper_id, ext = target_name.rsplit(".", 1)
                     if ext in ("md", "json") and "/" not in paper_id and ".." not in paper_id:
-                        src = out_dir / paper_id / f"report.{ext}"
+                        src = target_out / paper_id / f"report.{ext}"
                         if not src.is_file():
                             self._send_json({"error": "Report not found"}, status=HTTPStatus.NOT_FOUND)
                             return
@@ -833,9 +955,24 @@ def make_handler(out_dir: Path):
                         dry_run=dry_run,
                         use_cache=use_cache,
                     )
-                    self._send_json({"ok": True, "metrics": meta})
+                    run_id = _archive_run(out_dir, source=source_label, mode="dry-run" if dry_run else f"gemini:{model_name}")
+                    self._send_json({"ok": True, "metrics": meta, "run_id": run_id})
                 except Exception as exc:
                     self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            if req_path == "/api/history/delete":
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except json.JSONDecodeError:
+                    payload = {}
+                run_id = str(payload.get("run_id") or "").strip()
+                target = _resolve_run_dir(out_dir, run_id)
+                if target is None or target == out_dir:
+                    self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                shutil.rmtree(target, ignore_errors=True)
+                self._send_json({"ok": True, "deleted": run_id})
                 return
 
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)

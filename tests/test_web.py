@@ -32,6 +32,7 @@ def web_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     paper_out.mkdir(parents=True)
     (paper_out / "report.md").write_text("# Report demo_paper\n", encoding="utf-8")
     (paper_out / "report.json").write_text(json.dumps({"paper_id": "demo_paper"}), encoding="utf-8")
+    (paper_out / "dossier.json").write_text(json.dumps({"paper_id": "demo_paper", "title": "Demo Paper"}), encoding="utf-8")
     (out_dir / "collection_summary.md").write_text("# Collection\n", encoding="utf-8")
     (out_dir / "collection_summary.json").write_text(json.dumps({"papers_reviewed": ["demo_paper"]}), encoding="utf-8")
 
@@ -201,3 +202,24 @@ def test_scan_warns_on_missing_paper_pdf_without_crashing(tmp_path: Path) -> Non
     assert len(res["papers"]) == 1
     assert res["papers"][0]["valid"] is False
     assert any("Sin paper.pdf" in w for w in res["papers"][0]["warnings"])
+
+
+def test_history_list_switch_and_delete(web_server: str) -> None:
+    hist_res = json.loads(_OPENER.open(f"{web_server}/api/history").read().decode("utf-8"))
+    runs = hist_res["runs"]
+    assert len(runs) >= 1
+    run_id = runs[0]["run_id"]
+
+    dash = json.loads(_OPENER.open(f"{web_server}/api/dashboard?run={run_id}").read().decode("utf-8"))
+    assert dash["run_id"] == run_id
+    assert len(dash["papers"]) >= 1
+
+    del_req = urllib.request.Request(
+        f"{web_server}/api/history/delete",
+        data=json.dumps({"run_id": run_id}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    del_res = json.loads(_OPENER.open(del_req).read().decode("utf-8"))
+    assert del_res["ok"] is True
+    assert del_res["deleted"] == run_id
