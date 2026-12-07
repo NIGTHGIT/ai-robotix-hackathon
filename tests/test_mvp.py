@@ -40,7 +40,7 @@ def test_verifier_drops_fabricated_citations_and_downgrades() -> None:
             ClaimCheck(
                 claim_number=1,
                 claim_text="Claim A",
-                verdict="Supported",
+                verdict="Verified",
                 rationale="Matches results.",
                 citations=[
                     Citation(
@@ -54,7 +54,7 @@ def test_verifier_drops_fabricated_citations_and_downgrades() -> None:
             ClaimCheck(
                 claim_number=2,
                 claim_text="Claim B",
-                verdict="Supported",
+                verdict="Verified",
                 rationale="Fabricated quote.",
                 citations=[
                     Citation(
@@ -75,7 +75,7 @@ def test_verifier_drops_fabricated_citations_and_downgrades() -> None:
     )
 
     verified, stats = verify_dossier_grounding(dossier, chunks_by_id)
-    assert verified.evidence_check[0].verdict == "Supported"
+    assert verified.evidence_check[0].verdict == "Verified"
     assert len(verified.evidence_check[0].citations) == 1
     assert verified.evidence_check[0].citations[0].verified is True
 
@@ -339,20 +339,20 @@ def test_subclaim_grounding_and_excel_quantitative_checks(tmp_path: Path) -> Non
                 claim_id="C1",
                 claim_number=1,
                 claim_text="Claim 1",
-                verdict="Supported",
+                verdict="Verified",
                 rationale="Supported.",
                 subclaims=[
                     SubClaimCheck(
                         subclaim_id="1a",
                         text="Subclaim supported",
-                        verdict="Supported",
+                        verdict="Verified",
                         rationale="Quoted",
                         citations=[Citation(chunk_id="c1", source_file="paper.pdf", location="p2", evidence_quote="achieved 100% accuracy")],
                     ),
                     SubClaimCheck(
                         subclaim_id="1b",
                         text="Subclaim ungrounded",
-                        verdict="Supported",
+                        verdict="Verified",
                         rationale="Invented",
                         citations=[Citation(chunk_id="c1", source_file="paper.pdf", location="p2", evidence_quote="never appears")],
                     ),
@@ -368,9 +368,9 @@ def test_subclaim_grounding_and_excel_quantitative_checks(tmp_path: Path) -> Non
         recommendation_rationale="Rationale.",
     )
     verified, stats = verify_dossier_grounding(dossier, chunks)
-    assert verified.evidence_check[0].subclaims[0].verdict == "Supported"
+    assert verified.evidence_check[0].subclaims[0].verdict == "Verified"
     assert verified.evidence_check[0].subclaims[1].verdict == "Cannot be assessed"
-    assert verified.evidence_check[0].verdict == "Partially supported"
+    assert verified.evidence_check[0].verdict == "Cannot be assessed"
     assert stats["verified_citations"] == 2.0
 
 
@@ -391,7 +391,7 @@ def test_global_collection_synthesis_sections_and_all_verdicts() -> None:
                 claim_id="C1",
                 claim_number=1,
                 claim_text="Model reaches 91.2% accuracy on ImageNet validation benchmark.",
-                verdict="Supported",
+                verdict="Verified",
                 rationale="Verified on ImageNet.",
                 citations=[Citation(chunk_id="a::c1", source_file="paper.pdf", location="p.2", evidence_quote="91.2%", verified=True)],
             ),
@@ -399,7 +399,7 @@ def test_global_collection_synthesis_sections_and_all_verdicts() -> None:
                 claim_id="C2",
                 claim_number=2,
                 claim_text="Unreported ablation claim.",
-                verdict="Not supported",
+                verdict="Contradicted",
                 rationale="Contradicted by Table 2.",
                 citations=[Citation(chunk_id="a::c2", source_file="paper.pdf", location="p.4", evidence_quote="Table 2", verified=True)],
             ),
@@ -420,7 +420,7 @@ def test_global_collection_synthesis_sections_and_all_verdicts() -> None:
                 claim_id="C1",
                 claim_number=1,
                 claim_text="Model reaches 78.4% accuracy on ImageNet validation benchmark.",
-                verdict="Partially supported",
+                verdict="Cannot be assessed",
                 rationale="Depends on split.",
                 citations=[Citation(chunk_id="b::c1", source_file="paper.pdf", location="p.3", evidence_quote="78.4%", verified=True)],
             ),
@@ -462,7 +462,7 @@ def test_irrelevant_quote_rejection_and_independent_benchmark() -> None:
             ClaimCheck(
                 claim_number=1,
                 claim_text="Treatment reduced cardiovascular mortality by 35%.",
-                verdict="Supported",
+                verdict="Verified",
                 rationale="Irrelevant citation test",
                 citations=[
                     Citation(
@@ -508,7 +508,7 @@ def test_enum_normalization_accepts_llm_variants() -> None:
     assert qc.status == "discrepancy"
 
     claim = ClaimCheck(claim_number=1, claim_text="C", verdict="PARTIALLY SUPPORTED", rationale="R")  # type: ignore[arg-type]
-    assert claim.verdict == "Partially supported"
+    assert claim.verdict == "Cannot be assessed"
 
     dossier = ReviewDossier(
         paper_id="p",

@@ -41,17 +41,15 @@ def _coerce_choice(
 
 
 _VERDICT_ALIASES: dict[str, str] = {
-    "partially_supported": "Partially supported",
-    "partially_support": "Partially supported",
-    "partly_supported": "Partially supported",
-    "partially": "Partially supported",
-    "partial": "Partially supported",
-    "mixed": "Partially supported",
-    "not_supported": "Not supported",
-    "not_support": "Not supported",
-    "unsupported": "Not supported",
-    "contradicted": "Not supported",
-    "refuted": "Not supported",
+    "verified": "Verified",
+    "supported": "Verified",
+    "support": "Verified",
+    "confirmed": "Verified",
+    "contradicted": "Contradicted",
+    "not_supported": "Contradicted",
+    "not_support": "Contradicted",
+    "unsupported": "Contradicted",
+    "refuted": "Contradicted",
     "cannot_be_assessed": "Cannot be assessed",
     "cannot_assess": "Cannot be assessed",
     "cannot_be_evaluated": "Cannot be assessed",
@@ -59,10 +57,12 @@ _VERDICT_ALIASES: dict[str, str] = {
     "unassessable": "Cannot be assessed",
     "not_enough_evidence": "Cannot be assessed",
     "insufficient_evidence": "Cannot be assessed",
-    "supported": "Supported",
-    "support": "Supported",
-    "verified": "Supported",
-    "confirmed": "Supported",
+    "partially_supported": "Cannot be assessed",
+    "partially_support": "Cannot be assessed",
+    "partly_supported": "Cannot be assessed",
+    "partially": "Cannot be assessed",
+    "partial": "Cannot be assessed",
+    "mixed": "Cannot be assessed",
 }
 
 _RECOMMENDATION_ALIASES: dict[str, str] = {
@@ -306,9 +306,8 @@ _RECOVERY_STATUS_ALIASES: dict[str, str] = {
 
 
 VerdictType = Literal[
-    "Supported",
-    "Partially supported",
-    "Not supported",
+    "Verified",
+    "Contradicted",
     "Cannot be assessed",
 ]
 
@@ -677,7 +676,7 @@ class EvidenceRecovery(BaseModel):
     @field_validator("verdict_before", "verdict_after", mode="before")
     @classmethod
     def _normalize_verdict(cls, value: object) -> object:
-        return _coerce_choice(value, _VERDICT_ALIASES, ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), default="Cannot be assessed")
+        return _coerce_choice(value, _VERDICT_ALIASES, ("Verified", "Contradicted", "Cannot be assessed"), default="Cannot be assessed")
 
 
 class ClaimRecoveryItem(BaseModel):
@@ -693,7 +692,7 @@ class ClaimRecoveryItem(BaseModel):
     @field_validator("verdict", mode="before")
     @classmethod
     def _normalize_verdict(cls, value: object) -> object:
-        return _coerce_choice(value, _VERDICT_ALIASES, ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), default="Cannot be assessed")
+        return _coerce_choice(value, _VERDICT_ALIASES, ("Verified", "Contradicted", "Cannot be assessed"), default="Cannot be assessed")
 
     @field_validator("outcome", mode="before")
     @classmethod
@@ -724,7 +723,7 @@ class SubClaimCheck(BaseModel):
     @field_validator("verdict", mode="before")
     @classmethod
     def _normalize_verdict(cls, value: object) -> object:
-        return _coerce_choice(value, _VERDICT_ALIASES, ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), default="Cannot be assessed")
+        return _coerce_choice(value, _VERDICT_ALIASES, ("Verified", "Contradicted", "Cannot be assessed"), default="Cannot be assessed")
 
 
 class ClaimCheck(BaseModel):
@@ -743,7 +742,7 @@ class ClaimCheck(BaseModel):
     @field_validator("verdict", mode="before")
     @classmethod
     def _normalize_verdict(cls, value: object) -> object:
-        return _coerce_choice(value, _VERDICT_ALIASES, ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), default="Cannot be assessed")
+        return _coerce_choice(value, _VERDICT_ALIASES, ("Verified", "Contradicted", "Cannot be assessed"), default="Cannot be assessed")
 
     @field_validator("recovery_status", mode="before")
     @classmethod

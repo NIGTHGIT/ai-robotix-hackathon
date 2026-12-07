@@ -9,7 +9,7 @@ type Tone = "supported" | "partial" | "not" | "cannot" | "major";
 export function statusKind(label: string): "supported" | "partial" | "not" | "cannot" {
   const s = (label || "").toLowerCase();
   if (s.includes("partially")) return "partial";
-  if (s.includes("not supported")) return "not";
+  if (s.includes("contradicted") || s.includes("not supported")) return "not";
   if (s.includes("cannot")) return "cannot";
   return "supported";
 }

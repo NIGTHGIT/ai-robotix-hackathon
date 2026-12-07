@@ -137,21 +137,21 @@ def run_independent_benchmark() -> dict[str, object]:
 
         # --- Positive reference checks across 5 disciplines ---
         pos_specs = [
-            ("01_Med_Biomarker_Cohort", "paper.pdf", 1, "We enrolled 320 patients and observed 81.2% sensitivity", "81.2% sensitivity (95% CI 76.5 to 85.4)", "Supported"),
-            ("01_Med_Biomarker_Cohort", "paper.pdf", 2, "Survival improved with HR=0.68 (95% CI 0.52 to 0.89).", "HR=0.68 (95% CI 0.52 to 0.89)", "Supported"),
-            ("02_CS_Vision_Latency", "paper.pdf", 2, "LiteViT achieved 78.4% top-1 accuracy at 14.2 ms latency.", "78.4% top-1 accuracy at 14.2 ms latency", "Supported"),
-            ("02_CS_Vision_Latency", "data/bench.csv", None, "LiteViT top-1 accuracy was 78.4% (392/500).", "litevit,392/500,78.4", "Supported"),
-            ("03_Agri_Nitrogen_Yield", "paper.pdf", 2, "High-nitrogen plots yielded 9.4 t/ha vs 6.2 t/ha control.", "yielded 9.4 t/ha compared to 6.2 t/ha", "Supported"),
-            ("04_SocSci_Education_Survey", "paper.pdf", 2, "Study hours correlated with GPA (r=0.41, p=0.002).", "Study hours correlated with GPA (r=0.41, p=0.002)", "Supported"),
-            ("05_Eng_Battery_Thermal", "paper.pdf", 1, "Cells retained 88.5% capacity after 1200 cycles.", "retained 88.5% capacity after 1200 charge cycles", "Supported"),
-            ("05_Eng_Battery_Thermal", "paper.pdf", 2, "Peak surface temperature remained 41.0 C.", "Peak surface temperature remained 41.0 C", "Supported"),
+            ("01_Med_Biomarker_Cohort", "paper.pdf", 1, "We enrolled 320 patients and observed 81.2% sensitivity", "81.2% sensitivity (95% CI 76.5 to 85.4)", "Verified"),
+            ("01_Med_Biomarker_Cohort", "paper.pdf", 2, "Survival improved with HR=0.68 (95% CI 0.52 to 0.89).", "HR=0.68 (95% CI 0.52 to 0.89)", "Verified"),
+            ("02_CS_Vision_Latency", "paper.pdf", 2, "LiteViT achieved 78.4% top-1 accuracy at 14.2 ms latency.", "78.4% top-1 accuracy at 14.2 ms latency", "Verified"),
+            ("02_CS_Vision_Latency", "data/bench.csv", None, "LiteViT top-1 accuracy was 78.4% (392/500).", "litevit,392/500,78.4", "Verified"),
+            ("03_Agri_Nitrogen_Yield", "paper.pdf", 2, "High-nitrogen plots yielded 9.4 t/ha vs 6.2 t/ha control.", "yielded 9.4 t/ha compared to 6.2 t/ha", "Verified"),
+            ("04_SocSci_Education_Survey", "paper.pdf", 2, "Study hours correlated with GPA (r=0.41, p=0.002).", "Study hours correlated with GPA (r=0.41, p=0.002)", "Verified"),
+            ("05_Eng_Battery_Thermal", "paper.pdf", 1, "Cells retained 88.5% capacity after 1200 cycles.", "retained 88.5% capacity after 1200 charge cycles", "Verified"),
+            ("05_Eng_Battery_Thermal", "paper.pdf", 2, "Peak surface temperature remained 41.0 C.", "Peak surface temperature remained 41.0 C", "Verified"),
         ]
         for doc_name, src, pg, claim_txt, quote, exp_verdict in pos_specs:
             cid = find_cid(doc_name, src, pg)
             dos = ReviewDossier(
                 paper_id=doc_name, summary="s", main_claims=[claim_txt],
                 evidence_check=[ClaimCheck(
-                    claim_number=1, claim_text=claim_txt, verdict="Supported", rationale="r",
+                    claim_number=1, claim_text=claim_txt, verdict="Verified", rationale="r",
                     citations=[Citation(chunk_id=cid, source_file=src, location=f"p{pg or 1}", evidence_quote=quote)],
                 )],
                 data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
@@ -180,7 +180,7 @@ def run_independent_benchmark() -> dict[str, object]:
             main_claims=["Biomarker reduces 30-day hospital readmission by 40%."],
             evidence_check=[ClaimCheck(
                 claim_number=1, claim_text="Biomarker reduces 30-day hospital readmission by 40%.",
-                verdict="Supported", rationale="Irrelevant quote",
+                verdict="Verified", rationale="Irrelevant quote",
                 citations=[Citation(chunk_id=cid_med_p2, source_file="paper.pdf", location="p2", evidence_quote="Acknowledgments: funded by grant X.")],
             )],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
@@ -194,17 +194,17 @@ def run_independent_benchmark() -> dict[str, object]:
         abstention_total += 1; abstention_correct += int(v_adv1.evidence_check[0].verdict == "Cannot be assessed")
         adversarial_results.append({"case": "Cita real pero irrelevante", "passed": adv1_ok, "verdict": v_adv1.evidence_check[0].verdict})
 
-        # Adv 2: Partial support (1a supported, 1b missing) -> Partially supported
+        # Adv 2: Partial support (1a Verified, 1b Cannot be assessed) -> Cannot be assessed at parent level
         cid_cs_p2 = find_cid("02_CS_Vision_Latency", "paper.pdf", 2)
         d_adv2 = ReviewDossier(
             paper_id="02_CS_Vision_Latency", summary="s",
             main_claims=["LiteViT achieves 78.4% accuracy and halves energy consumption."],
             evidence_check=[ClaimCheck(
                 claim_number=1, claim_text="LiteViT achieves 78.4% accuracy and halves energy consumption.",
-                verdict="Supported", rationale="Partial",
+                verdict="Verified", rationale="Partial",
                 subclaims=[
-                    SubClaimCheck(subclaim_id="1a", text="LiteViT 78.4% accuracy", verdict="Supported", rationale="ok", citations=[Citation(chunk_id=cid_cs_p2, source_file="paper.pdf", location="p2", evidence_quote="78.4% top-1 accuracy")]),
-                    SubClaimCheck(subclaim_id="1b", text="halves energy consumption", verdict="Supported", rationale="missing", citations=[Citation(chunk_id=cid_cs_p2, source_file="paper.pdf", location="p2", evidence_quote="halves energy consumption")]),
+                    SubClaimCheck(subclaim_id="1a", text="LiteViT 78.4% accuracy", verdict="Verified", rationale="ok", citations=[Citation(chunk_id=cid_cs_p2, source_file="paper.pdf", location="p2", evidence_quote="78.4% top-1 accuracy")]),
+                    SubClaimCheck(subclaim_id="1b", text="halves energy consumption", verdict="Verified", rationale="missing", citations=[Citation(chunk_id=cid_cs_p2, source_file="paper.pdf", location="p2", evidence_quote="halves energy consumption")]),
                 ],
                 citations=[Citation(chunk_id=cid_cs_p2, source_file="paper.pdf", location="p2", evidence_quote="78.4% top-1 accuracy")],
             )],
@@ -212,7 +212,11 @@ def run_independent_benchmark() -> dict[str, object]:
             questions_for_authors=["q"], recommendation="Minor revision", confidence="Medium", recommendation_rationale="r",
         )
         v_adv2, _ = verify_dossier_grounding(d_adv2, chunks_map["02_CS_Vision_Latency"])
-        adv2_ok = v_adv2.evidence_check[0].verdict == "Partially supported"
+        adv2_ok = (
+            v_adv2.evidence_check[0].verdict == "Cannot be assessed"
+            and v_adv2.evidence_check[0].subclaims[0].verdict == "Verified"
+            and v_adv2.evidence_check[0].subclaims[1].verdict == "Cannot be assessed"
+        )
         tp += 1 if len(v_adv2.evidence_check[0].subclaims[0].citations) == 1 else 0
         fn += 0 if len(v_adv2.evidence_check[0].subclaims[0].citations) == 1 else 1
         tn += 1 if len(v_adv2.evidence_check[0].subclaims[1].citations) == 0 else 0
@@ -224,7 +228,7 @@ def run_independent_benchmark() -> dict[str, object]:
         d_adv3 = ReviewDossier(
             paper_id="03_Agri_Nitrogen_Yield", summary="s", main_claims=["Maize yielded 9.4 t/ha."],
             evidence_check=[ClaimCheck(
-                claim_number=1, claim_text="Maize yielded 9.4 t/ha.", verdict="Supported", rationale="Wrong page",
+                claim_number=1, claim_text="Maize yielded 9.4 t/ha.", verdict="Verified", rationale="Wrong page",
                 citations=[Citation(chunk_id="03_Agri_Nitrogen_Yield::paper.pdf::p99::c0", source_file="paper.pdf", location="p99", evidence_quote="yielded 9.4 t/ha")],
             )],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
@@ -240,12 +244,12 @@ def run_independent_benchmark() -> dict[str, object]:
         # Adv 4: Two papers with opposite results on same topic
         d_opp_a = ReviewDossier(
             paper_id="Study_Opp_A", summary="s", main_claims=["Nitrogen treatment increased maize yield to 9.4 t/ha."],
-            evidence_check=[ClaimCheck(claim_number=1, claim_text="Nitrogen treatment increased maize yield to 9.4 t/ha.", verdict="Supported", rationale="r", citations=[Citation(chunk_id="a1", source_file="paper.pdf", location="p2", evidence_quote="9.4", verified=True)])],
+            evidence_check=[ClaimCheck(claim_number=1, claim_text="Nitrogen treatment increased maize yield to 9.4 t/ha.", verdict="Verified", rationale="r", citations=[Citation(chunk_id="a1", source_file="paper.pdf", location="p2", evidence_quote="9.4", verified=True)])],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(), questions_for_authors=["q"], recommendation="Accept", confidence="High", recommendation_rationale="r",
         )
         d_opp_b = ReviewDossier(
             paper_id="Study_Opp_B", summary="s", main_claims=["Nitrogen treatment increased maize yield to 4.1 t/ha."],
-            evidence_check=[ClaimCheck(claim_number=1, claim_text="Nitrogen treatment increased maize yield to 4.1 t/ha.", verdict="Supported", rationale="r", citations=[Citation(chunk_id="b1", source_file="paper.pdf", location="p2", evidence_quote="4.1", verified=True)])],
+            evidence_check=[ClaimCheck(claim_number=1, claim_text="Nitrogen treatment increased maize yield to 4.1 t/ha.", verdict="Verified", rationale="r", citations=[Citation(chunk_id="b1", source_file="paper.pdf", location="p2", evidence_quote="4.1", verified=True)])],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(), questions_for_authors=["q"], recommendation="Accept", confidence="High", recommendation_rationale="r",
         )
         cs_opp = build_collection_summary("opp", [d_opp_a, d_opp_b])
@@ -265,7 +269,7 @@ def run_independent_benchmark() -> dict[str, object]:
         d_adv7 = ReviewDossier(
             paper_id="04_SocSci_Education_Survey", summary="s", main_claims=["Longitudinal 5-year follow-up proved causality."],
             evidence_check=[ClaimCheck(
-                claim_number=1, claim_text="Longitudinal 5-year follow-up proved causality.", verdict="Supported", rationale="Missing",
+                claim_number=1, claim_text="Longitudinal 5-year follow-up proved causality.", verdict="Verified", rationale="Missing",
                 citations=[Citation(chunk_id=cid_soc_p1, source_file="paper.pdf", location="p1", evidence_quote="Longitudinal 5-year follow-up")],
             )],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(), questions_for_authors=["q"], recommendation="Major revision", confidence="Low", recommendation_rationale="r",
@@ -282,7 +286,7 @@ def run_independent_benchmark() -> dict[str, object]:
         d_adv8 = ReviewDossier(
             paper_id="05_Eng_Battery_Thermal", summary="s", main_claims=["Solid-state electrolyte prevented thermal runaway at 150 C."],
             evidence_check=[ClaimCheck(
-                claim_number=1, claim_text="Solid-state electrolyte prevented thermal runaway at 150 C.", verdict="Supported", rationale="Misattributed",
+                claim_number=1, claim_text="Solid-state electrolyte prevented thermal runaway at 150 C.", verdict="Verified", rationale="Misattributed",
                 citations=[Citation(chunk_id=cid_eng_p1, source_file="paper.pdf", location="p1", evidence_quote="Solid-state electrolyte prevented thermal runaway")],
             )],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(), questions_for_authors=["q"], recommendation="Minor revision", confidence="Low", recommendation_rationale="r",

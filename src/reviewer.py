@@ -255,7 +255,7 @@ def review_paper_dry_run(
             ClaimCheck(
                 claim_number=1,
                 claim_text="Baseline provenance check against indexed source text.",
-                verdict="Supported" if cits else "Cannot be assessed",
+                verdict="Verified" if cits else "Cannot be assessed",
                 rationale="Dry-run mode verified fragment indexing and verbatim quote grounding.",
                 citations=cits,
             )
@@ -387,7 +387,7 @@ def _repair_note(schema_cls: type[BaseModel], exc: Exception) -> str:
     if schema_cls is ReviewDossier:
         hints = (
             ' Use exactly these values: `evidence_check[].verdict` and `subclaims[].verdict` in '
-            '["Supported", "Partially supported", "Not supported", "Cannot be assessed"]; '
+            '["Verified", "Contradicted", "Cannot be assessed"]; '
             '`recommendation` in ["Accept", "Minor revision", "Major revision", "Reject"]; '
             '`confidence` in ["High", "Medium", "Low"]; '
             '`data_and_code_check.quantitative_checks[].status` in '
@@ -572,7 +572,7 @@ E. Do not modify a verdict, omit a problem, or soften a finding to make the repo
 Requirements:
 1. `summary`: <= 150 words summarizing what the paper claims and found.
 2. `main_claims`: numbered core claims.
-3. `evidence_check`: for each claim, set `claim_id` (e.g. "C1"), `claim_number`, `claim_text`, `verdict` ("Supported", "Partially supported", "Not supported", "Cannot be assessed"), `rationale`, and `subclaims` (if a claim contains multiple propositions, decompose into atomic `subclaims` like "1a", "1b", each with its own verdict, rationale, and verbatim citations). If a claim cannot be grounded, leave it `Cannot be assessed`; a later recovery pass will search the whole folder again.
+3. `evidence_check`: for each claim, set `claim_id` (e.g. "C1"), `claim_number`, `claim_text`, `verdict` ("Verified", "Contradicted", "Cannot be assessed"), `rationale`, and `subclaims` (if a claim contains multiple propositions, decompose into atomic `subclaims` like "1a", "1b", each with its own verdict, rationale, and verbatim citations). If a claim cannot be grounded or is only partially supported, set `verdict` to `Cannot be assessed` and explain what is verified vs missing in `subclaims`/`rationale`; a later recovery pass will search the whole folder again.
 4. Traceability: do NOT reuse one generic front-matter citation across multiple claims when specific Results, Table, Figure, or Excel chunks exist. Every `Citation` MUST use an exact `chunk_id` from `[...]` below and an `evidence_quote` copied VERBATIM from that chunk. Fill `paragraph`, `figure_table`, `sheet_or_cells` (for Excel/CSV), and `why_relevant`.
 5. `data_and_code_check`: populate `verified`, `failed`, `could_not_run`, plus `quantitative_checks` ONLY from the deterministic checks above (never invent numbers), `reproducible_with_available_data`, and `missing_for_full_reproduction`. For every quantitative check, set `category` to `structural`, `quantitative`, `methodological`, or `computational`, and fill the metric dimensions (`metric_definition`, `unit`, `denominator`, `population`, `inclusion_criteria`, `calculation_method`, `aggregation_level`, `confidence_interval`, `comparability`, `comparability_reason`) whenever the check compares two values. Distinguish Excel structural checks from full end-to-end scientific reproduction.
 6. `metric_comparisons`: add one entry for every published-vs-recomputed or published-vs-published metric comparison. Each entry has `published` and `recomputed` MetricSpec objects, `comparability`, `comparability_reason`, `differences`, `status`, `explanation`, and citations when available. If the metrics are not equivalent, `status` MUST be `not_comparable`; if equivalence is not established, `status` MUST be `inconclusive`. Only `equivalent` metrics may receive `status: discrepancy`.

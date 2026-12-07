@@ -17,7 +17,7 @@ export interface Citation {
 export interface SubClaimCheck {
   subclaim_id: string;
   text: string;
-  verdict: "Supported" | "Partially supported" | "Not supported" | "Cannot be assessed";
+  verdict: "Verified" | "Contradicted" | "Cannot be assessed";
   rationale: string;
   citations: Citation[];
 }
@@ -26,7 +26,7 @@ export interface ClaimCheck {
   claim_id?: string | null;
   claim_number: number;
   claim_text: string;
-  verdict: "Supported" | "Partially supported" | "Not supported" | "Cannot be assessed";
+  verdict: "Verified" | "Contradicted" | "Cannot be assessed";
   rationale: string;
   subclaims?: SubClaimCheck[];
   citations: Citation[];

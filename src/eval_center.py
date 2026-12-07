@@ -328,7 +328,7 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
                         claim_id="C1",
                         claim_number=1,
                         claim_text="92.0% accuracy across 200 patients.",
-                        verdict="Supported",
+                        verdict="Verified",
                         rationale="Verified in Abstract and metrics.csv.",
                         citations=[Citation(chunk_id=first_pdf.chunk_id, source_file="paper.pdf", location="PDF p.1", evidence_quote="accuracy of 92.0%")],
                     )
@@ -408,15 +408,15 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
                     claim_id="C1",
                     claim_number=1,
                     claim_text="Biomarker achieved 84.5% sensitivity and 99% specificity.",
-                    verdict="Supported",
+                    verdict="Verified",
                     rationale="Testing subclaim rollup.",
                     subclaims=[
                         SubClaimCheck(
-                            subclaim_id="1a", text="84.5% sensitivity", verdict="Supported", rationale="Quoted",
+                            subclaim_id="1a", text="84.5% sensitivity", verdict="Verified", rationale="Quoted",
                             citations=[Citation(chunk_id=p2_chunk.chunk_id, source_file="paper.pdf", location="p1", evidence_quote="84.5% sensitivity")],
                         ),
                         SubClaimCheck(
-                            subclaim_id="1b", text="99% specificity", verdict="Supported", rationale="Not in source",
+                            subclaim_id="1b", text="99% specificity", verdict="Verified", rationale="Not in source",
                             citations=[Citation(chunk_id=p2_chunk.chunk_id, source_file="paper.pdf", location="p1", evidence_quote="99% specificity")],
                         ),
                     ],
@@ -431,14 +431,18 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
             recommendation_rationale="Partial.",
         )
         v_p2, _ = verify_dossier_grounding(partial_dossier, c_p2_map)
-        a2_pass = v_p2.evidence_check[0].verdict == "Partially supported" and v_p2.evidence_check[0].subclaims[1].verdict == "Cannot be assessed"
+        a2_pass = (
+            v_p2.evidence_check[0].verdict == "Cannot be assessed"
+            and v_p2.evidence_check[0].subclaims[0].verdict == "Verified"
+            and v_p2.evidence_check[0].subclaims[1].verdict == "Cannot be assessed"
+        )
         tests.append(_subtest(
             "A2_claim_decomposition", "dossier_quality",
             "Descomposición de sub-afirmaciones",
-            "Comprueba que una afirmación compuesta con una sub-afirmación sin evidencia se ajuste a Partially supported.",
+            "Comprueba que una afirmación compuesta con una sub-afirmación sin evidencia ajuste 1a=Verified, 1b=Cannot be assessed y Claim=Cannot be assessed.",
             7.5,
-            "Claim=Partially supported, subclaim 1b=Cannot be assessed",
-            f"Claim={v_p2.evidence_check[0].verdict}, 1b={v_p2.evidence_check[0].subclaims[1].verdict}",
+            "Claim=Cannot be assessed, 1a=Verified, 1b=Cannot be assessed",
+            f"Claim={v_p2.evidence_check[0].verdict}, 1a={v_p2.evidence_check[0].subclaims[0].verdict}, 1b={v_p2.evidence_check[0].subclaims[1].verdict}",
             "PASS" if a2_pass else "FAIL",
             v_p2.evidence_check[0].rationale,
             (time.perf_counter() - t_a2) * 1000,
@@ -491,7 +495,7 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
         t_a4 = time.perf_counter()
         d_a = ReviewDossier(
             paper_id="StudyA", summary="Logistic regression on ImageNet.", main_claims=["Accuracy was 91.0% on ImageNet."],
-            evidence_check=[ClaimCheck(claim_number=1, claim_text="Accuracy was 91.0% on ImageNet benchmark.", verdict="Supported", rationale="r", citations=[Citation(chunk_id="a1", source_file="paper.pdf", location="p1", evidence_quote="91.0%", verified=True)])],
+            evidence_check=[ClaimCheck(claim_number=1, claim_text="Accuracy was 91.0% on ImageNet benchmark.", verdict="Verified", rationale="r", citations=[Citation(chunk_id="a1", source_file="paper.pdf", location="p1", evidence_quote="91.0%", verified=True)])],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(missing_information=["Gap A"]),
             questions_for_authors=["Q?"], recommendation="Accept", confidence="High", recommendation_rationale="ok",
         )
@@ -524,7 +528,7 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
         ok_dossier = ReviewDossier(
             paper_id="01_Supported_Study", summary="Summary.", main_claims=["Claim 1"],
             evidence_check=[ClaimCheck(
-                claim_number=1, claim_text="Claim 1", verdict="Supported", rationale="Grounded",
+                claim_number=1, claim_text="Claim 1", verdict="Verified", rationale="Grounded",
                 citations=[
                     Citation(chunk_id=pdf_chunk.chunk_id, source_file="paper.pdf", location="p1", evidence_quote="accuracy of 92.0%"),
                     Citation(chunk_id=csv_chunk.chunk_id, source_file="data/metrics.csv", location="L2", evidence_quote="test,184/200,92.0,92.0,88.0,95.0"),
@@ -551,7 +555,7 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
         adv_dossier = ReviewDossier(
             paper_id="01_Supported_Study", summary="Summary.", main_claims=["Fabricated claim"],
             evidence_check=[ClaimCheck(
-                claim_number=1, claim_text="Fabricated claim", verdict="Supported", rationale="Fake",
+                claim_number=1, claim_text="Fabricated claim", verdict="Verified", rationale="Fake",
                 citations=[
                     Citation(chunk_id=pdf_chunk.chunk_id, source_file="paper.pdf", location="p99", evidence_quote="Completely fabricated sentence not in PDF"),
                     Citation(chunk_id="nonexistent::p99::c0", source_file="paper.pdf", location="p99", evidence_quote="accuracy of 92.0%"),
@@ -582,7 +586,7 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
         h_dos = ReviewDossier(
             paper_id="h", summary="s", main_claims=["c"],
             evidence_check=[ClaimCheck(
-                claim_number=1, claim_text="c", verdict="Supported", rationale="r",
+                claim_number=1, claim_text="c", verdict="Verified", rationale="r",
                 citations=[Citation(chunk_id="h1", source_file="paper.pdf", location="p1", evidence_quote="regret the reporting error (95% CI 1.1-2.4)")],
             )],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
@@ -627,7 +631,7 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
         sum_only_dos = ReviewDossier(
             paper_id="s", summary="Proposed method.", main_claims=["Achieves 95% survival improvement."],
             evidence_check=[ClaimCheck(
-                claim_number=1, claim_text="Achieves 95% survival improvement.", verdict="Supported", rationale="Plausible",
+                claim_number=1, claim_text="Achieves 95% survival improvement.", verdict="Verified", rationale="Plausible",
                 citations=[Citation(chunk_id="s1", source_file="paper.pdf", location="p1", evidence_quote="95% survival improvement")],
             )],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
