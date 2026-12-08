@@ -65,8 +65,8 @@ class _RateLimiter:
         self._tok_events: deque[tuple[float, int]] = deque()
 
     def acquire(self, est_tokens: int = 4000) -> float:
-        rpm = int(os.environ.get("PAPERAUDIT_RPM", "12") or "0")
-        tpm = int(os.environ.get("PAPERAUDIT_TPM", "200000") or "0")
+        rpm = int(os.environ.get("PAPERAUDIT_RPM", "40") or "0")
+        tpm = int(os.environ.get("PAPERAUDIT_TPM", "500000") or "0")
         if rpm <= 0 and tpm <= 0:
             return 0.0
         waited = 0.0

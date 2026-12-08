@@ -149,9 +149,14 @@ def _process_single_paper(
         "golden_findings": [],
     }
     try:
-        chunks = index_paper_folder(paper_dir)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as io_pool:
+            f_chunks = io_pool.submit(index_paper_folder, paper_dir)
+            f_assets = io_pool.submit(inspect_paper_assets, paper_dir)
+            chunks = f_chunks.result()
+            assets = f_assets.result()
         chunks_by_id = {c.chunk_id: c for c in chunks}
-        assets = inspect_paper_assets(paper_dir)
         if not any(c.source_type == "pdf" for c in chunks):
             usage["error_cause"] = "missing_primary_pdf"
             dossier = review_paper_dry_run(paper_id, chunks, assets)
@@ -307,7 +312,8 @@ def run_pipeline(
     out_dir.mkdir(parents=True, exist_ok=True)
     paper_dirs = discover_paper_dirs(collection_dir)
 
-    conc = max_concurrency or max(1, int(os.environ.get("PAPERAUDIT_CONCURRENCY", "2")))
+    default_conc = "5" if provider == "openai" else "3"
+    conc = max_concurrency or max(1, int(os.environ.get("PAPERAUDIT_CONCURRENCY", default_conc)))
     use_dry_run = dry_run
     results = asyncio.run(
         _run_all_papers_async(paper_dirs, out_dir, model_name, use_dry_run, use_cache, max_concurrency=conc)
