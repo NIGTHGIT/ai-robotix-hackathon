@@ -519,6 +519,67 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
             (time.perf_counter() - t_a4) * 1000,
         ))
 
+        t_a5 = time.perf_counter()
+        from models import SampleSizeInvestigation
+        from precision import classify_sample_discrepancies, refine_editorial_recommendation_and_questions
+        from stability import compute_dossier_indicators, deduplicate_semantic_claims
+        from verifier import detect_statistical_misinterpretation
+
+        stat_sig_hit = detect_statistical_misinterpretation(
+            "Genotype score significantly improved clinical prediction.",
+            "Clinical risk factors C=0.900 vs 0.901 (p=0.49).",
+        )
+        stat_assoc_hit = detect_statistical_misinterpretation(
+            "Biomarker improves prediction of future disease.",
+            "Biomarker showed odds ratio 1.8 (95% CI 1.2 to 2.7) associated with outcome.",
+        )
+        dedup_dos = ReviewDossier(
+            paper_id="01_Supported_Study",
+            summary="s",
+            main_claims=["c1", "c2"],
+            evidence_check=[
+                ClaimCheck(claim_number=1, claim_text="Genotype score does not significantly improve the clinical model.", verdict="Verified", scientific_status="SUPPORTED", rationale="r1"),
+                ClaimCheck(claim_number=2, claim_text="Adding genotype score does not significantly improve clinical model.", verdict="Verified", scientific_status="SUPPORTED", rationale="r2"),
+            ],
+            data_and_code_check=DataCodeCheck(),
+            reporting_gaps=ReportingGaps(),
+            questions_for_authors=["What is the sample size?", "What is the sample size in the study?"],
+            recommendation="Minor revision",
+            confidence="Medium",
+            recommendation_rationale="Base.",
+            sample_size_investigations=[
+                SampleSizeInvestigation(population="Included", sample_size="2377", location="p1", analysis_use="Baseline cohort", assessment="different_populations"),
+                SampleSizeInvestigation(population="Analyzed", sample_size="2434", location="Table 1", analysis_use="Full follow-up pool", assessment="different_populations"),
+            ],
+        )
+        deduplicate_semantic_claims(dedup_dos)
+        classify_sample_discrepancies(dedup_dos)
+        refine_editorial_recommendation_and_questions(dedup_dos)
+        inds = compute_dossier_indicators(dedup_dos)
+        a5_pass = (
+            stat_sig_hit is not None
+            and stat_sig_hit[0] == "CONTRADICTED"
+            and stat_assoc_hit is not None
+            and stat_assoc_hit[0] == "INSUFFICIENT_EVIDENCE"
+            and len(dedup_dos.evidence_check) == 1
+            and len(dedup_dos.sample_discrepancies) == 1
+            and dedup_dos.sample_discrepancies[0].classification == "clarified"
+            and len(dedup_dos.questions_for_authors) == 1
+            and inds.total_claims == 1
+            and inds.verified_references == 0
+        )
+        tests.append(_subtest(
+            "A5_statistical_and_dedup_precision", "dossier_quality",
+            "Precisión estadística, duplicidad, denominadores e indicadores",
+            "Verifica separación asociación/predicción, guardia p>0.05, fusión semántica, discrepancias muestrales e indicadores independientes.",
+            5.0,
+            "Guards=CONTRADICTED/INSUFFICIENT_EVIDENCE, dedup=1, sample=clarified, qs=1",
+            f"sig={stat_sig_hit[0] if stat_sig_hit else None}, assoc={stat_assoc_hit[0] if stat_assoc_hit else None}, claims={len(dedup_dos.evidence_check)}, disc={dedup_dos.sample_discrepancies[0].classification if dedup_dos.sample_discrepancies else None}, qs={len(dedup_dos.questions_for_authors)}",
+            "PASS" if a5_pass else "FAIL",
+            f"merged={len(dedup_dos.claim_changelog.merged_claims) if dedup_dos.claim_changelog else 0}",
+            (time.perf_counter() - t_a5) * 1000,
+        ))
+
         # ==================== CRITERION B: Trazabilidad de la evidencia (25 pts) ====================
         t_b1 = time.perf_counter()
         c_p1 = index_paper_folder(col / "01_Supported_Study")

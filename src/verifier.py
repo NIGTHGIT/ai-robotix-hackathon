@@ -47,6 +47,59 @@ def verify_quote_relevance(claim_text: str, quote: str) -> Literal["located_rele
     return "located_relevant"
 
 
+def classify_statistical_domain(text: str) -> Literal["association", "discrimination", "calibration", "incremental_utility", "general"]:
+    """Separate statistical association, discrimination, calibration, and incremental predictive utility."""
+    low = _normalize(text)
+    if any(k in low for k in ("reclassification", "nri", "idi", "incremental", "in addition to", "beyond common", "beyond clinical", "added to")):
+        return "incremental_utility"
+    if any(k in low for k in ("calibrat", "hosmer", "brier", "predicted vs observed", "predicted risk")):
+        return "calibration"
+    if any(k in low for k in ("c-statistic", "c statistic", "auc", "roc", "sensitivity", "specificity", "discrimination")):
+        return "discrimination"
+    if any(k in low for k in ("odds ratio", "hazard ratio", "relative risk", "hr=", "or=", "rr=", "correlat", "associat", "r=")):
+        return "association"
+    return "general"
+
+
+def detect_statistical_misinterpretation(claim_text: str, quote: str) -> tuple[str, str] | None:
+    """Detect non-significant numeric increases claimed as significant, association->prediction leaps, or limited-model generalization."""
+    c_low = _normalize(claim_text)
+    q_low = _normalize(quote)
+
+    # 1. Non-significant numeric increase claimed as statistically significant
+    claims_sig = any(k in c_low for k in ("significantly improv", "statistically significant", "significantly increas", "mejora significativamente"))
+    if claims_sig and "not significantly" not in c_low and "no significant" not in c_low:
+        p_match = re.search(r"\bp\s*[=<>]\s*(0\.\d+)\b", q_low)
+        if ("not significant" in q_low or "no significant" in q_low) or (p_match and float(p_match.group(1)) > 0.05):
+            return (
+                "CONTRADICTED",
+                "Statistical guard: claim asserts significant improvement, but cited evidence reports p > 0.05 or non-significance.",
+            )
+
+    # 2. Association vs predictive utility / discrimination leap
+    claims_pred = any(k in c_low for k in ("improves prediction", "predictive utility", "improves discrimination", "predicts future"))
+    q_assoc_only = any(k in q_low for k in ("odds ratio", "hazard ratio", "correlated", "associated", "r=")) and not any(
+        k in q_low for k in ("c statistic", "c-statistic", "auc", "reclassification", "sensitivity", "specificity")
+    )
+    if claims_pred and q_assoc_only:
+        return (
+            "INSUFFICIENT_EVIDENCE",
+            "Statistical guard: quote reports association/correlation only, which does not establish predictive discrimination or utility.",
+        )
+
+    # 3. Limited baseline model generalization (e.g. Meigs: sex-only vs common clinical risk factors)
+    claims_full_clinical = any(k in c_low for k in ("beyond common clinical", "beyond clinical risk", "all clinical models", "complete clinical model"))
+    q_limited_only = ("sex" in q_low or "age and sex" in q_low) and not any(
+        k in q_low for k in ("clinical risk factors", "bmi", "fasting", "parental history", "full model")
+    )
+    if claims_full_clinical and q_limited_only:
+        return (
+            "PARTIALLY_SUPPORTED",
+            "Statistical guard: quote supports improvement only over a restricted baseline (e.g. sex/age), not full clinical risk factors.",
+        )
+    return None
+
+
 def detect_overclaiming(claim_text: str, quote: str) -> str | None:
     """Detect when a quote cannot support the broader scope or causal strength of the claim."""
     c_low = _normalize(claim_text)
@@ -130,7 +183,7 @@ def verify_dossier_grounding(
                 c_toks = _content_tokens(claim_text)
                 q_toks = _content_tokens(cit.evidence_quote)
                 cit.retrieval_score = round(len(c_toks & q_toks) / max(len(c_toks), 1), 4) if c_toks else 1.0
-                if rel_status == "located_irrelevant":
+                if rel_status == "located_irrelevant" and detect_statistical_misinterpretation(claim_text, cit.evidence_quote) is None:
                     cit.verified = False
                     cit.claim_relation = "irrelevant"
                     cit.support_relation = "contextual"
@@ -159,13 +212,22 @@ def verify_dossier_grounding(
                 if chunk.source_type in {"csv", "excel"}:
                     cit.figure_table = cit.figure_table or chunk.source_file.rsplit("/", 1)[-1].rsplit(".", 1)[0]
                     cit.table_name = cit.figure_table
+                    m_num = re.search(r"(?:table|tab|s)[_\s-]*(\d+[a-z]?)", cit.figure_table, re.I)
+                    if m_num:
+                        cit.table_number = m_num.group(1)
                 elif chunk.source_type == "pdf" and not cit.figure_table:
                     label = re.search(r"(?i)\b(?:figure|fig\.|table)\s+\d+[a-z]?", chunk.text)
                     cit.figure_table = label.group(0) if label else "not identified"
                     if cit.figure_table.lower().startswith("table"):
                         cit.table_name = cit.figure_table
+                        m_num = re.search(r"\d+[a-z]?", cit.figure_table, re.I)
+                        if m_num:
+                            cit.table_number = m_num.group(0)
                     elif cit.figure_table.lower().startswith("fig"):
                         cit.figure_name = cit.figure_table
+                        m_num = re.search(r"\d+[a-z]?", cit.figure_table, re.I)
+                        if m_num:
+                            cit.figure_number = m_num.group(0)
                 cit.line_start = chunk.line_start
                 cit.line_end = chunk.line_end
                 if chunk.source_type in {"csv", "code", "r_doc"} and chunk.line_start is not None:
@@ -191,6 +253,7 @@ def verify_dossier_grounding(
     updated_checks: list[ClaimCheck] = []
     for check in dossier.evidence_check:
         cid = check.claim_id or f"C{check.claim_number}"
+        check.statistical_domain = classify_statistical_domain(check.claim_text)
         raw_cit_count = len(check.citations) + sum(len(s.citations) for s in check.subclaims)
         valid_cits = _verify_cit_list(check.citations, check.claim_text, cid)
         for sub in check.subclaims:
@@ -203,8 +266,25 @@ def verify_dossier_grounding(
                 if vc.chunk_id not in {c.chunk_id for c in valid_cits}:
                     valid_cits.append(vc)
 
+        stat_guard_hit: tuple[str, str] | None = None
+        for vc in valid_cits:
+            hit = detect_statistical_misinterpretation(check.claim_text, vc.evidence_quote)
+            if hit:
+                stat_guard_hit = hit
+                break
+
         partial_subclaims = False
-        if not valid_cits and check.verdict != "Cannot be assessed":
+        if stat_guard_hit is not None:
+            g_status, g_reason = stat_guard_hit
+            check.non_significant_guard_triggered = True
+            check.rationale = f"{check.rationale} [{g_reason}]"
+            if g_status == "CONTRADICTED":
+                check.verdict = "Contradicted"
+            else:
+                check.verdict = "Cannot be assessed"
+                if g_status == "PARTIALLY_SUPPORTED":
+                    partial_subclaims = True
+        elif not valid_cits and check.verdict != "Cannot be assessed":
             check.verdict = "Cannot be assessed"
             check.rationale = (
                 f"{check.rationale} [Downgraded: no verified citation passed grounding check.]"
@@ -234,7 +314,17 @@ def verify_dossier_grounding(
         else:
             check.citation_verification_status = "verified"
 
-        if check.verdict == "Contradicted":
+        if stat_guard_hit is not None:
+            g_status, _ = stat_guard_hit
+            check.scientific_status = g_status  # type: ignore[assignment]
+            for vc in valid_cits:
+                if g_status == "CONTRADICTED":
+                    vc.support_relation = "contradictory"
+                elif g_status == "PARTIALLY_SUPPORTED":
+                    vc.support_relation = "partial_support"
+                else:
+                    vc.support_relation = "insufficient"
+        elif check.verdict == "Contradicted":
             check.scientific_status = "CONTRADICTED"
             for vc in valid_cits:
                 vc.support_relation = "contradictory"

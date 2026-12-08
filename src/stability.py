@@ -16,7 +16,9 @@ from data_checker import inspect_paper_assets
 from indexer import index_paper_folder
 from models import (
     CanonicalClaimRecord,
+    ClaimChangeLog,
     ClaimCheck,
+    DossierIndicators,
     EvidenceChunk,
     ReviewDossier,
     RunManifest,
@@ -546,3 +548,102 @@ def run_stability_benchmark(collection_dir: Path, repeats: int = 5) -> dict[str,
         "mean_seconds": round(statistics.mean(run_timings), 4) if run_timings else 0.0,
         "canonical_claims_registered": sum(len(v) for v in registry_by_paper.values()),
     }
+
+
+def deduplicate_semantic_claims(dossier: ReviewDossier, threshold: float = 0.72) -> ReviewDossier:
+    """Merge semantically redundant claims that evaluate the same conclusion, logging every merge."""
+    if len(dossier.evidence_check) <= 1:
+        if dossier.claim_changelog is None:
+            dossier.claim_changelog = ClaimChangeLog()
+        return dossier
+
+    kept: list[ClaimCheck] = []
+    merged_log: list[dict[str, str]] = []
+    status_rank = {
+        "CONTRADICTED": 5,
+        "PARTIALLY_SUPPORTED": 4,
+        "INSUFFICIENT_EVIDENCE": 3,
+        "NOT_ASSESSABLE": 2,
+        "SUPPORTED": 1,
+    }
+
+    for chk in dossier.evidence_check:
+        target: ClaimCheck | None = None
+        best_sim = 0.0
+        for prev in kept:
+            if prev.statistical_domain != chk.statistical_domain:
+                continue
+            if {prev.verdict, chk.verdict} == {"Verified", "Contradicted"}:
+                continue
+            sim = claim_similarity(prev.claim_text, chk.claim_text)
+            if sim >= threshold and sim > best_sim:
+                best_sim = sim
+                target = prev
+
+        if target is None:
+            kept.append(chk)
+            continue
+
+        # Merge citations without duplicates
+        seen_cids = {(c.chunk_id, c.normalized_snippet or c.evidence_quote) for c in target.citations}
+        for cit in chk.citations:
+            key = (cit.chunk_id, cit.normalized_snippet or cit.evidence_quote)
+            if key not in seen_cids:
+                target.citations.append(cit)
+                seen_cids.add(key)
+
+        # Conservative scientific status rollup
+        if status_rank.get(chk.scientific_status, 0) > status_rank.get(target.scientific_status, 0):
+            target.scientific_status = chk.scientific_status
+            target.verdict = chk.verdict
+        if chk.rationale and chk.rationale not in target.rationale:
+            target.rationale = f"{target.rationale} [Merged equivalent claim: {chk.rationale}]"
+
+        merged_log.append({
+            "kept_claim": target.claim_text,
+            "merged_claim": chk.claim_text,
+            "similarity": f"{best_sim:.2f}",
+        })
+
+    for idx, chk in enumerate(kept, 1):
+        chk.claim_number = idx
+        if not chk.claim_id:
+            chk.claim_id = f"C{idx}"
+    dossier.evidence_check = kept
+    dossier.main_claims = [c.claim_text for c in kept]
+    dossier.claim_changelog = ClaimChangeLog(merged_claims=merged_log)
+    return dossier
+
+
+def compute_dossier_indicators(dossier: ReviewDossier) -> DossierIndicators:
+    """Compute independent claim-level and reference-level indicators from real dossier state."""
+    checks = dossier.evidence_check or []
+    supported = sum(1 for c in checks if c.scientific_status == "SUPPORTED" or (c.scientific_status == "NOT_ASSESSABLE" and c.verdict == "Verified"))
+    partial = sum(1 for c in checks if c.scientific_status == "PARTIALLY_SUPPORTED")
+    contradicted = sum(1 for c in checks if c.scientific_status == "CONTRADICTED" or c.verdict == "Contradicted")
+    insufficient = sum(1 for c in checks if c.scientific_status == "INSUFFICIENT_EVIDENCE")
+    not_assessable = max(0, len(checks) - supported - partial - contradicted - insufficient)
+
+    all_cits = [cit for c in checks for cit in (c.citations or [])]
+    located = sum(1 for cit in all_cits if cit.validation_result not in (None, "missing_citation"))
+    verified = sum(1 for cit in all_cits if cit.verified)
+    direct_claims = sum(
+        1
+        for c in checks
+        if c.verdict == "Verified" and any(cit.verified and cit.support_relation == "direct_support" for cit in (c.citations or []))
+    )
+
+    ind = DossierIndicators(
+        total_claims=len(checks),
+        supported_claims=supported,
+        partially_supported_claims=partial,
+        contradicted_claims=contradicted,
+        insufficient_evidence_claims=insufficient,
+        not_assessable_claims=not_assessable,
+        total_references=len(all_cits),
+        located_references=located,
+        verified_references=verified,
+        directly_supporting_claims=direct_claims,
+    )
+    dossier.indicators = ind
+    return ind

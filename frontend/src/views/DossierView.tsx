@@ -355,6 +355,28 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
                 ))}
               </div>
             </div>
+            {paper.indicators && (
+              <div className="mb-3 grid gap-2 rounded-xl border border-border/60 bg-muted/20 p-3 text-xs sm:grid-cols-2">
+                <div>
+                  <div className="font-semibold">{paper.indicators.total_claims} afirmaciones analizadas</div>
+                  <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+                    <span>Respaldadas: <strong className="text-foreground">{paper.indicators.supported_claims}</strong></span>
+                    <span>· Parciales: <strong className="text-foreground">{paper.indicators.partially_supported_claims}</strong></span>
+                    <span>· Contradichas: <strong className="text-foreground">{paper.indicators.contradicted_claims}</strong></span>
+                    <span>· Insuf./No eval.: <strong className="text-foreground">{paper.indicators.insufficient_evidence_claims + paper.indicators.not_assessable_claims}</strong></span>
+                  </div>
+                </div>
+                <div>
+                  <div className="font-semibold">Indicadores de citas</div>
+                  <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+                    <span>Referencias: <strong className="text-foreground">{paper.indicators.total_references}</strong></span>
+                    <span>· Localizadas: <strong className="text-foreground">{paper.indicators.located_references}</strong></span>
+                    <span>· Verificadas: <strong className="text-foreground">{paper.indicators.verified_references}</strong></span>
+                    <span>· Respaldo directo: <strong className="text-foreground">{paper.indicators.directly_supporting_claims}</strong></span>
+                  </div>
+                </div>
+              </div>
+            )}
             {checks.length === 0 ? (
               <p className="text-sm text-muted-foreground">{t("no_data")}</p>
             ) : (
@@ -435,6 +457,21 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
                 </div>
               ))}
             </div>
+            {safeArray(paper.verification_levels).length > 0 && (
+              <div className="mt-3 grid gap-2 md:grid-cols-3">
+                {safeArray(paper.verification_levels).map((lvl) => (
+                  <div key={lvl.level} className="min-w-0 rounded-xl border border-border/60 bg-muted/20 p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="truncate">{lvl.label}</strong>
+                      <Badge variant={lvl.performed ? "secondary" : "outline"} className="shrink-0 font-mono text-[10px]">
+                        {lvl.status}
+                      </Badge>
+                    </div>
+                    <p className="mt-1.5 break-words text-[11px] text-muted-foreground">{lvl.method}</p>
+                  </div>
+                ))}
+              </div>
+            )}
             {safeArray(dc.quantitative_checks).length > 0 && (
               <div className="mt-3 overflow-x-auto rounded-xl border border-border/70">
                 <table className="w-full text-left text-xs">

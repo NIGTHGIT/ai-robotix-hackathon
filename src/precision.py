@@ -21,6 +21,7 @@ from typing import Any, Iterable
 
 from models import (
     Citation,
+    DataVerificationLevel,
     EconomicAnalysisItem,
     EvidenceRecovery,
     Finding,
@@ -28,6 +29,7 @@ from models import (
     MetricSpec,
     QuantitativeCheck,
     ReviewDossier,
+    SampleDiscrepancyRecord,
     SampleSizeInvestigation,
     VerificationRecord,
     VerificationRegister,
@@ -1455,22 +1457,207 @@ def merge_metric_comparisons_from_assets(dossier: ReviewDossier, assets: dict[st
         dossier.metric_comparisons.append(comparison)
 
 
+def build_three_level_verification(dossier: ReviewDossier, assets: dict[str, object]) -> ReviewDossier:
+    """Explicitly separate Level 1 (documental), Level 2 (recalculation), and Level 3 (computational reproduction)."""
+    qcs = dossier.data_and_code_check.quantitative_checks or []
+    csv_ok = _as_list(assets.get("csv_checks"))
+    xl_ok = _as_list(assets.get("excel_checks"))
+    code_items = _as_list(assets.get("r_and_code_checks"))
+    indiv_avail = any("individual" in str(x).lower() or "patient-level" in str(x).lower() for x in csv_ok + xl_ok)
+
+    l1_performed = bool(qcs or dossier.metric_comparisons or dossier.evidence_check)
+    l2_qcs = [q for q in qcs if q.category == "quantitative"]
+    l2_performed = bool(l2_qcs or csv_ok or xl_ok)
+    l3_performed = any("PASS" in str(x) or "reproduced" in str(x).lower() for x in code_items)
+
+    levels = [
+        DataVerificationLevel(
+            level="documental_validation",
+            label="Nivel 1 — Validación documental",
+            performed=l1_performed,
+            data_used=", ".join(sorted({q.data_used for q in qcs if q.data_used})) or "paper.pdf y tablas",
+            method="Comparación literal de valores publicados contra citas y tablas indexadas.",
+            formula="N/A (concordancia textual y numérica)",
+            assumptions="Los fragmentos extraídos conservan la unidad y contexto original.",
+            sample_size=", ".join(sorted({s.sample_size for s in dossier.sample_size_investigations if s.sample_size})) or "Ver sección de muestras",
+            recomputed_result=f"{len(dossier.metric_comparisons)} comparaciones métricas",
+            published_result="Valores reportados en el manuscrito",
+            difference="0" if all(m.status != "discrepancy" for m in dossier.metric_comparisons) else "Ver metric_comparisons",
+            status="verified" if l1_performed else "not_performed",
+            individual_data_available=indiv_avail,
+        ),
+        DataVerificationLevel(
+            level="independent_recalculation",
+            label="Nivel 2 — Recalculación independiente",
+            performed=l2_performed,
+            data_used=", ".join(sorted({q.data_used for q in l2_qcs if q.data_used})) or "Tablas CSV/Excel disponibles",
+            method="; ".join(sorted({q.calculation_method or q.procedure for q in l2_qcs if (q.calculation_method or q.procedure)}))[:240] or "Recálculo de proporciones, subtotales y rangos.",
+            formula="k/n, chi-cuadrado, CIs y sumas agregadas",
+            assumptions="Se utilizan datos agregados cuando no existen microdatos individuales." if not indiv_avail else "Datos individuales disponibles.",
+            sample_size=", ".join(sorted({q.population for q in l2_qcs if q.population})) or "Según tabla fuente",
+            recomputed_result="; ".join(q.recomputed_result for q in l2_qcs[:3]) or "Sin recálculos numéricos",
+            published_result="; ".join(q.published_result for q in l2_qcs[:3]) or "N/A",
+            difference="; ".join(q.difference for q in l2_qcs[:3]) or "N/A",
+            status="discrepancy" if any(q.status == "discrepancy" for q in l2_qcs) else ("verified" if l2_performed else "not_performed"),
+            individual_data_available=indiv_avail,
+        ),
+        DataVerificationLevel(
+            level="computational_reproduction",
+            label="Nivel 3 — Reproducción computacional",
+            performed=l3_performed,
+            data_used=", ".join(str(x) for x in code_items[:3]) or "Código fuente original",
+            method="Ejecución aislada en sandbox" if l3_performed else "No ejecutado: código o microdatos individuales no disponibles.",
+            formula="Pipeline estadístico original del estudio",
+            assumptions="Requiere scripts ejecutables y microdatos completos.",
+            sample_size="N/A" if not l3_performed else "Cohorte completa",
+            recomputed_result="Ejecutado en sandbox" if l3_performed else "No reproducible computacionalmente con los archivos disponibles",
+            published_result="Resultados completos del artículo",
+            difference="N/A",
+            status="verified" if l3_performed else "not_reproducible",
+            individual_data_available=indiv_avail,
+        ),
+    ]
+    dossier.verification_levels = levels
+    return dossier
+
+
+def classify_sample_discrepancies(dossier: ReviewDossier) -> ReviewDossier:
+    """Classify sample size / denominator differences into clarified, possible_discrepancy, or confirmed_inconsistency."""
+    items = dossier.sample_size_investigations or []
+    if len(items) <= 1:
+        dossier.sample_discrepancies = []
+        return dossier
+
+    distinct_sizes = sorted({item.sample_size for item in items if item.sample_size})
+    if len(distinct_sizes) <= 1:
+        dossier.sample_discrepancies = []
+        return dossier
+
+    contexts = [f"{item.population}: {item.analysis_use or 'sin contexto'}" for item in items]
+    locations = sorted({item.location for item in items if item.location})
+    has_confirmed = any(item.assessment == "mismatch" for item in items)
+    has_different_pops = all(bool(item.analysis_use or item.subcohort or item.exclusions) for item in items)
+
+    classification: str
+    if has_confirmed:
+        classification = "confirmed_inconsistency"
+        expl = "Se detectó un desajuste confirmado entre tamaños de muestra reportados para el mismo análisis."
+    elif has_different_pops or any(item.assessment == "different_populations" for item in items):
+        classification = "clarified"
+        expl = "Los distintos tamaños de muestra corresponden a cohortes, subgrupos o exclusiones documentadas (p. ej. incluidos vs analizados vs casos incidentes)."
+    else:
+        classification = "possible_discrepancy"
+        expl = "Coexisten múltiples tamaños de muestra sin explicación documental completa del denominador."
+
+    dossier.sample_discrepancies = [
+        SampleDiscrepancyRecord(
+            sample_sizes=distinct_sizes,
+            locations=locations,
+            analysis_contexts=contexts[:6],
+            classification=classification,  # type: ignore[arg-type]
+            explanation=expl,
+        )
+    ]
+    return dossier
+
+
+def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> ReviewDossier:
+    """Derive assisted editorial recommendation from real findings and deduplicate neutral author questions."""
+    if dossier.audit_status == "contingency":
+        dossier.is_assisted_recommendation = True
+        dossier.recommendation_basis = [
+            "No es posible emitir una recomendación editorial fiable por fallo técnico o insuficiencia crítica de materiales."
+        ]
+        return dossier
+
+    checks = dossier.evidence_check or []
+    contradicted = [c for c in checks if c.verdict == "Contradicted" or c.scientific_status == "CONTRADICTED"]
+    verified = [c for c in checks if c.verdict == "Verified" or c.scientific_status == "SUPPORTED"]
+    not_assessed = [c for c in checks if c.verdict == "Cannot be assessed"]
+    confirmed_errors = [f for f in (dossier.findings or []) if f.finding_type in ("confirmed_error", "confirmed_contradiction")]
+    qcs = dossier.data_and_code_check.quantitative_checks or []
+    qc_discrepancies = [q for q in qcs if q.status == "discrepancy"]
+    qc_verified = [q for q in qcs if q.status == "verified"]
+
+    basis: list[str] = []
+    if len(contradicted) >= 2 or len(confirmed_errors) >= 2:
+        dossier.recommendation = "Reject"
+        basis.append(f"{len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} error(es)/contradicción(es) confirmada(s).")
+    elif contradicted or confirmed_errors or qc_discrepancies or (checks and len(verified) == 0):
+        dossier.recommendation = "Major revision"
+        if contradicted or confirmed_errors:
+            basis.append(f"Se detectaron {len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} problema(s) confirmado(s).")
+        if qc_discrepancies:
+            basis.append(f"{len(qc_discrepancies)} discrepancia(s) cuantitativa(s) en datos.")
+        if checks and len(verified) == 0:
+            basis.append("Ninguna afirmación principal cuenta con respaldo verificable suficiente.")
+    elif not not_assessed and verified and qc_verified and not dossier.reporting_gaps.documented_problems:
+        dossier.recommendation = "Accept"
+        basis.append(f"Todas las afirmaciones ({len(verified)}/{len(checks)}) y {len(qc_verified)} chequeos cuantitativos fueron verificados sin problemas documentados.")
+    else:
+        dossier.recommendation = "Minor revision"
+        if not_assessed:
+            basis.append(f"{len(not_assessed)}/{len(checks)} afirmación(es) permanecen no evaluables o con respaldo parcial.")
+        if dossier.reporting_gaps.documented_problems:
+            basis.append(f"{len(dossier.reporting_gaps.documented_problems)} problema(s) de documentación identificado(s).")
+        if not basis:
+            basis.append("Resultados principales verificados con brechas menores de trazabilidad o datos suplementarios.")
+
+    dossier.is_assisted_recommendation = True
+    dossier.recommendation_basis = basis
+    if "asistida" not in (dossier.recommendation_rationale or "").lower() and "assisted" not in (dossier.recommendation_rationale or "").lower():
+        dossier.recommendation_rationale = (
+            f"{(dossier.recommendation_rationale or '').strip()} "
+            f"[Recomendación asistida basada en: {'; '.join(basis)}]"
+        ).strip()
+
+    # Deduplicate author questions and drop questions already answered by verified claims
+    verified_quotes_text = " ".join(
+        cit.evidence_quote.lower()
+        for c in verified
+        for cit in (c.citations or [])
+    )
+    cleaned_qs: list[str] = []
+    seen_q_norms: list[set[str]] = []
+    for q in dossier.questions_for_authors or []:
+        q_clean = _WS_RE.sub(" ", str(q)).strip()
+        if not q_clean:
+            continue
+        q_toks = _tokens(q_clean)
+        if any(len(q_toks & prev) / max(len(q_toks | prev), 1) >= 0.72 for prev in seen_q_norms if q_toks and prev):
+            continue
+        # Skip trivial missing-info question if verified quote already directly contains the exact answer
+        if len(q_toks) >= 4 and verified_quotes_text and sum(1 for t in q_toks if t in verified_quotes_text) / len(q_toks) >= 0.85:
+            continue
+        seen_q_norms.append(q_toks)
+        cleaned_qs.append(q_clean)
+    dossier.questions_for_authors = cleaned_qs
+    return dossier
+
+
 def finalize_dossier(
     dossier: ReviewDossier,
     chunks: Iterable[Any],
     assets: dict[str, object],
 ) -> ReviewDossier:
     """Run all precision post-processing in the correct order before export."""
+    from stability import compute_dossier_indicators, deduplicate_semantic_claims
+
     chunk_list = list(chunks)
     enrich_assets(assets, chunk_list)
     merge_metric_comparisons_from_assets(dossier, assets)
     apply_metric_comparability(dossier)
     _sample_fallback(dossier, assets)
     validate_sample_size_investigations(dossier)
+    classify_sample_discrepancies(dossier)
     _merge_economic_items(dossier, assets)
     validate_economic_analysis(dossier)
     normalize_reporting_gaps(dossier)
     _recovery_fallback(dossier, chunk_list)
+    deduplicate_semantic_claims(dossier)
     classify_findings(dossier)
     build_verification_register(dossier, assets)
+    build_three_level_verification(dossier, assets)
+    refine_editorial_recommendation_and_questions(dossier)
+    compute_dossier_indicators(dossier)
     return dossier

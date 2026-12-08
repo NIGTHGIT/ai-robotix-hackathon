@@ -395,6 +395,8 @@ class Citation(BaseModel):
     printed_page_number: str | None = None
     table_name: str | None = None
     figure_name: str | None = None
+    table_number: str | None = None
+    figure_number: str | None = None
     original_snippet: str = ""
     normalized_snippet: str = ""
     content_hash: str = ""
@@ -417,6 +419,67 @@ class CanonicalClaimRecord(BaseModel):
     status: ScientificStatusType = "NOT_ASSESSABLE"
     evidence_ids: list[str] = Field(default_factory=list)
     alignment_note: str = ""
+
+
+StatisticalDomainType = Literal[
+    "association",
+    "discrimination",
+    "calibration",
+    "incremental_utility",
+    "general",
+]
+
+
+class DossierIndicators(BaseModel):
+    """Independent metrics separating claim verdicts from citation verification."""
+
+    total_claims: int = 0
+    supported_claims: int = 0
+    partially_supported_claims: int = 0
+    contradicted_claims: int = 0
+    insufficient_evidence_claims: int = 0
+    not_assessable_claims: int = 0
+    total_references: int = 0
+    located_references: int = 0
+    verified_references: int = 0
+    directly_supporting_claims: int = 0
+
+
+class DataVerificationLevel(BaseModel):
+    """Explicit 3-level verification record (documental, recalculation, computational)."""
+
+    level: Literal["documental_validation", "independent_recalculation", "computational_reproduction"]
+    label: str
+    performed: bool = False
+    data_used: str = ""
+    method: str = ""
+    formula: str = ""
+    assumptions: str = ""
+    sample_size: str = ""
+    recomputed_result: str = ""
+    published_result: str = ""
+    difference: str = ""
+    status: str = "not_performed"
+    individual_data_available: bool = False
+
+
+class SampleDiscrepancyRecord(BaseModel):
+    """Classification of sample size / denominator differences across tables/text."""
+
+    sample_sizes: list[str] = Field(default_factory=list)
+    locations: list[str] = Field(default_factory=list)
+    analysis_contexts: list[str] = Field(default_factory=list)
+    classification: Literal["clarified", "possible_discrepancy", "confirmed_inconsistency"] = "clarified"
+    explanation: str = ""
+
+
+class ClaimChangeLog(BaseModel):
+    """Tracks deduplication and cross-run claim changes."""
+
+    merged_claims: list[dict[str, str]] = Field(default_factory=list)
+    new_claims: list[str] = Field(default_factory=list)
+    modified_claims: list[str] = Field(default_factory=list)
+    removed_claims: list[str] = Field(default_factory=list)
 
 
 class RunManifest(BaseModel):
@@ -795,6 +858,8 @@ class ClaimCheck(BaseModel):
     verdict: VerdictType
     scientific_status: ScientificStatusType = "NOT_ASSESSABLE"
     citation_verification_status: Literal["verified", "partial", "unverified", "none"] = "none"
+    statistical_domain: StatisticalDomainType = "general"
+    non_significant_guard_triggered: bool = False
     rationale: str
     subclaims: list[SubClaimCheck] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
@@ -952,6 +1017,12 @@ class ReviewDossier(BaseModel):
     economic_analysis: list[EconomicAnalysisItem] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)
     evidence_recovery: list[EvidenceRecovery] = Field(default_factory=list)
+    indicators: DossierIndicators | None = None
+    verification_levels: list[DataVerificationLevel] = Field(default_factory=list)
+    sample_discrepancies: list[SampleDiscrepancyRecord] = Field(default_factory=list)
+    claim_changelog: ClaimChangeLog | None = None
+    recommendation_basis: list[str] = Field(default_factory=list)
+    is_assisted_recommendation: bool = True
 
     @field_validator("recommendation", mode="before")
     @classmethod

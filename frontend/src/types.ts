@@ -81,6 +81,27 @@ export interface ReviewDossier {
   audit_limitations?: string[];
   /** "contingency" marks a technical failure: never render its recommendation as a verdict. */
   audit_status?: "complete" | "contingency";
+  indicators?: {
+    total_claims: number;
+    supported_claims: number;
+    partially_supported_claims: number;
+    contradicted_claims: number;
+    insufficient_evidence_claims: number;
+    not_assessable_claims: number;
+    total_references: number;
+    located_references: number;
+    verified_references: number;
+    directly_supporting_claims: number;
+  } | null;
+  verification_levels?: Array<{
+    level: string;
+    label: string;
+    performed: boolean;
+    data_used: string;
+    method: string;
+    status: string;
+    individual_data_available: boolean;
+  }>;
 }
 
 export interface EvidenceChunk {
