@@ -173,11 +173,15 @@ def build_canonical_claim_registry(
 
 def compute_documents_hash(paper_dirs: list[Path]) -> str:
     """Deterministic SHA-256 hash over all files in the input paper directories."""
+    from indexer import is_prohibited_assessment_file
+
     h = hashlib.sha256()
     for pdir in sorted(paper_dirs, key=lambda p: p.name):
         h.update(pdir.name.encode("utf-8"))
         for f in sorted(pdir.rglob("*")):
             if not f.is_file() or "__pycache__" in f.parts or any(part.startswith(".") for part in f.parts):
+                continue
+            if is_prohibited_assessment_file(f.relative_to(pdir), file_path=f):
                 continue
             h.update(str(f.relative_to(pdir)).encode("utf-8"))
             h.update(hashlib.sha256(f.read_bytes()).digest())

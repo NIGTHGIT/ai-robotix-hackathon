@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { makeT, type Lang } from "@/i18n";
@@ -51,6 +51,7 @@ export function App() {
   const [activeRunId, setActiveRunId] = useState<string>(() => parseHash(initialHash).runParam || "current");
 
   const [dashboardCache, setDashboardCache] = useState<Record<string, DashboardData>>({});
+  const terminalDashboardLoaded = useRef<Set<string>>(new Set());
   const [historyRuns, setHistoryRuns] = useState<HistoryRun[]>([]);
   const [dashState, setDashState] = useState<DashState>("loading");
   const [chunksCache, setChunksCache] = useState<Record<string, Record<string, EvidenceChunk>>>({});
@@ -83,14 +84,14 @@ export function App() {
     return (await res.json()) as DashboardData;
   }, []);
 
-  const fetchHistory = useCallback(async () => {
+  const fetchHistory = useCallback(async (prefetch = true) => {
     try {
       const res = await fetch("/api/history");
       if (res.ok) {
         const j = await res.json();
         const runs: HistoryRun[] = j.runs || [];
         setHistoryRuns(runs);
-        runs.slice(0, 3).forEach((r, idx) => {
+        if (prefetch) runs.slice(0, 3).forEach((r, idx) => {
           window.setTimeout(async () => {
             try {
               const p = await fetchDashboardPayload(r.run_id);
@@ -106,6 +107,14 @@ export function App() {
     }
   }, [fetchDashboardPayload]);
 
+  const hasRunningAudits = historyRuns.some((run) => run.status === "running");
+  useEffect(() => {
+    if (!hasRunningAudits) return;
+    const timer = window.setInterval(() => { void fetchHistory(false); }, 1200);
+    return () => window.clearInterval(timer);
+  }, [hasRunningAudits, fetchHistory]);
+
+  const activeHistoryStatus = historyRuns.find((run) => run.run_id === activeRunId)?.status;
   const refreshDashboard = useCallback(async (force = false, rid: string = activeRunId) => {
     if (!force && dashboardCache[rid]) {
       setDashState("ready");
@@ -123,6 +132,18 @@ export function App() {
       return null;
     }
   }, [activeRunId, dashboardCache, fetchDashboardPayload]);
+
+  useEffect(() => {
+    if (
+      activeRunId !== "current"
+      && activeHistoryStatus
+      && activeHistoryStatus !== "running"
+      && !terminalDashboardLoaded.current.has(activeRunId)
+    ) {
+      terminalDashboardLoaded.current.add(activeRunId);
+      void refreshDashboard(true, activeRunId);
+    }
+  }, [activeRunId, activeHistoryStatus, refreshDashboard]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -191,8 +212,11 @@ export function App() {
       targetDash = await refreshDashboard(true, rid);
     }
     setActiveRunId(rid);
+    const selectedRun = historyRuns.find((r) => r.run_id === rid);
     const parsed = parseHash(hash);
-    if (["collection", "summary", "metrics", "run"].includes(parsed.route)) {
+    if (selectedRun?.status === "running") {
+      location.hash = `#/run?run=${encodeURIComponent(rid)}`;
+    } else if (["collection", "summary", "metrics", "run"].includes(parsed.route)) {
       location.hash = withRun(`#/${parsed.route}`, rid);
     } else if (targetDash && targetDash.papers.length === 1) {
       location.hash = withRun(`#/paper/${encodeURIComponent(targetDash.papers[0].paper_id)}`, rid);
@@ -231,14 +255,20 @@ export function App() {
       });
       const json = await res.json();
       if (!res.ok) { showToast(json.error || "Error", "error"); return; }
-      setActiveRunId("current");
+      const runId = String(json.run_id || "current");
+      if (json.run) {
+        setHistoryRuns((prev) => [json.run as HistoryRun, ...prev.filter((r) => r.run_id !== runId)]);
+      }
+      setActiveRunId(runId);
       setDashboardCache((prev) => {
         const next = { ...prev };
         delete next.current;
+        delete next[runId];
         return next;
       });
       setChunksCache({});
-      location.hash = "#/run";
+      location.hash = runId === "current" ? "#/run" : `#/run?run=${encodeURIComponent(runId)}`;
+      void fetchHistory(false);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Error", "error");
     }
@@ -267,23 +297,12 @@ export function App() {
           t={t}
           onOpenPaper={openPaper}
           onFinished={async () => {
-            await refreshDashboard(true, "current");
+            const completedRunId = activeRunId;
+            await refreshDashboard(true, completedRunId);
             await fetchHistory();
-            try {
-              const res = await fetch("/api/history");
-              if (res.ok) {
-                const j = await res.json();
-                const latestId = j.runs?.[0]?.run_id;
-                if (latestId && parseHash(location.hash).route === "run") {
-                  setActiveRunId(latestId);
-                  location.hash = `#/run?run=${encodeURIComponent(latestId)}`;
-                }
-              }
-            } catch {
-              // ignore
-            }
           }}
           runId={activeRunId}
+          runStatus={historyRuns.find((run) => run.run_id === activeRunId)?.status}
           dashboard={data}
         />
       );

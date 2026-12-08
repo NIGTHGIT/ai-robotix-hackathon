@@ -180,6 +180,7 @@ def test_3_semantic_deduplication_merges_equivalent_and_preserves_distinct():
 
 def test_4_independent_dossier_indicators_separate_cits_from_claims():
     c = _chunk("p::p1::c0", "paper.pdf", 1, "Results", "Median sensitivity was 70% across eight cancers.")
+    c.paper_id = "02_Cohen_2018_CancerSEEK"
     dos = ReviewDossier(
         paper_id="02_Cohen_2018_CancerSEEK",
         summary="s",
@@ -254,11 +255,36 @@ def test_5_three_level_verification_and_sample_discrepancies():
         ],
     )
     build_three_level_verification(dos, {"csv_checks": ["PASS: data/figure_1b.csv"], "r_and_code_checks": ["No code supplied"]})
-    assert len(dos.verification_levels) == 3
+    assert len(dos.verification_levels) == 4
+    assert [lvl.level for lvl in dos.verification_levels] == [
+        "documental_validation",
+        "quantitative_consistency",
+        "independent_recalculation",
+        "computational_reproduction",
+    ]
     assert dos.verification_levels[0].performed is True
-    assert dos.verification_levels[1].performed is True
-    assert dos.verification_levels[2].performed is False
-    assert dos.verification_levels[2].status == "not_reproducible"
+    assert dos.verification_levels[2].performed is True
+    assert dos.verification_levels[3].performed is False
+    assert dos.verification_levels[3].status == "not_reproducible"
+    assert "no se suministró código ejecutable" in dos.verification_levels[3].method.lower()
+
+    # A supplied table alone is not an independent recalculation.
+    no_recalculation = ReviewDossier(
+        paper_id="table-only", summary="s", main_claims=["c"],
+        evidence_check=[], data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(), questions_for_authors=[],
+        recommendation="Minor revision", confidence="Low", recommendation_rationale="r",
+    )
+    build_three_level_verification(no_recalculation, {"csv_checks": ["PASS: data/table.csv"]})
+    assert no_recalculation.verification_levels[2].performed is False
+
+    build_three_level_verification(
+        dos,
+        {"csv_checks": ["data/figure_1b.csv"], "r_and_code_checks": ["code/analysis.py: code script (8 lines)"]},
+    )
+    assert dos.verification_levels[3].performed is False
+    assert dos.verification_levels[3].status == "not_performed"
+    assert "no ofrece aislamiento seguro" in dos.verification_levels[3].method.lower()
 
     classify_sample_discrepancies(dos)
     assert len(dos.sample_discrepancies) == 1

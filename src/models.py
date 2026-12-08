@@ -355,6 +355,28 @@ class EvidenceChunk(BaseModel):
     text: str
 
 
+EvidenceLifecycleState = Literal[
+    "CANDIDATE_FOUND",
+    "LOCATION_VERIFIED",
+    "TEXT_VERIFIED",
+    "RELEVANCE_VERIFIED",
+    "SUPPORTS_CLAIM",
+    "PARTIALLY_SUPPORTS",
+    "CONTRADICTS_CLAIM",
+    "REJECTED",
+    "UNAVAILABLE",
+]
+
+
+class EvidenceValidationEvent(BaseModel):
+    """One ordered, inspectable transition in the evidence validation lifecycle."""
+
+    state: EvidenceLifecycleState
+    method: str
+    passed: bool | None = None
+    rationale: str = ""
+
+
 class Citation(BaseModel):
     """Exact traceable reference to an indexed chunk and verbatim quote."""
 
@@ -412,15 +434,28 @@ class Citation(BaseModel):
         "SUPPORTS_CLAIM",
         "REJECTED",
     ] = "RETRIEVED"
+    lifecycle_state: EvidenceLifecycleState = "CANDIDATE_FOUND"
+    validation_history: list[EvidenceValidationEvent] = Field(default_factory=list)
+    # Independent evidence checks. ``verified`` remains a legacy grounding flag;
+    # it must not be read as proof that a scientific claim is supported.
+    text_exists: bool = False
+    location_correct: bool = False
+    source_correct: bool = False
+    claim_relevant: bool = False
+    claim_supported: bool = False
 
 
 EvidenceStateType = Literal[
+    "CANDIDATE_FOUND",
     "RETRIEVED",
     "LOCATION_VERIFIED",
     "TEXT_VERIFIED",
     "RELEVANCE_VERIFIED",
     "SUPPORTS_CLAIM",
+    "PARTIALLY_SUPPORTS",
+    "CONTRADICTS_CLAIM",
     "REJECTED",
+    "UNAVAILABLE",
 ]
 
 
@@ -439,6 +474,11 @@ class EvidenceCandidate(BaseModel):
     relevance_verified: bool = False
     supports_claim: bool = False
     rejection_reason: str = ""
+    lifecycle_state: EvidenceLifecycleState = "CANDIDATE_FOUND"
+    validation_history: list[EvidenceValidationEvent] = Field(default_factory=list)
+    source_correct: bool = False
+    location_correct: bool = False
+    claim_supported: bool = False
 
 
 class CanonicalClaimRecord(BaseModel):
@@ -481,9 +521,14 @@ class DossierIndicators(BaseModel):
 
 
 class DataVerificationLevel(BaseModel):
-    """Explicit 3-level verification record (documental, recalculation, computational)."""
+    """Explicit 4-level verification record (documental, quantitative consistency, recalculation, computational)."""
 
-    level: Literal["documental_validation", "independent_recalculation", "computational_reproduction"]
+    level: Literal[
+        "documental_validation",
+        "quantitative_consistency",
+        "independent_recalculation",
+        "computational_reproduction",
+    ]
     label: str
     performed: bool = False
     data_used: str = ""
@@ -524,10 +569,42 @@ class InternalContradiction(BaseModel):
     sections_involved: list[str] = Field(default_factory=list)
     snippets: list[str] = Field(default_factory=list)
     locations: list[str] = Field(default_factory=list)
+    compared_values: list[str] = Field(default_factory=list)
     discrepancy_type: str = "numeric_contradiction"
     severity: Literal["high", "medium", "low"] = "high"
     resolution_status: Literal["unresolved", "reconciled", "flagged_for_authors"] = "unresolved"
     explanation: str = ""
+
+
+class ConfidenceBreakdown(BaseModel):
+    """Separated confidence calibration across extraction, evidence, methodology, and recommendation."""
+
+    documental_extraction: ConfidenceType = "Medium"
+    evidence_verification: ConfidenceType = "Medium"
+    methodological_evaluation: ConfidenceType = "Medium"
+    editorial_recommendation: ConfidenceType = "Medium"
+    overall: ConfidenceType = "Medium"
+    rationale: str = ""
+
+
+class PrePublicationCheckItem(BaseModel):
+    """Single invariant check in the mandatory pre-publication gate."""
+
+    check_id: str
+    name: str
+    passed: bool
+    blocking: bool = False
+    auto_repaired: bool = False
+    details: str = ""
+
+
+class PrePublicationReport(BaseModel):
+    """Mandatory pre-publication validation report."""
+
+    passed: bool = True
+    blocking_errors: list[str] = Field(default_factory=list)
+    pending_issues: list[str] = Field(default_factory=list)
+    checks: list[PrePublicationCheckItem] = Field(default_factory=list)
 
 
 class ContextCoverageStats(BaseModel):
@@ -596,11 +673,27 @@ class MetricSpec(BaseModel):
     unit: str = ""
     denominator: str = ""
     population: str = ""
+    sample_size: str = ""
+    statistical_model: str = ""
+    subgroup: str = ""
+    follow_up_period: str = ""
     inclusion_criteria: str = ""
     calculation_method: str = ""
     aggregation_level: str = ""
     confidence_interval: str = ""
+    document_version: str = ""
     source_location: str = ""
+
+
+DifferenceCategory = Literal[
+    "real_contradiction",
+    "population_difference",
+    "methodology_difference",
+    "rounding_difference",
+    "text_table_figure_difference",
+    "insufficient_information",
+    "consistent",
+]
 
 
 class MetricComparison(BaseModel):
@@ -611,6 +704,7 @@ class MetricComparison(BaseModel):
     recomputed: MetricSpec = Field(default_factory=MetricSpec)
     comparability: ComparabilityStatus = "uncertain"
     comparability_reason: str = ""
+    difference_category: DifferenceCategory = "insufficient_information"
     differences: list[str] = Field(default_factory=list)
     status: MetricStatus = "inconclusive"
     explanation: str = ""
@@ -963,8 +1057,15 @@ class QuantitativeCheck(BaseModel):
     calculation_method: str = ""
     aggregation_level: str = ""
     confidence_interval: str = ""
+    p_value: str = ""
+    sample_size: str = ""
+    statistical_model: str = ""
+    associated_table_or_figure: str = ""
     comparability: ComparabilityStatus = "uncertain"
     comparability_reason: str = ""
+    discrepancy_classification: Literal[
+        "CONFIRMED_ERROR", "APPARENT_DISCREPANCY", "EXPLAINED_DIFFERENCE", "UNRESOLVED"
+    ] = "UNRESOLVED"
 
     @field_validator("status", mode="before")
     @classmethod
@@ -1085,6 +1186,9 @@ class ReviewDossier(BaseModel):
     is_assisted_recommendation: bool = True
     internal_contradictions: list[InternalContradiction] = Field(default_factory=list)
     context_coverage: ContextCoverageStats | None = None
+    confidence_breakdown: ConfidenceBreakdown | None = None
+    problem_classification: dict[str, list[str]] = Field(default_factory=dict)
+    pre_publication_report: PrePublicationReport | None = None
 
     @field_validator("recommendation", mode="before")
     @classmethod

@@ -131,7 +131,7 @@ def test_meigs_golden_checks_and_citations(tmp_path: Path) -> None:
     assert "incident_diabetes_cases=255" in text
     assert "17 (80.0)" in text
     assert "4.1%" in text
-    assert "correction.pdf" in text
+    assert "correction.pdf" not in (paper_out / "chunks.jsonl").read_text(encoding="utf-8")
     assert all(cit["verified"] for check in dossier["evidence_check"] for cit in check["citations"])
     assert any("Supplementary appendix" in x for x in dossier["data_and_code_check"]["could_not_run"])
     assert any("controlled access" in x.lower() for x in dossier["data_and_code_check"]["could_not_run"])
@@ -151,7 +151,7 @@ def test_pipeline_writes_fallback_for_broken_paper(tmp_path: Path) -> None:
     assert dossier["evidence_check"][0]["verdict"] == "Cannot be assessed"
 
 
-def test_generic_data_checker_and_code_sandbox(tmp_path: Path) -> None:
+def test_generic_data_checker_reports_untrusted_code_as_unassessed(tmp_path: Path) -> None:
     from data_checker import inspect_paper_assets
 
     paper = tmp_path / "synthetic_paper"
@@ -170,7 +170,24 @@ def test_generic_data_checker_and_code_sandbox(tmp_path: Path) -> None:
     assert "out-of-range percentage 142.0" in joined
     assert "outside CI [1.6, 2.1]" in joined
     assert "chi2=" in joined
-    assert "code/reproduce.py:L1 executed cleanly" in joined
+    assert "code/reproduce.py: code was not executed" in joined
+
+
+def test_prohibited_assessment_paths_and_titles_are_recognized(tmp_path: Path) -> None:
+    from indexer import is_prohibited_assessment_file
+
+    assert is_prohibited_assessment_file(Path("supplements/correction.pdf"))
+    assert is_prohibited_assessment_file(Path("reviews/peer_review.txt"))
+    assert is_prohibited_assessment_file(Path("analysis/reanalysis.R"))
+    assert not is_prohibited_assessment_file(Path("supplements/table_s1.xlsx"))
+
+    generic_name = tmp_path / "notes.md"
+    generic_name.write_text("# Peer review report\nReviewer comments follow.", encoding="utf-8")
+    assert is_prohibited_assessment_file(Path("notes.md"), file_path=generic_name)
+
+    ordinary_supplement = tmp_path / "supplement.md"
+    ordinary_supplement.write_text("# Supplementary methods\nAdditional methods and data.", encoding="utf-8")
+    assert not is_prohibited_assessment_file(Path("supplement.md"), file_path=ordinary_supplement)
 
 
 def test_summary_clamp_and_disk_cache(tmp_path: Path) -> None:
@@ -190,6 +207,17 @@ def test_summary_clamp_and_disk_cache(tmp_path: Path) -> None:
     meta2 = run_pipeline(collection, out_dir, dry_run=True, use_cache=True)
     assert meta1["cache_hits"] == 0
     assert meta2["cache_hits"] == 1
+    assert set(meta1["claim_metrics"]) == {"total", "verified", "partially_supported", "contradicted", "cannot_be_assessed"}
+    assert set(meta1["evidence_validation"]) == {
+        "total_candidates", "candidate_found", "location_verified", "text_verified",
+        "relevance_verified", "supports_claim", "rejected",
+    }
+    assert set(meta1["verification_level_metrics"]) == {
+        "documental_validation",
+        "quantitative_consistency",
+        "independent_recalculation",
+        "computational_reproduction",
+    }
     assert (out_dir / "run_stats.json").is_file()
     assert (out_dir / "collection_summary.md").is_file()
 
@@ -249,7 +277,8 @@ def test_synthetic_end_to_end_pdf_csv_code(tmp_path: Path) -> None:
     assert (out / "run_stats.json").is_file()
     rep = json.loads((out / "Synthetic_ML_Paper" / "report.json").read_text())
     assert rep["evidence_check"][0]["citations"][0]["verified"] is True
-    assert any("acc=0.92" in x for x in rep["data_and_code_check"]["verified"])
+    assert any("code was not executed" in x for x in rep["data_and_code_check"]["could_not_run"])
+    assert not any("acc=0.92" in x for x in rep["data_and_code_check"]["verified"])
 
 
 def test_error_classification_context_budget_and_no_fallback_cache(tmp_path: Path) -> None:

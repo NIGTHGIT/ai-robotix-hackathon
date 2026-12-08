@@ -14,7 +14,7 @@ from typing import Any
 
 from models import EvidenceChunk
 
-EXTRACTION_CACHE_VERSION = "2026-12-07.phase7.v1"
+EXTRACTION_CACHE_VERSION = "2026-12-08.phase10.v1"
 
 
 @dataclass(frozen=True)

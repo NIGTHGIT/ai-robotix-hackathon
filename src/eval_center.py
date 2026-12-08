@@ -90,8 +90,8 @@ CRITERIA_META: list[dict[str, object]] = [
         "name_es": "Reproducibilidad",
         "name_en": "Reproducibility",
         "weight": 10.0,
-        "description_es": "Repetibilidad determinista, aislamiento de sandbox sin fuga de claves y suite automatizada.",
-        "description_en": "Deterministic repeatability, secret-free sandbox isolation, and automated test suite.",
+        "description_es": "Repetibilidad determinista, no ejecución de código no confiable y suite automatizada.",
+        "description_en": "Deterministic repeatability, non-execution of untrusted code, and automated test suite.",
     },
     {
         "id": "presentation_clarity",
@@ -858,14 +858,17 @@ def run_evaluation_suite(out_dir: Path, target_speed_s: float = 5.0) -> dict[str
         ))
 
         t_f2 = time.perf_counter()
-        f2_pass = any("sandbox_clean=1" in g for g in sandbox_assets["generic_checks"])
+        f2_pass = any(
+            "code was not executed because this runner has no isolated sandbox" in g
+            for g in sandbox_assets["generic_checks"]
+        )
         tests.append(_subtest(
-            "F2_sandbox_isolation", "reproducibility",
-            "Aislamiento de sandbox para código de artículos",
-            "Ejecuta script en sandbox y verifica que OPENAI_API_KEY y GEMINI_API_KEY no estén expuestas.",
+            "F2_untrusted_code_not_executed", "reproducibility",
+            "El código de artículos no se ejecuta en el host",
+            "Comprueba que los scripts de la colección se reporten como no evaluados sin un sandbox aislado.",
             3.0,
-            "sandbox_clean=1 sin claves en os.environ",
-            f"isolated={f2_pass}",
+            "code was not executed because this runner has no isolated sandbox",
+            f"not_executed={f2_pass}",
             "PASS" if f2_pass else "FAIL",
             "; ".join(sandbox_assets["generic_checks"]),
             (time.perf_counter() - t_f2) * 1000,

@@ -28,6 +28,44 @@ TEXT_EXTS = {".md", ".txt", ".rd", ".json", ".yaml", ".yml"}
 CODE_EXTS = {".r", ".py", ".sh", ".m", ".jl"}
 TEXT_NAMES = {"DESCRIPTION", "LICENSE", "README"}
 
+_PROHIBITED_ASSESSMENT_PARTS = re.compile(
+    r"(?:^|[^a-z0-9])(?:correction|errat(?:um|a)?|retraction|replication|reanalysis|peer[ _-]?review|commentary)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_PROHIBITED_ASSESSMENT_TITLE = re.compile(
+    r"^(?:author\s+correction|correction\s+(?:to|of|for)\b|errat(?:um|a)\b|retraction\b|"
+    r"peer\s+review(?:\s+report)?\b|reviewer\s+(?:report|comments?)\b|response\s+to\s+reviewers\b|"
+    r"commentary\b|replication\s+(?:study|of)\b|reanalysis\s+(?:of|study)\b)",
+    re.IGNORECASE,
+)
+_PROHIBITED_ASSESSMENT_REFERENCE = re.compile(
+    r"(?:correction|errat(?:um|a)?|retraction|replication|reanalysis|peer[ _-]?review|commentary)"
+    r"[^\n]{0,160}\.(?:pdf|md|txt|html?)\b",
+    re.IGNORECASE,
+)
+
+
+def is_prohibited_assessment_file(path: Path, *, file_path: Path | None = None) -> bool:
+    """Exclude prohibited assessments by filename and, when available, document title."""
+    if any(_PROHIBITED_ASSESSMENT_PARTS.search(part) for part in path.parts):
+        return True
+    if file_path is None or file_path.suffix.lower() not in {".pdf", ".md", ".txt", ".rd"}:
+        return False
+
+    try:
+        if file_path.suffix.lower() == ".pdf":
+            import pymupdf
+
+            with pymupdf.open(file_path) as doc:
+                header = doc[0].get_text("text") if len(doc) else ""
+        else:
+            header = "\n".join(file_path.read_text(encoding="utf-8", errors="replace").splitlines()[:12])
+    except Exception:
+        return False
+
+    title_lines = [re.sub(r"^\s*#+\s*", "", line).strip() for line in header.splitlines() if line.strip()]
+    return any(_PROHIBITED_ASSESSMENT_TITLE.search(line) for line in title_lines[:8])
+
 
 def _detect_section(text: str, current_section: str) -> str:
     """Detect the latest section heading in a page's lines."""
@@ -149,6 +187,11 @@ def index_csv_or_text(
     """Index a CSV, TSV, R doc, code, or text file with exact 1-based line ranges."""
     raw = file_path.read_text(encoding="utf-8", errors="replace")
     lines = raw.splitlines()[:max_lines]
+    if file_path.stem.upper() == "README":
+        # README metadata may point to a prohibited assessment file. Keep the
+        # rest of the README, but do not expose that assessment or its contents
+        # to the reviewer through an indexed reference line.
+        lines = [line for line in lines if not _PROHIBITED_ASSESSMENT_REFERENCE.search(line)]
     if not lines:
         return []
 
@@ -423,7 +466,10 @@ def index_paper_folder(paper_dir: Path, *, use_extraction_cache: bool = True) ->
     files = [
         (path, path.relative_to(paper_dir).as_posix())
         for path in sorted(paper_dir.rglob("*"))
-        if path.is_file() and "__pycache__" not in path.parts and not any(p.startswith(".") for p in path.relative_to(paper_dir).parts)
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and not any(p.startswith(".") for p in path.relative_to(paper_dir).parts)
+        and not is_prohibited_assessment_file(path.relative_to(paper_dir), file_path=path)
     ]
     if not files:
         return []

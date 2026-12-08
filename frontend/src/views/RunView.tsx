@@ -26,6 +26,7 @@ interface Props {
   onFinished: () => void;
   runId?: string;
   dashboard?: DashboardData | null;
+  runStatus?: "running" | "completed" | "failed";
 }
 
 const STAGE_KEYS = ["stage_index", "stage_data", "stage_draft", "stage_critic", "stage_verify", "stage_done"] as const;
@@ -66,7 +67,7 @@ function Stat({ icon: Icon, label, value, tone }: { icon: typeof Clock; label: s
   );
 }
 
-export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props) {
+export function RunView({ t, onOpenPaper, onFinished, runId, dashboard, runStatus }: Props) {
   const [status, setStatus] = useState<RunStatus | null>(null);
   const [dash, setDash] = useState<DashboardData | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -75,13 +76,15 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
   onFinishedRef.current = onFinished;
 
   const historical = Boolean(runId && runId !== "current");
+  const liveHistorical = historical && runStatus === "running";
 
   useEffect(() => {
-    if (historical) return;
+    if (historical && !liveHistorical) return;
     let active = true;
+    const runQuery = historical ? `?run=${encodeURIComponent(runId || "")}` : "";
     const poll = async () => {
       try {
-        const [sRes, dRes] = await Promise.all([fetch("/api/status"), fetch("/api/dashboard")]);
+        const [sRes, dRes] = await Promise.all([fetch(`/api/status${runQuery}`), fetch(`/api/dashboard${runQuery}`)]);
         if (!active) return;
         if (!sRes.ok || !dRes.ok) throw new Error(`HTTP ${sRes.status}/${dRes.status}`);
         const sJson: RunStatus = await sRes.json();
@@ -89,7 +92,7 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
         setStatus(sJson);
         setDash(dJson);
         setFetchError(null);
-        if (!sJson.running && sJson.stage === "done" && !finishedRef.current) {
+        if (!sJson.running && sJson.stage === "done" && !finishedRef.current && (!historical || runStatus === "running")) {
           finishedRef.current = true;
           onFinishedRef.current();
         }
@@ -101,9 +104,10 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
     poll();
     const timer = window.setInterval(poll, 1000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [historical]);
+  }, [historical, liveHistorical, runId, runStatus]);
 
-  const effectiveDash = historical ? dashboard || null : dash;
+  const staticHistorical = historical && !liveHistorical;
+  const effectiveDash = staticHistorical ? dashboard || null : dash || dashboard || null;
   const metrics = effectiveDash?.metrics || {};
   const paperCount = metrics.papers_count ?? (effectiveDash?.papers?.length || Object.keys(metrics.per_paper || {}).length || 0);
 
@@ -121,13 +125,13 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
     metrics.mode ||
     (effectiveDash?.active_provider ? `${effectiveDash.active_provider}:${effectiveDash.active_model || ""}`.replace(/:$/, "") : "");
 
-  const statusView: RunStatus | null = historical
+  const statusView: RunStatus | null = staticHistorical
     ? {
         running: false,
         source: "",
         mode: resolvedMode,
-        stage: "done",
-        status_message: t("run_historical_note"),
+        stage: runStatus === "failed" ? "error" : "done",
+        status_message: runStatus === "failed" ? t("run_finished_with_failures") : t("run_historical_note"),
         current_paper: null,
         completed_papers: metrics.papers_completed ?? paperCount,
         total_papers: paperCount,
@@ -139,14 +143,17 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
     : status;
 
   const papers = Object.entries(statusView?.paper_statuses || {});
-  const running = historical ? false : Boolean(statusView?.running);
-  const finished = historical || (!running && statusView?.stage === "done");
+  const running = Boolean(statusView?.running);
+  const finished = staticHistorical || (!running && statusView?.stage === "done");
   const activeIdx = activeStageIndex(statusView?.stage);
   const showTotals = finished && (metrics.input_tokens != null || metrics.cost_usd != null);
-  const failedCount = Math.max(metrics.papers_failed ?? 0, Object.values(metrics.per_paper || {}).filter((v) => v.status === "contingency").length);
+  const failedCount = Math.max(runStatus === "failed" ? 1 : 0, metrics.papers_failed ?? 0, Object.values(metrics.per_paper || {}).filter((v) => v.status === "contingency").length);
   const totalCount = metrics.papers_count ?? (papers.length || statusView?.total_papers || 0);
   const completedCount = metrics.papers_completed ?? Math.max(totalCount - failedCount, 0);
-  const progressPct = historical ? 100 : (statusView?.progress_pct ?? 0);
+  const progressPct = staticHistorical ? 100 : (statusView?.progress_pct ?? 0);
+  const progressLabel = staticHistorical
+    ? t("run_attempt_finished")
+    : t("run_progress", { done: statusView?.completed_papers ?? 0, total: statusView?.total_papers ?? 0 });
 
   return (
     <div className="space-y-4">
@@ -155,23 +162,35 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0">
               <div className="inline-flex items-center gap-2 rounded-full border border-primary/25 bg-primary/10 px-2.5 py-1 text-[10px] font-semibold tracking-[0.16em] text-primary uppercase">
-                {historical ? <History className="size-3" aria-hidden="true" /> : <Loader2 className={cn("size-3", running && "animate-spin")} aria-hidden="true" />}
-                {historical ? t("run_historical_badge") : t("run_title")}
+                {staticHistorical ? <History className="size-3" aria-hidden="true" /> : <Loader2 className={cn("size-3", running && "animate-spin")} aria-hidden="true" />}
+                {staticHistorical ? t("run_historical_badge") : t("run_title")}
               </div>
               <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
                 <span className="text-gradient">{t("run_title")}</span>
               </h1>
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <Badge variant="secondary" className="font-mono text-[11px] font-normal">
-                  {statusView?.mode || (historical ? t("run_historical_badge") : "idle")}
+                  {statusView?.mode || (staticHistorical ? t("run_historical_badge") : "idle")}
                 </Badge>
-                {historical && statusView?.mode && (
+                {staticHistorical && statusView?.mode && (
                   <Badge variant="outline" className="text-[11px] font-normal">
                     {t("run_historical_badge")}
                   </Badge>
                 )}
                 {running && <Badge variant="outline" className="gap-1.5 rounded-full border-emerald-500/30 bg-emerald-500/10 font-normal text-emerald-700 dark:text-emerald-300"><span className="size-1.5 rounded-full bg-emerald-500 animate-pulse-soft" aria-hidden="true" /> Live</Badge>}
-                {finished && !running && <Badge variant="outline" className="rounded-full border-emerald-500/30 bg-emerald-500/10 font-normal text-emerald-700 dark:text-emerald-300">{t("run_finished")}</Badge>}
+                {finished && !running && (
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      "rounded-full font-normal",
+                      failedCount > 0
+                        ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                        : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                    )}
+                  >
+                    {failedCount > 0 ? t("run_finished_with_failures") : t("run_finished")}
+                  </Badge>
+                )}
               </div>
             </div>
             <div className="text-right text-sm text-muted-foreground">
@@ -182,13 +201,17 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
 
           <div className="mt-5">
             <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium">
-              <span className="text-muted-foreground">{t("run_progress", { done: statusView?.completed_papers ?? 0, total: statusView?.total_papers ?? 0 })}</span>
+              <span className="text-muted-foreground">{progressLabel}</span>
               <span className="font-mono">{Math.round(progressPct)}%</span>
             </div>
             <Progress
               value={progressPct}
               aria-label={t("run_progress", { done: statusView?.completed_papers ?? 0, total: statusView?.total_papers ?? 0 })}
-              className={cn("h-2.5", finished && "[&>[data-slot=progress-indicator]]:bg-gradient-to-r [&>[data-slot=progress-indicator]]:from-emerald-500 [&>[data-slot=progress-indicator]]:to-cyan-400")}
+              className={cn(
+                "h-2.5",
+                finished && failedCount === 0 && "[&>[data-slot=progress-indicator]]:bg-gradient-to-r [&>[data-slot=progress-indicator]]:from-emerald-500 [&>[data-slot=progress-indicator]]:to-cyan-400",
+                finished && failedCount > 0 && "[&>[data-slot=progress-indicator]]:bg-amber-500",
+              )}
             />
           </div>
 

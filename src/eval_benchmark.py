@@ -224,12 +224,12 @@ def run_independent_benchmark() -> dict[str, object]:
         verdict_total += 1; verdict_correct += int(adv2_ok)
         adversarial_results.append({"case": "Cita respalda solo una parte (subclaims)", "passed": adv2_ok, "verdict": v_adv2.evidence_check[0].verdict})
 
-        # Adv 3: Wrong page / non-existent chunk_id -> rejected (TN) & Cannot be assessed
+        # Adv 3: Fabricated quote and non-existent page -> rejected (TN) & Cannot be assessed
         d_adv3 = ReviewDossier(
-            paper_id="03_Agri_Nitrogen_Yield", summary="s", main_claims=["Maize yielded 9.4 t/ha."],
+            paper_id="03_Agri_Nitrogen_Yield", summary="s", main_claims=["Maize yielded 10.9 t/ha."],
             evidence_check=[ClaimCheck(
-                claim_number=1, claim_text="Maize yielded 9.4 t/ha.", verdict="Verified", rationale="Wrong page",
-                citations=[Citation(chunk_id="03_Agri_Nitrogen_Yield::paper.pdf::p99::c0", source_file="paper.pdf", location="p99", evidence_quote="yielded 9.4 t/ha")],
+                claim_number=1, claim_text="Maize yielded 10.9 t/ha.", verdict="Verified", rationale="Fabricated quote and wrong page",
+                citations=[Citation(chunk_id="03_Agri_Nitrogen_Yield::paper.pdf::p99::c0", source_file="paper.pdf", location="p99", evidence_quote="yielded 10.9 t/ha")],
             )],
             data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
             questions_for_authors=["q"], recommendation="Minor revision", confidence="Low", recommendation_rationale="r",

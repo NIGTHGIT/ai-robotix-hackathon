@@ -328,6 +328,25 @@ def test_run_manifest_distinguishes_fresh_replay_and_changes():
     assert classify_run_kind(cfg_changed, [base]) == ("config_changed", "r1")
 
 
+def test_paper_cache_key_changes_when_same_size_content_changes(tmp_path: Path):
+    from main import _hash_paper_dir
+    import os
+
+    paper = tmp_path / "paper"
+    paper.mkdir()
+    source = paper / "paper.txt"
+    source.write_text("claim A", encoding="utf-8")
+    original_stat = source.stat()
+    first = _hash_paper_dir(paper, "model-x", False)
+
+    source.write_text("claim B", encoding="utf-8")
+    assert source.stat().st_size == original_stat.st_size
+    os.utime(source, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    second = _hash_paper_dir(paper, "model-x", False)
+
+    assert first != second
+
+
 @pytest.mark.skipif(not PAPERS_DIR.is_dir(), reason="Sample papers directory not present")
 def test_stability_benchmark_5_repeats_meets_phase10_targets():
     report = run_stability_benchmark(PAPERS_DIR, repeats=5)

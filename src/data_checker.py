@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 import csv
-import json
 import re
-import shutil
-import subprocess
-import sys
-import tempfile
 from pathlib import Path
 
 import openpyxl
 import xlrd
 
-from indexer import extract_pdf_pages
+from indexer import extract_pdf_pages, is_prohibited_assessment_file
 
 CI_PATTERN = re.compile(
     r"(-?\d+\.\d+)\s*\(\s*(?:95%\s*CI[,:\s]+)?(-?\d+\.\d+)\s*(?:to|[-–,])\s*(-?\d+\.\d+)\s*\)",
@@ -412,67 +407,14 @@ def _generic_pdf_checks(
     return findings
 
 
-def _run_code_sandbox(script_path: Path, paper_dir: Path, rel: str) -> str:
-    """Execute Python, Jupyter (.ipynb), or R scripts in an isolated temp dir with timeout and no network env."""
-    ext = script_path.suffix.lower()
-    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONNOUSERSITE": "0"}
-
-    if ext == ".py":
-        try:
-            proc = subprocess.run(
-                [sys.executable, str(script_path)],
-                cwd=str(paper_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if proc.returncode == 0:
-                out_preview = (proc.stdout or "").strip().splitlines()[:2]
-                return f"PASS: {rel}:L1 executed cleanly (exit=0). Output: {' | '.join(out_preview)}"
-            err_preview = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:]
-            return f"FAIL: {rel}:L1 exited with code {proc.returncode}: {' '.join(err_preview)}"
-        except subprocess.TimeoutExpired:
-            return f"FAIL: {rel}:L1 timed out after 10s sandbox limit."
-        except Exception as exc:
-            return f"UNASSESSED: {rel}:L1 could not run ({exc})."
-
-    if ext == ".ipynb":
-        try:
-            nb = json.loads(script_path.read_text(encoding="utf-8", errors="replace"))
-            code_cells = [
-                "".join(c.get("source", [])) if isinstance(c.get("source"), list) else str(c.get("source", ""))
-                for c in nb.get("cells", []) if c.get("cell_type") == "code"
-            ]
-            combined = "\n\n".join(code_cells).strip()
-            if not combined:
-                return f"UNASSESSED: {rel}: no executable code cells found."
-            with tempfile.NamedTemporaryFile("w", suffix=".py", dir=str(paper_dir), delete=True, encoding="utf-8") as tmp:
-                tmp.write(combined)
-                tmp.flush()
-                proc = subprocess.run([sys.executable, tmp.name], cwd=str(paper_dir), env=env, capture_output=True, text=True, timeout=10, check=False)
-            return f"PASS: {rel} notebook cells executed (exit=0)." if proc.returncode == 0 else f"FAIL: {rel} notebook exited {proc.returncode}."
-        except Exception as exc:
-            return f"UNASSESSED: {rel} could not run ({exc})."
-
-    if ext == ".r":
-        rscript = shutil.which("Rscript")
-        if not rscript:
-            return f"UNASSESSED: {rel} could not run (Rscript binary not installed in environment)."
-        try:
-            proc = subprocess.run([rscript, str(script_path)], cwd=str(paper_dir), env=env, capture_output=True, text=True, timeout=10, check=False)
-            return f"PASS: {rel}:L1 executed via Rscript (exit=0)." if proc.returncode == 0 else f"FAIL: {rel}:L1 Rscript exited {proc.returncode}."
-        except Exception as exc:
-            return f"UNASSESSED: {rel} could not run ({exc})."
-
-    return f"UNASSESSED: {rel} ({ext}) could not run (no sandbox runner for this language)."
+def _report_code_not_executed(rel: str) -> str:
+    """Report that supplied code was not run because no isolated runner is available."""
+    return f"UNASSESSED: {rel}: code was not executed because this runner has no isolated sandbox."
 
 
 def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
     """Inventory and deterministically inspect data, supplements, and code in a paper folder."""
     report: dict[str, list] = {
-        "corrections_found": [],
         "csv_checks": [],
         "excel_checks": [],
         "r_and_code_checks": [],
@@ -485,10 +427,9 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
         if not path.is_file() or "__pycache__" in path.parts or any(p.startswith(".") for p in path.relative_to(paper_dir).parts):
             continue
         rel = path.relative_to(paper_dir).as_posix()
+        if is_prohibited_assessment_file(Path(rel), file_path=path):
+            continue
         ext = path.suffix.lower()
-
-        if "correction" in path.name.lower() or "errat" in path.name.lower():
-            report["corrections_found"].append(rel)
 
         if ext in {".csv", ".tsv"}:
             delim = "\t" if ext == ".tsv" else ","
@@ -731,10 +672,13 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
         elif ext in {".py", ".ipynb", ".r", ".m", ".jl", ".sh"}:
             lines = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
             report["r_and_code_checks"].append(f"{rel}: code script ({lines} lines)")
-            report["generic_checks"].append(_run_code_sandbox(path, paper_dir, rel))
+            report["generic_checks"].append(_report_code_not_executed(rel))
 
-    # Generic PDF checks across all PDFs (main paper + corrections)
-    pdf_files = sorted(p for p in paper_dir.rglob("*.pdf") if p.is_file())
+    # Only inspect permitted paper/supplement files; third-party assessments are excluded.
+    pdf_files = sorted(
+        p for p in paper_dir.rglob("*.pdf")
+        if p.is_file() and not is_prohibited_assessment_file(p.relative_to(paper_dir), file_path=p)
+    )
     main_pdf = next((p for p in pdf_files if p.name.lower() == "paper.pdf"), None)
     if main_pdf is None:
         root_pdfs = [p for p in paper_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"]
@@ -752,21 +696,6 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
             )
         except Exception as exc:
             report["unreadable_or_binary"].append(f"presente pero no legible: {main_pdf.name} ({exc}); las afirmaciones que dependen de él quedan como Cannot be assessed.")
-
-    for corr in [p for p in pdf_files if "correction" in p.name.lower() or "errat" in p.name.lower()]:
-        try:
-            c_pages = extract_pdf_pages(corr, max_pages=10)
-            c_text = "\n".join(c_pages)
-            corr_lines = [
-                ln.strip() for ln in c_text.splitlines()
-                if any(w in ln.lower() for w in ("instead of", "should read", "should have", "incorrect", "corrected", "mislabelled", "mislabeled"))
-            ]
-            if corr_lines:
-                report["generic_checks"].append(
-                    f"PROBLEM: {corr.relative_to(paper_dir).as_posix()} PDF p. 1 correction notice: {' '.join(corr_lines[:4])[:320]}"
-                )
-        except Exception as exc:
-            report["unreadable_or_binary"].append(f"presente pero no legible: {corr.name} ({exc})")
 
     readmes = [p for p in paper_dir.rglob("README*") if p.is_file()]
     readme_text = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in readmes).lower()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -35,6 +36,13 @@ def web_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     (paper_out / "dossier.json").write_text(json.dumps({"paper_id": "demo_paper", "title": "Demo Paper"}), encoding="utf-8")
     (out_dir / "collection_summary.md").write_text("# Collection\n", encoding="utf-8")
     (out_dir / "collection_summary.json").write_text(json.dumps({"papers_reviewed": ["demo_paper"]}), encoding="utf-8")
+    (out_dir / "run_metrics.json").write_text(json.dumps({
+        "mode": "dry-run",
+        "claim_metrics": {"total": 2, "verified": 1, "partially_supported": 0, "contradicted": 0, "cannot_be_assessed": 1},
+        "evidence_validation": {"total_candidates": 3, "location_verified": 3, "text_verified": 2, "relevance_verified": 1},
+        "verification_level_metrics": {"computational_reproduction": {"papers_with_level": 1, "performed": 0, "not_performed": 1}},
+        "per_paper": {"demo_paper": {"verified_citations": 1, "total_citations": 2}},
+    }), encoding="utf-8")
 
     monkeypatch.setattr(web_mod, "UPLOADS_DIR", uploads_dir)
     server = ThreadingHTTPServer(("127.0.0.1", 0), web_mod.make_handler(out_dir))
@@ -58,6 +66,17 @@ def test_api_status_returns_valid_state(web_server: str) -> None:
     assert "running" in data
     assert "progress_pct" in data
     assert "stage" in data
+
+
+def test_eval_audit_metrics_keeps_claim_evidence_and_reproduction_counts_separate(web_server: str) -> None:
+    with _OPENER.open(f"{web_server}/api/eval/audit-metrics") as resp:
+        assert resp.status == 200
+        data = json.loads(resp.read().decode("utf-8"))
+    assert data["available"] is True
+    assert data["metrics"]["claim_metrics"]["total"] == 2
+    assert data["metrics"]["evidence_validation"]["total_candidates"] == 3
+    assert data["metrics"]["verification_level_metrics"]["computational_reproduction"]["performed"] == 0
+    assert data["metrics"]["per_paper"]["demo_paper"]["verified_citations"] == 1
 
 
 def test_api_file_serves_and_blocks_path_traversal(web_server: str) -> None:
@@ -260,6 +279,7 @@ def test_history_meta_uses_run_metrics_totals(tmp_path: Path) -> None:
                 "output_tokens": 200,
                 "papers_completed": 0,
                 "papers_failed": 1,
+                "per_paper": {"p1": {"status": "contingency"}},
             }
         ),
         encoding="utf-8",
@@ -271,4 +291,103 @@ def test_history_meta_uses_run_metrics_totals(tmp_path: Path) -> None:
     assert meta["elapsed_seconds"] == 12.5
     assert meta["cost_usd"] == 0.25
     assert meta["input_tokens"] == 1000
+    assert meta["papers_completed"] == 0
     assert meta["papers_failed"] == 1
+
+    synced = web_mod._sync_history_db(out_dir)
+    assert synced[0]["papers_completed"] == 0
+    assert synced[0]["papers_failed"] == 1
+
+
+def test_audit_history_record_is_persisted_before_completion(tmp_path: Path) -> None:
+    out_dir = tmp_path / "outputs"
+    first = web_mod._create_run_record(out_dir, "sample", "openai:test-model", ["p1", "p2"])
+    second = web_mod._create_run_record(out_dir, "sample", "openai:test-model", ["p1", "p2"])
+
+    assert first["run_id"] != second["run_id"]
+    history = web_mod._list_history_runs(out_dir)
+    first_row = next(run for run in history if run["run_id"] == first["run_id"])
+    assert first_row["status"] == "running"
+    assert first_row["papers_count"] == 2
+    assert first_row["papers_completed"] == 0
+    assert first_row["paper_statuses"] == {"p1": "queued", "p2": "queued"}
+
+    paper_out = out_dir / "p1"
+    paper_out.mkdir(parents=True)
+    (paper_out / "dossier.json").write_text(json.dumps({"paper_id": "p1"}), encoding="utf-8")
+    (paper_out / "report.json").write_text(json.dumps({"paper_id": "p1"}), encoding="utf-8")
+    finalized_id = web_mod._archive_run(
+        out_dir, source="sample", mode="openai:test-model", run_id=first["run_id"], status="completed",
+    )
+    assert finalized_id == first["run_id"]
+    history = web_mod._list_history_runs(out_dir)
+    assert sum(run["run_id"] == first["run_id"] for run in history) == 1
+    finalized = next(run for run in history if run["run_id"] == first["run_id"])
+    assert finalized["status"] == "completed"
+
+
+def test_interrupted_audit_keeps_its_id_and_becomes_failed(tmp_path: Path) -> None:
+    out_dir = tmp_path / "outputs"
+    run = web_mod._create_run_record(out_dir, "session-x", "openai:test-model", ["paper-a", "paper-b"])
+    assert web_mod._recover_interrupted_runs(out_dir) == 1
+    history = web_mod._list_history_runs(out_dir)
+    recovered = next(row for row in history if row["run_id"] == run["run_id"])
+    assert recovered["status"] == "failed"
+    assert recovered["papers_failed"] == 2
+    assert recovered["last_error"]
+
+
+def test_async_run_is_in_history_immediately_with_its_unique_id(
+    web_server: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def delayed_pipeline(*, collection_dir, out_dir, model_name, dry_run, use_cache):
+        entered.set()
+        assert release.wait(timeout=5)
+        paper_out = out_dir / "demo_paper"
+        paper_out.mkdir(parents=True, exist_ok=True)
+        (paper_out / "dossier.json").write_text(json.dumps({"paper_id": "demo_paper"}), encoding="utf-8")
+        (paper_out / "report.json").write_text(json.dumps({"paper_id": "demo_paper"}), encoding="utf-8")
+        (out_dir / "run_metrics.json").write_text(
+            json.dumps({
+                "elapsed_seconds": 1.0,
+                "papers_count": 1,
+                "papers_completed": 1,
+                "papers_failed": 0,
+                "per_paper": {"demo_paper": {"status": "ok"}},
+            }),
+            encoding="utf-8",
+        )
+        return {"papers_completed": 1, "papers_failed": 0}
+
+    monkeypatch.setattr(web_mod, "run_pipeline", delayed_pipeline)
+    req = urllib.request.Request(
+        f"{web_server}/api/run",
+        data=json.dumps({"session_id": "demo_paper", "async": True, "dry_run": True}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    started = json.loads(_OPENER.open(req).read().decode("utf-8"))
+    run_id = started["run_id"]
+    assert run_id and started["run"]["status"] == "running"
+    assert entered.wait(timeout=2)
+
+    history = json.loads(_OPENER.open(f"{web_server}/api/history").read().decode("utf-8"))["runs"]
+    row = next(run for run in history if run["run_id"] == run_id)
+    assert row["status"] == "running"
+    live = json.loads(_OPENER.open(f"{web_server}/api/status?run={run_id}").read().decode("utf-8"))
+    assert live["running"] is True
+    assert live["run_id"] == run_id
+
+    release.set()
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        history = json.loads(_OPENER.open(f"{web_server}/api/history").read().decode("utf-8"))["runs"]
+        row = next(run for run in history if run["run_id"] == run_id)
+        if row["status"] == "completed":
+            break
+        time.sleep(0.05)
+    assert row["status"] == "completed"

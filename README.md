@@ -1,6 +1,6 @@
 # PaperAudit — AI Robotix Hackathon
 
-Sistema automatizado de auditoría científica que revisa colecciones de artículos académicos, contrasta sus afirmaciones contra datos suplementarios y código, y genera *Review Dossiers* donde **cada hallazgo apunta a su fuente exacta** (cero citas fabricadas y cero búsqueda web externa durante la evaluación).
+Sistema automatizado de auditoría científica que revisa colecciones de artículos académicos, contrasta sus afirmaciones contra datos y código suministrados cuando es posible, y genera *Review Dossiers* con ubicaciones de evidencia verificables. El verificador rechaza citas que no aparecen literalmente en el fragmento indexado; esto reduce citas inventadas, pero no garantiza por sí solo que cada interpretación científica sea correcta.
 
 ---
 
@@ -18,7 +18,7 @@ ai-robotix-hackathon/
 ├── src/
 │   ├── models.py                   # Esquemas Pydantic (EvidenceChunk, Citation, ClaimCheck, ReviewDossier, CollectionSummary)
 │   ├── indexer.py                  # Indexador con proveniencia exacta (PDF, OCR fallback, CSV, Excel, .Rd, código)
-│   ├── data_checker.py             # Verificaciones deterministas en código (CSVs, PDFs, chi², IC95, sandbox .py)
+│   ├── data_checker.py             # Verificaciones deterministas (CSV, PDF, chi², IC95); el código suministrado no se ejecuta
 │   ├── verifier.py                 # Verificador determinista anti-alucinación de citas literales
 │   ├── reviewer.py                 # Ranking BM25, generación de dossier con Gemini, pasada de Revisor-Crítico y resumen
 │   ├── main.py                     # Orquestador CLI asíncrono, caché en disco por hash, reintentos y exportación
@@ -27,7 +27,7 @@ ai-robotix-hackathon/
 │   ├── src/                        # SPA en React 19 + TypeScript + Tailwind CSS v4 + Lucide
 │   └── dist/                       # Bundle de producción servido offline por src/web.py
 ├── tests/
-│   ├── test_mvp.py                 # Suite pytest del pipeline (grounding, casos dorados, sandbox, caché y fallback)
+│   ├── test_mvp.py                 # Suite pytest del pipeline (grounding, casos dorados, no ejecución de código, caché y fallback)
 │   └── test_web.py                 # Tests HTTP del servidor web (status, file con traversal, export, scan y uploads)
 └── outputs/                        # Resultados generados (git-ignored)
     ├── <paper_id>/
@@ -62,20 +62,21 @@ No delega la aritmética al LLM; ejecuta comprobaciones en Python puro:
   - Consistencia de intervalos de confianza (`ci_lower <= estimate <= ci_upper`).
   - Sumas de conteos y prueba **chi-cuadrado (`scipy.stats.chi2_contingency`)** cuando existen columnas de casos y totales.
 - **Chequeos genéricos de PDF (`_generic_pdf_checks`)**: detecta porcentajes `>100%` y estimadores fuera de sus intervalos de confianza reportados en el texto.
-- **Sandbox de código (`_run_code_sandbox`)**: si existen scripts `.py`, los ejecuta en un subproceso aislado con `timeout=10s` y registra si corrieron (`exit=0`), fallaron o excedieron el tiempo.
-- **Detección de fe de erratas y casos dorados**: identifica archivos `correction*.pdf` / `errat*` y valida el caso dorado de referencia (Meigs 2008).
+- **Código suministrado**: identifica scripts y notebooks, pero no los ejecuta. El runner actual no proporciona aislamiento seguro para código no confiable; esos resultados se reportan como `Cannot be assessed` salvo que puedan reproducirse desde los datos con verificaciones deterministas.
+- **Exclusión de evaluaciones externas**: no indexa ni analiza archivos identificados por nombre o título como peer reviews, correcciones, erratas, retractaciones, replicaciones, reanálisis o comentarios. La evaluación usa el artículo, sus datos/código y suplementos ordinarios permitidos por las reglas del hackathon.
 
 ### 4) Selección BM25, Revisión y Crítica Adversarial ([`src/reviewer.py`](src/reviewer.py))
-- **`_select_context_chunks` + `_bm25_score`**: prioriza automáticamente fe de erratas (`correction*`), datos/código, primeras páginas (`Abstract`/introducción) y ordena el resto del PDF mediante un score tipo **BM25** sobre términos de evidencia (`table`, `figure`, `ci`, `p<`, `odds`, `ratio`, `limitation`, `bias`, etc.).
+- **`_select_context_chunks` + `_bm25_score`**: prioriza datos/código permitidos, primeras páginas (`Abstract`/introducción) y ordena el resto del PDF mediante un score tipo **BM25** sobre términos de evidencia (`table`, `figure`, `ci`, `p<`, `odds`, `ratio`, `limitation`, `bias`, etc.).
 - **`review_paper_llm_with_usage`**: llama al proveedor activo (OpenAI `gpt-4.1-mini` por defecto si `OPENAI_API_KEY` está presente; Google Gemini como alternativa) con búsqueda web deshabilitada, pidiendo salida estructurada `ReviewDossier` + los hallazgos deterministas de `data_checker.py`. En OpenAI usa JSON mode y valida localmente; si el esquema falla, reintenta con el error de validación como instrucción de reparación. Extrae tokens reales de `usage` y calcula `cost_usd`, conservando el consumo incluso cuando la respuesta es rechazada.
 - **Segunda pasada de Revisor-Crítico (`CriticPassOutput`)**: evalúa el borrador en busca de sesgos metodológicos (selección, confusión, multiplicidad, sobreajuste, generalización) o afirmaciones sobrestimadas, añadiendo hallazgos `[Critic]` a `reporting_gaps` y nuevas preguntas a `questions_for_authors`.
 - **`review_paper_dry_run`**: modo determinista offline para pruebas sin API key.
 - **`build_collection_summary`**: cruza afirmaciones entre papers para detectar posibles desacuerdos numéricos y entidades/cohortes compartidas.
 
 ### 5) Verificador anti-alucinación ([`src/verifier.py`](src/verifier.py))
-Garantiza **cero citas inventadas**:
+Aplica grounding determinista y conserva solo citas que puedan verificarse contra el material indexado:
 - `verify_quote_in_chunk`: normaliza espacios, mayúsculas y guiones de salto de línea en PDFs y exige que `evidence_quote` sea **subcadena literal** del `chunk.text` citado (rechazando coincidencias aproximadas).
-- `verify_dossier_grounding`: verifica cada cita contra `chunks_by_id`, completa `pdf_page`, `printed_page`, `figure_table` y líneas exactas (`L...`), **elimina cualquier cita no verificada** y degrada a `Cannot be assessed` cualquier claim que quede sin respaldo.
+- `verify_dossier_grounding`: si la cita aparece en otro fragmento de ubicación única, corrige el `chunk_id`; para PDFs también verifica citas exactas que cruzan ventanas de contexto, reconstruyendo una página solo desde texto literal solapado. Puede reconstruir citas con puntos suspensivos solo si sus segmentos están en orden dentro de una fuente única. Si la ubicación es ambigua o el texto no aparece literalmente, no valida la cita.
+- Este control reduce referencias no localizables, pero no garantiza que la evidencia realmente sustente la interpretación científica. La última corrida completa verificó 26/50 citas (52%); véase [`RUN_DETAILS.md`](RUN_DETAILS.md).
 
 ### 6) Orquestador CLI asíncrono y caché ([`src/main.py`](src/main.py))
 - Ejecuta todos los papers en paralelo (`asyncio` + `asyncio.to_thread`, concurrencia máxima `5`).
@@ -83,7 +84,9 @@ Garantiza **cero citas inventadas**:
 - **Reintento automático**: si alguna cita falla el verificador en modo online, reintenta una vez con `repair_invalid_citations=True`.
 - **Fallback garantizado**: si un paper falla al procesarse, captura la excepción y genera igualmente un informe válido con `Cannot be assessed` y confianza `Low`.
 - **Límite de resumen**: recorta `summary` limpiamente a `≤ 150` palabras.
-- **Métricas**: guarda `outputs/run_metrics.json` y `outputs/run_stats.json` con tiempos, tokens, costo y `grounding_rate`.
+- **Métricas**: guarda `outputs/run_metrics.json` y `outputs/run_stats.json` con tiempos, tokens y costo; separa trazabilidad de citas (`grounding_stats`), resultados de afirmaciones (`claim_metrics`), etapas de candidatos de evidencia (`evidence_validation`) y nivel de validación de datos/código (`verification_level_metrics`). Sus denominadores son independientes.
+
+La auditoría de causas raíz, el alcance de las métricas y las limitaciones pendientes de esta fase están en [`docs/FASE_10_AUDITORIA.md`](docs/FASE_10_AUDITORIA.md).
 
 ### 7) Interfaz Web interactiva ([`src/web.py`](src/web.py) + [`frontend/`](frontend/src/App.tsx))
 - SPA en **React 19 + TypeScript + Tailwind CSS v4 + shadcn/ui (Radix UI) + Lucide React**, compilada en `frontend/dist/` y servida 100% offline por `web.py` (sin CDN ni fuentes remotas). Shell de producto con barra lateral de navegación (hoja deslizante en móvil), modo claro/oscuro (respeta `prefers-color-scheme`), interruptor **ES / EN** completo, rutas con hash (`#/upload`, `#/run`, `#/collection`, `#/paper/<id>`, `#/summary`, `#/metrics`), atajos (`j`/`k` entre afirmaciones, `Esc` para cerrar el inspector) y accesibilidad (skip link, `aria-current`, foco visible, diálogos Radix con *focus trap*, contraste AA).
@@ -119,7 +122,7 @@ Las claves se leen únicamente desde variables de entorno (nunca en el repositor
 
 ## 4. Instalación y ejecución
 
-> **Nota sobre los datos**: Por las reglas de la competición, los artículos de prueba no se redistribuyen en este repositorio. Coloca tu carpeta de colección en `./collection` (un subdirectorio por paper con `paper.pdf` y opcionalmente `data/`, `supplements/`, `code/`, `README.md`).
+> **Nota sobre los datos**: Por las reglas de la competición, los artículos de prueba no se redistribuyen en este repositorio. Coloca tu carpeta de colección en `./collection` (un subdirectorio por paper con `paper.pdf` y opcionalmente `data/`, suplementos ordinarios, `code/`, `README.md`). Los archivos de evaluaciones externas —incluidos peer reviews, correcciones, erratas, retractaciones, replicaciones, reanálisis o comentarios— se excluyen por nombre y título del análisis.
 
 ### Instalación y ejecución en un comando
 ```bash
@@ -162,5 +165,5 @@ pytest -v
 
 ## 6. Documentación adicional
 
-- **Tests (`pytest -v`)**: **17 passed** (9 del pipeline con fixtures sintéticos + 8 de endpoints HTTP del servidor web).
+- **Tests (`pytest -v`)**: la suite está en `tests/`; ejecutar localmente después de instalar `requirements.txt`.
 - Ver [`RUN_DETAILS.md`](RUN_DETAILS.md) (tabla medida por paper), [`FAILURE.md`](FAILURE.md) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).

@@ -32,44 +32,33 @@ from verifier import verify_dossier_grounding
 PAPERS_DIR = ROOT / "data" / "AI_Robotix_Hackathon_Papers"
 
 
-def test_meigs_summary_bound_contradiction_4pct_vs_41_80_84():
-    dos = ReviewDossier(
-        paper_id="01_Meigs_2008_Type_2_Diabetes",
-        summary="The genotype score yielded correct reclassification of at most 4% of participants.",
-        main_claims=["Reclassification reached 4.1%, 8.0%, and 8.4% across models."],
-        evidence_check=[
-            ClaimCheck(
-                claim_number=1,
-                claim_text="Reclassification reached 4.1%, 8.0%, and 8.4% across models.",
-                verdict="Verified",
-                scientific_status="SUPPORTED",
-                rationale="Table 4 values.",
-                citations=[
-                    Citation(
-                        chunk_id="m::p6::c0",
-                        source_file="paper.pdf",
-                        location="PDF p. 6, Results",
-                        evidence_quote="net reclassification improvement was 4.1%, 8.0%, and 8.4%",
-                        verified=True,
-                    )
-                ],
-            )
-        ],
-        data_and_code_check=DataCodeCheck(),
-        reporting_gaps=ReportingGaps(),
-        questions_for_authors=["q"],
-        recommendation="Minor revision",
-        confidence="Medium",
-        recommendation_rationale="Base.",
+def test_consistency_does_not_compare_percentages_from_different_metrics():
+    def dossier(summary: str, quote: str) -> ReviewDossier:
+        return ReviewDossier(
+            paper_id="generic-study", summary=summary, main_claims=["A bounded percentage claim."],
+            evidence_check=[ClaimCheck(
+                claim_number=1, claim_text="A bounded percentage claim.", verdict="Verified",
+                scientific_status="SUPPORTED", rationale="Source passage.", citations=[Citation(
+                    chunk_id="study::p1", source_file="paper.pdf", location="PDF p. 1",
+                    evidence_quote=quote, verified=True,
+                )],
+            )],
+            data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
+            questions_for_authors=["q"], recommendation="Minor revision", confidence="Medium",
+            recommendation_rationale="Base.",
+        )
+
+    unrelated_metric = dossier(
+        "The sensitivity was at most 4%.",
+        "8.4% of participants were male in the analyzed cohort.",
     )
-    validate_dossier_consistency(dos)
-    assert len(dos.internal_contradictions) == 1
-    ic = dos.internal_contradictions[0]
-    assert ic.discrepancy_type == "summary_vs_evidence_bound"
-    assert ic.severity == "high"
-    assert ic.resolution_status == "flagged_for_authors"
-    assert "4.1%" in ic.explanation and "8.0%" in ic.explanation and "8.4%" in ic.explanation
-    assert "Discrepancia interna" in dos.summary
+    validate_dossier_consistency(unrelated_metric)
+    assert unrelated_metric.internal_contradictions == []
+
+    same_metric = dossier("Sensitivity was at most 4%.", "Sensitivity was 8.4%.")
+    validate_dossier_consistency(same_metric)
+    assert len(same_metric.internal_contradictions) == 1
+    assert same_metric.internal_contradictions[0].discrepancy_type == "summary_vs_evidence_bound"
 
 
 def test_editorial_recommendation_policy_distinguishes_3_high_findings_vs_presentation():
@@ -178,6 +167,6 @@ def test_meigs_staged_recovery_over_omitted_chunks_and_five_paper_regression():
         p_dos, _ = verify_dossier_grounding(p_dos, {c.chunk_id: c for c in p_chunks})
         p_dos = finalize_dossier(p_dos, p_chunks, p_assets)
         assert p_dos.indicators is not None
-        assert len(p_dos.verification_levels) == 3
+        assert len(p_dos.verification_levels) == 4
         assert p_dos.context_coverage is not None
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import copy
 import hashlib
 import json
@@ -16,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from data_checker import inspect_paper_assets
-from indexer import discover_paper_dirs, index_paper_folder
+from indexer import discover_paper_dirs, index_paper_folder, is_prohibited_assessment_file
 from models import ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier, RunManifest
 from precision import finalize_dossier
 from reviewer import (
@@ -57,15 +56,17 @@ def _load_dotenv() -> None:
 
 
 def _hash_paper_dir(paper_dir: Path, model_name: str, use_dry_run: bool) -> str:
-    """Compute a deterministic content hash for a paper folder + mode/model."""
+    """Hash actual input bytes plus mode/model so cache validity is content-based."""
     h = hashlib.sha256()
     h.update(f"mode={'dry' if use_dry_run else model_name}".encode("utf-8"))
     for p in sorted(paper_dir.rglob("*")):
         if not p.is_file() or "__pycache__" in p.parts:
             continue
         rel = p.relative_to(paper_dir).as_posix()
-        st = p.stat()
-        h.update(f"{rel}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
+        if is_prohibited_assessment_file(Path(rel), file_path=p):
+            continue
+        h.update(rel.encode("utf-8"))
+        h.update(hashlib.sha256(p.read_bytes()).digest())
     return h.hexdigest()[:16]
 
 
@@ -143,7 +144,6 @@ def _process_single_paper(
         "stage_timings": {"extract_and_assets_s": 0.0, "review_s": 0.0, "verify_s": 0.0},
     }
     assets: dict[str, list[str]] = {
-        "corrections_found": [],
         "csv_checks": [],
         "excel_checks": [],
         "r_and_code_checks": [],
@@ -298,25 +298,6 @@ def _process_single_paper(
     return dossier, stats, elapsed, usage
 
 
-async def _run_all_papers_async(
-    paper_dirs: list[Path],
-    out_dir: Path,
-    model_name: str,
-    use_dry_run: bool,
-    use_cache: bool,
-    max_concurrency: int = 2,
-) -> list[tuple[ReviewDossier, dict[str, float | None], float, dict[str, object]]]:
-    sem = asyncio.Semaphore(max_concurrency)
-
-    async def _worker(p_dir: Path):
-        async with sem:
-            return await asyncio.to_thread(
-                _process_single_paper, p_dir, out_dir, model_name, use_dry_run, use_cache
-            )
-
-    return await asyncio.gather(*(_worker(p) for p in paper_dirs))
-
-
 def run_pipeline(
     collection_dir: Path,
     out_dir: Path,
@@ -340,9 +321,18 @@ def run_pipeline(
     default_conc = "5" if provider == "openai" else "3"
     conc = max_concurrency or max(1, int(os.environ.get("PAPERAUDIT_CONCURRENCY", default_conc)))
     use_dry_run = dry_run
-    results = asyncio.run(
-        _run_all_papers_async(paper_dirs, out_dir, model_name, use_dry_run, use_cache, max_concurrency=conc)
-    )
+    # A synchronous bounded pool is sufficient here: each paper worker is
+    # already I/O-bound and owns its own extraction/data-check executors. This
+    # avoids an asyncio.to_thread completion hang observed in offline runs and
+    # keeps returned results in deterministic input order.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=conc, thread_name_prefix="paper-audit") as pool:
+        futures = [
+            pool.submit(_process_single_paper, p_dir, out_dir, model_name, use_dry_run, use_cache)
+            for p_dir in paper_dirs
+        ]
+        results = [future.result() for future in futures]
 
     # Retry transient contingency papers once sequentially at the end (effective concurrency = 1)
     if not use_dry_run:
@@ -376,6 +366,47 @@ def run_pipeline(
 
     dossiers: list[ReviewDossier] = []
     grounding_stats: dict[str, dict[str, object]] = {}
+    collection_claim_metrics = {
+        "total": 0,
+        "verified": 0,
+        "partially_supported": 0,
+        "contradicted": 0,
+        "cannot_be_assessed": 0,
+    }
+    collection_evidence_metrics = {
+        "total_candidates": 0,
+        "candidate_found": 0,
+        "location_verified": 0,
+        "text_verified": 0,
+        "relevance_verified": 0,
+        "supports_claim": 0,
+        "rejected": 0,
+    }
+    verification_level_metrics = {
+        name: {"papers_with_level": 0, "performed": 0, "not_performed": 0}
+        for name in (
+            "documental_validation",
+            "quantitative_consistency",
+            "independent_recalculation",
+            "computational_reproduction",
+        )
+    }
+    citation_stage_metrics = {
+        name: {"numerator": 0, "denominator": 0}
+        for name in ("text_exists", "location_correct", "source_correct", "claim_relevant", "claim_supported")
+    }
+    consistency_metrics = {
+        "contradictions_detected": 0,
+        "contradictions_resolved": 0,
+        "contradictions_pending": 0,
+        "summary_consistent": {"numerator": 0, "denominator": 0},
+        "recommendation_consistent": {"numerator": 0, "denominator": 0},
+        "confidence_calibrated": {"numerator": 0, "denominator": 0},
+        "pre_publication_blocking_errors": 0,
+        "pre_publication_passed": {"numerator": 0, "denominator": 0},
+    }
+    discrepancy_metrics = {"explained": 0, "unresolved": 0}
+    recalculation_metrics = {"recalculated": 0, "quantitative_checks": 0}
     per_paper_seconds: dict[str, float] = {}
     per_paper: dict[str, dict[str, object]] = {}
     total_in_tokens = 0
@@ -392,6 +423,105 @@ def run_pipeline(
     for dossier, stats, p_sec, usage in results:
         dossiers.append(dossier)
         grounding_stats[dossier.paper_id] = stats
+        claims = dossier.evidence_check or []
+        claim_counts = {
+            "total": len(claims),
+            "verified": sum(1 for c in claims if c.verdict == "Verified"),
+            "partially_supported": sum(1 for c in claims if c.scientific_status == "PARTIALLY_SUPPORTED"),
+            "contradicted": sum(1 for c in claims if c.verdict == "Contradicted"),
+            "cannot_be_assessed": sum(1 for c in claims if c.verdict == "Cannot be assessed"),
+        }
+        for key, value in claim_counts.items():
+            collection_claim_metrics[key] += value
+        for qcheck in dossier.data_and_code_check.quantitative_checks:
+            if qcheck.category != "quantitative":
+                continue
+            recalculation_metrics["quantitative_checks"] += 1
+            if (
+                qcheck.status in {"verified", "discrepancy"}
+                and qcheck.data_used.strip()
+                and (qcheck.calculation_method or qcheck.procedure).strip()
+                and qcheck.recomputed_result.strip()
+            ):
+                recalculation_metrics["recalculated"] += 1
+
+        evidence_states = {
+            "total_candidates": 0,
+            "candidate_found": 0,
+            "location_verified": 0,
+            "text_verified": 0,
+            "relevance_verified": 0,
+            "supports_claim": 0,
+            "rejected": 0,
+        }
+        for claim in claims:
+            for candidate in claim.candidate_evidences:
+                state = candidate.state.lower()
+                evidence_states["total_candidates"] += 1
+                evidence_states["candidate_found"] += 1
+                evidence_states["location_verified"] += int(candidate.location_verified)
+                evidence_states["text_verified"] += int(candidate.text_verified)
+                evidence_states["relevance_verified"] += int(candidate.relevance_verified)
+                evidence_states["supports_claim"] += int(candidate.supports_claim)
+                evidence_states["rejected"] += int(state == "rejected")
+                for stage, attr in (("text_exists", "text_verified"), ("location_correct", "location_correct"), ("source_correct", "source_correct"), ("claim_relevant", "relevance_verified")):
+                    citation_stage_metrics[stage]["denominator"] += 1
+                    citation_stage_metrics[stage]["numerator"] += int(bool(getattr(candidate, attr, False)))
+            citation_stage_metrics["claim_supported"]["denominator"] += 1
+            citation_stage_metrics["claim_supported"]["numerator"] += int(
+                claim.verdict == "Verified" and claim.scientific_status == "SUPPORTED"
+                and any(c.claim_supported for c in claim.candidate_evidences)
+            )
+        for investigation in dossier.sample_size_investigations:
+            classification = str(getattr(investigation, "assessment", ""))
+            if classification in {"consistent", "different_populations"}:
+                discrepancy_metrics["explained"] += 1
+            elif classification:
+                discrepancy_metrics["unresolved"] += 1
+        for comparison in dossier.metric_comparisons:
+            if getattr(comparison, "status", "") == "consistent":
+                discrepancy_metrics["explained"] += 1
+            elif getattr(comparison, "status", "") in {"discrepancy", "inconclusive", "not_comparable"}:
+                discrepancy_metrics["unresolved"] += 1
+        for key, value in evidence_states.items():
+            collection_evidence_metrics[key] += value
+
+        level_states: dict[str, dict[str, object]] = {}
+        for level in dossier.verification_levels:
+            slot = verification_level_metrics.get(level.level)
+            if slot is None:
+                continue
+            slot["papers_with_level"] = int(slot["papers_with_level"]) + 1
+            performed = bool(level.performed)
+            slot["performed"] = int(slot["performed"]) + int(performed)
+            slot["not_performed"] = int(slot["not_performed"]) + int(not performed)
+            level_states[level.level] = {"performed": performed, "status": level.status}
+
+        ics = dossier.internal_contradictions or []
+        consistency_metrics["contradictions_detected"] = int(consistency_metrics["contradictions_detected"]) + len(ics)
+        consistency_metrics["contradictions_resolved"] = int(consistency_metrics["contradictions_resolved"]) + sum(
+            1 for ic in ics if ic.resolution_status == "reconciled"
+        )
+        consistency_metrics["contradictions_pending"] = int(consistency_metrics["contradictions_pending"]) + sum(
+            1 for ic in ics if ic.resolution_status != "reconciled"
+        )
+        pp = dossier.pre_publication_report
+        pp_checks = {c.check_id: c for c in (pp.checks if pp else [])}
+        consistency_metrics["summary_consistent"]["denominator"] += 1
+        if pp_checks.get("PP-01") and pp_checks["PP-01"].passed:
+            consistency_metrics["summary_consistent"]["numerator"] += 1
+        consistency_metrics["recommendation_consistent"]["denominator"] += 1
+        if pp_checks.get("PP-05") and pp_checks["PP-05"].passed:
+            consistency_metrics["recommendation_consistent"]["numerator"] += 1
+        consistency_metrics["confidence_calibrated"]["denominator"] += 1
+        if pp_checks.get("PP-06") and pp_checks["PP-06"].passed:
+            consistency_metrics["confidence_calibrated"]["numerator"] += 1
+        consistency_metrics["pre_publication_passed"]["denominator"] += 1
+        if pp and pp.passed:
+            consistency_metrics["pre_publication_passed"]["numerator"] += 1
+        consistency_metrics["pre_publication_blocking_errors"] = int(consistency_metrics["pre_publication_blocking_errors"]) + len(
+            pp.blocking_errors if pp else []
+        )
         per_paper_seconds[dossier.paper_id] = p_sec
         p_in = int(usage["input_tokens"])
         p_out = int(usage["output_tokens"])
@@ -424,6 +554,9 @@ def run_pipeline(
             "verified_citations": int(stats.get("verified_citations", 0)),
             "total_citations": int(stats.get("total_citations", 0)),
             "grounding_rate": stats.get("grounding_rate"),
+            "claim_metrics": claim_counts,
+            "evidence_validation": evidence_states,
+            "verification_levels": level_states,
         }
         total_in_tokens += p_in
         total_out_tokens += p_out
@@ -519,6 +652,23 @@ def run_pipeline(
         "output_tokens": total_out_tokens,
         "cost_usd": round(total_cost, 6),
         "grounding_stats": grounding_stats,
+        "claim_metrics": collection_claim_metrics,
+        "evidence_validation": collection_evidence_metrics,
+        "citation_validation": citation_stage_metrics,
+        "quantitative_validation": {
+            "values_recalculated": {
+                "numerator": recalculation_metrics["recalculated"],
+                "denominator": recalculation_metrics["quantitative_checks"],
+            },
+            "complete_reproductions": {
+                "numerator": int(verification_level_metrics["computational_reproduction"]["performed"]),
+                "denominator": int(verification_level_metrics["computational_reproduction"]["papers_with_level"]),
+            },
+            "discrepancies_explained": {"numerator": discrepancy_metrics["explained"], "denominator": discrepancy_metrics["explained"] + discrepancy_metrics["unresolved"]},
+            "unresolved_problems": {"numerator": discrepancy_metrics["unresolved"], "denominator": discrepancy_metrics["explained"] + discrepancy_metrics["unresolved"]},
+        },
+        "verification_level_metrics": verification_level_metrics,
+        "consistency_validation": consistency_metrics,
     }
     meta_json = json.dumps(run_meta, indent=2)
     (out_dir / "run_metrics.json").write_text(meta_json, encoding="utf-8")

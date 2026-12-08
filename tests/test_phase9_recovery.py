@@ -65,12 +65,151 @@ def test_six_stage_evidence_candidate_states_recorded():
         recommendation_rationale="r",
     )
     verified, stats = verify_dossier_grounding(dos, {chunk.chunk_id: chunk})
-    assert stats["verified_citations"] == 1.0
+    assert stats["verified_citations"] == 2.0
     cands = verified.evidence_check[0].candidate_evidences
     assert len(cands) == 3
     assert cands[0].state == "SUPPORTS_CLAIM" and cands[0].supports_claim is True
+    assert [event.state for event in cands[0].validation_history] == [
+        "CANDIDATE_FOUND", "LOCATION_VERIFIED", "TEXT_VERIFIED", "RELEVANCE_VERIFIED", "SUPPORTS_CLAIM",
+    ]
     assert cands[1].state == "REJECTED" and cands[1].location_verified is True and cands[1].text_verified is False
-    assert cands[2].state == "REJECTED" and cands[2].location_verified is False
+    assert cands[1].validation_history[-1].state == "REJECTED"
+    assert cands[2].state == "SUPPORTS_CLAIM" and cands[2].location_verified is True
+
+
+def test_verifier_relocates_exact_quote_with_wrong_chunk_id():
+    cited_chunk = EvidenceChunk(
+        chunk_id="paper::p1::c0", paper_id="paper", source_file="paper.pdf",
+        source_type="pdf", page=1, section="Abstract", text="Background and study objective.",
+    )
+    actual_chunk = EvidenceChunk(
+        chunk_id="paper::p4::c0", paper_id="paper", source_file="paper.pdf",
+        source_type="pdf", page=4, section="Results",
+        text="Patients with IDH1 mutations had significantly improved survival (P < 0.001).",
+    )
+    dos = ReviewDossier(
+        paper_id="paper", summary="s", main_claims=["IDH1 mutations improved survival."],
+        evidence_check=[ClaimCheck(
+            claim_number=1, claim_text="IDH1 mutations improved survival.", verdict="Verified",
+            rationale="r", citations=[Citation(
+                chunk_id=cited_chunk.chunk_id, source_file="paper.pdf", location="p1",
+                evidence_quote="Patients with IDH1 mutations had significantly improved survival",
+            )],
+        )],
+        data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
+        questions_for_authors=["q"], recommendation="Minor revision", confidence="Medium",
+        recommendation_rationale="r",
+    )
+    verified, stats = verify_dossier_grounding(
+        dos, {c.chunk_id: c for c in (cited_chunk, actual_chunk)},
+    )
+    citation = verified.evidence_check[0].citations[0]
+    assert verified.evidence_check[0].verdict == "Cannot be assessed"
+    assert stats["verified_citations"] == 1.0
+    assert citation.chunk_id == actual_chunk.chunk_id
+    assert citation.pdf_page == 4
+    assert citation.verified is True
+    assert citation.text_exists is True
+    assert citation.source_correct is True
+    assert citation.location_correct is False
+    assert citation.claim_relevant is True
+    assert citation.claim_supported is False
+
+
+def test_quote_presence_does_not_hide_wrong_source_or_wrong_page():
+    chunk = EvidenceChunk(
+        chunk_id="paper::p4::c0", paper_id="paper", source_file="paper.pdf",
+        source_type="pdf", page=4, printed_page="12", section="Results",
+        text="The intervention reduced the measured outcome by 18 percent in the study group.",
+    )
+    dossier = ReviewDossier(
+        paper_id="paper", summary="s", main_claims=["Outcome decreased."],
+        evidence_check=[ClaimCheck(
+            claim_number=1, claim_text="The intervention reduced the measured outcome.",
+            verdict="Verified", rationale="r", citations=[Citation(
+                chunk_id=chunk.chunk_id, source_file="other.pdf", location="PDF p. 2, Methods",
+                pdf_page=2, printed_page="8",
+                evidence_quote="The intervention reduced the measured outcome by 18 percent",
+            )],
+        )],
+        data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
+        questions_for_authors=["q"], recommendation="Minor revision", confidence="Medium",
+        recommendation_rationale="r",
+    )
+    checked, _ = verify_dossier_grounding(dossier, {chunk.chunk_id: chunk})
+    citation = checked.evidence_check[0].citations[0]
+    assert checked.evidence_check[0].verdict == "Cannot be assessed"
+    assert citation.text_exists is True
+    assert citation.location_correct is False
+    assert citation.source_correct is False
+    assert citation.claim_supported is False
+    assert checked.evidence_check[0].candidate_evidences[0].text_verified is True
+
+
+def test_verifier_accepts_exact_pdf_quote_split_across_context_chunks():
+    """A chunk boundary is a context limit, not a source-document boundary."""
+    source = "The treatment group showed a meaningful improvement in the primary outcome (P = 0.01) after adjustment for baseline severity."
+    split_at = 76
+    overlap = 40
+    first_text = source[:split_at]
+    second_text = source[split_at - overlap :]
+    first = EvidenceChunk(
+        chunk_id="paper::paper.pdf::p1::c0", paper_id="paper", source_file="paper.pdf",
+        source_type="pdf", page=1, section="Results", char_start=0,
+        char_end=split_at, text=first_text,
+    )
+    second = EvidenceChunk(
+        chunk_id="paper::paper.pdf::p1::c1", paper_id="paper", source_file="paper.pdf",
+        source_type="pdf", page=1, section="Results", char_start=split_at - overlap,
+        char_end=len(source), text=second_text,
+    )
+    dossier = ReviewDossier(
+        paper_id="paper", summary="s", main_claims=["Treatment improved the outcome."],
+        evidence_check=[ClaimCheck(
+            claim_number=1, claim_text="Treatment improved the primary outcome.",
+            verdict="Verified", rationale="r", citations=[Citation(
+                chunk_id=second.chunk_id, source_file="paper.pdf", location="p1",
+                evidence_quote="meaningful improvement in the primary outcome (P=0.01) after adjustment",
+            )],
+        )],
+        data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
+        questions_for_authors=["q"], recommendation="Minor revision", confidence="Medium",
+        recommendation_rationale="r",
+    )
+
+    verified, stats = verify_dossier_grounding(dossier, {first.chunk_id: first, second.chunk_id: second})
+    citation = verified.evidence_check[0].citations[0]
+    assert stats["verified_citations"] == 1.0
+    assert citation.verified is True
+    assert citation.pdf_page == 1
+    assert citation.chunk_id == first.chunk_id
+
+
+def test_verifier_reconstructs_ellipsized_quote_from_one_exact_source_span():
+    source = EvidenceChunk(
+        chunk_id="paper::p3::c0", paper_id="paper", source_file="paper.pdf",
+        source_type="pdf", page=3, section="Results",
+        text="Patients receiving treatment had improved survival with a median follow-up of five years.",
+    )
+    dos = ReviewDossier(
+        paper_id="paper", summary="s", main_claims=["Treatment improved survival."],
+        evidence_check=[ClaimCheck(
+            claim_number=1, claim_text="Treatment improved survival.", verdict="Verified",
+            rationale="r", citations=[Citation(
+                chunk_id="wrong::p1::c0", source_file="paper.pdf", location="p1",
+                evidence_quote="Patients receiving treatment ... median follow-up of five years",
+            )],
+        )],
+        data_and_code_check=DataCodeCheck(), reporting_gaps=ReportingGaps(),
+        questions_for_authors=["q"], recommendation="Minor revision", confidence="Medium",
+        recommendation_rationale="r",
+    )
+    verified, stats = verify_dossier_grounding(dos, {source.chunk_id: source})
+    citation = verified.evidence_check[0].citations[0]
+    assert stats["verified_citations"] == 1.0
+    assert citation.chunk_id == source.chunk_id
+    assert citation.evidence_quote == source.text.rstrip(".")
+    assert citation.original_snippet == "Patients receiving treatment ... median follow-up of five years"
 
 
 def test_c3a_significant_vs_c3b_nonsignificant_subclaims():

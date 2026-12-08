@@ -34,7 +34,7 @@ EVIDENCE_TERMS = (
     "table", "figure", "ci", "confidence", "p=", "p<", "p =", "p <",
     "odds", "hazard", "ratio", "sensitivity", "specificity", "auc",
     "n=", "participants", "patients", "cohort", "limitation", "bias",
-    "reproduc", "correction", "errat",
+    "reproduc",
 )
 
 
@@ -138,9 +138,8 @@ def _select_context_chunks(
     max_chunks: int = 28,
     max_chars: int = 42000,
 ) -> tuple[list[EvidenceChunk], dict[str, object]]:
-    """Balance context across corrections, tabular/code summaries, early PDF pages, and BM25 Results/Methods chunks."""
+    """Balance context across tabular/code summaries, early PDF pages, and BM25 Results/Methods chunks."""
     chunks = sorted(chunks, key=lambda c: (c.source_file, c.page or 0, c.line_start or 0, c.chunk_id))
-    corrections = [c for c in chunks if "correction" in c.source_file.lower()][:3]
     non_pdf_all = [c for c in chunks if c.source_type != "pdf"]
     non_pdf_priority = sorted(
         non_pdf_all,
@@ -159,7 +158,7 @@ def _select_context_chunks(
     selected: list[EvidenceChunk] = []
     seen: set[str] = set()
     used_chars = 0
-    for pool in (corrections, non_pdf_priority, pdf_early, pdf_rest):
+    for pool in (non_pdf_priority, pdf_early, pdf_rest):
         for chunk in pool:
             if chunk.chunk_id in seen:
                 continue
@@ -243,8 +242,6 @@ def review_paper_dry_run(
 
     generic = assets.get("generic_checks", [])
     verified_items = assets["csv_checks"] + assets["excel_checks"] + [x.split(": ", 1)[1] for x in generic if x.startswith("PASS: ")]
-    if assets["corrections_found"]:
-        verified_items.append(f"Correction documents indexed: {assets['corrections_found']}")
 
     return ReviewDossier(
         paper_id=paper_id,
@@ -552,12 +549,12 @@ Review paper `{paper_id}` using ONLY the indexed evidence fragments and determin
 
 STRICT EVIDENCE RULES:
 - NEVER invent citations, page numbers, figures, tables, code lines, statistical tests, or computations.
-- Do NOT use web search or external knowledge about peer reviews, replications, external errata, or retractions.
-- Only cite a correction/erratum if it is included in the paper's folder; otherwise do not assume external corrections.
+- Do NOT use web search or other people's assessments, including peer reviews, replications, commentaries, corrections, errata, reanalyses, or retractions.
+- Ignore files that contain those assessments even if they appear in the paper folder; reach conclusions only from the paper, its data, code, and ordinary supplementary materials.
 - If a metric cannot be recomputed from the supplied files, mark it as `not_reproducible` or `Cannot be assessed` and state exactly what is missing.
 
 Deterministic asset & quantitative inspection (actually executed on local files):
-- Corrections found: {assets['corrections_found']}
+- Prohibited external assessments: excluded from indexing and analysis.
 - CSV checks: {assets['csv_checks']}
 - Excel checks: {assets['excel_checks']}
 - R/Code checks: {assets['r_and_code_checks']}
@@ -578,14 +575,14 @@ Requirements:
 1. `summary`: <= 150 words summarizing what the paper claims and found.
 2. `main_claims`: numbered core claims.
 3. `evidence_check`: for each claim, set `claim_id` (e.g. "C1"), `claim_number`, `claim_text`, `verdict` ("Verified", "Contradicted", "Cannot be assessed"), `rationale`, and `subclaims` (if a claim contains multiple propositions, decompose into atomic `subclaims` like "1a", "1b", each with its own verdict, rationale, and verbatim citations). If a claim cannot be grounded or is only partially supported, set `verdict` to `Cannot be assessed` and explain what is verified vs missing in `subclaims`/`rationale`; a later recovery pass will search the whole folder again.
-4. Traceability: do NOT reuse one generic front-matter citation across multiple claims when specific Results, Table, Figure, or Excel chunks exist. Every `Citation` MUST use an exact `chunk_id` from `[...]` below and an `evidence_quote` copied VERBATIM from that chunk. Fill `paragraph`, `figure_table`, `sheet_or_cells` (for Excel/CSV), and `why_relevant`.
+4. Traceability: do NOT reuse one generic front-matter citation across multiple claims when specific Results, Table, Figure, or Excel chunks exist. Every `Citation` MUST use an exact `chunk_id` from `[...]` below. Use one short, continuous verbatim substring (preferably 20–300 characters) from that exact chunk as `evidence_quote`; never join separate passages with ellipses or paraphrase. Fill `paragraph`, `figure_table`, `sheet_or_cells` (for Excel/CSV), and `why_relevant`.
 5. `data_and_code_check`: populate `verified`, `failed`, `could_not_run`, plus `quantitative_checks` ONLY from the deterministic checks above (never invent numbers), `reproducible_with_available_data`, and `missing_for_full_reproduction`. For every quantitative check, set `category` to `structural`, `quantitative`, `methodological`, or `computational`, and fill the metric dimensions (`metric_definition`, `unit`, `denominator`, `population`, `inclusion_criteria`, `calculation_method`, `aggregation_level`, `confidence_interval`, `comparability`, `comparability_reason`) whenever the check compares two values. Distinguish Excel structural checks from full end-to-end scientific reproduction.
 6. `metric_comparisons`: add one entry for every published-vs-recomputed or published-vs-published metric comparison. Each entry has `published` and `recomputed` MetricSpec objects, `comparability`, `comparability_reason`, `differences`, `status`, `explanation`, and citations when available. If the metrics are not equivalent, `status` MUST be `not_comparable`; if equivalence is not established, `status` MUST be `inconclusive`. Only `equivalent` metrics may receive `status: discrepancy`.
 7. `sample_size_investigations`: add one entry per reported population/sample size with `population`, `sample_size`, `location`, `analysis_use`, `exclusions`, `subcohort`, `assessment`, `explanation`, and citations. If the evidence is insufficient, use `insufficient_info`; never guess.
 8. `economic_analysis`: classify each cost/economic statement with `claimed_type`, `evidence_quote`, `components_present`, `assessment`, `explanation`, and citations. A price estimate is `intervention_cost`, not `cost_effectiveness`.
 9. `findings`: classified findings using the seven types in rule D, with `statement`, `evidence_source`, `locations`, `citations`, `severity`, `confidence`, `explanation`, and `recommended_action`. Keep this register separate from `reporting_gaps`.
 10. `reporting_gaps`:
-   - `documented_problems`: confirmed reporting/errata problems only (no methodological limitations, no missing information).
+   - `documented_problems`: confirmed problems in the permitted paper/data/code only (no external assessments, methodological limitations, or missing information).
    - `possible_inconsistencies`: investigate apparent denominator/sample-size differences and classify each as `confirmed_error`, `apparent_discrepancy`, `different_populations`, or `insufficient_info` with `evidence_source`, `locations`, `explanation`, `severity`, `confidence`. Do NOT label distinct analytical populations as errors without proof.
    - `missing_information`: absent files, code, thresholds, parameters, or economic-analysis components (do not treat missing code as a scientific error).
    - `experimental_design_limitations`: e.g. case-control vs asymptomatic screening cohort, selection bias, external validity, association vs causation.

@@ -135,6 +135,15 @@ export interface PerPaperStat {
   verified_citations?: number;
   total_citations?: number;
   grounding_rate?: number | null;
+  claim_metrics?: {
+    total: number;
+    verified: number;
+    partially_supported: number;
+    contradicted: number;
+    cannot_be_assessed: number;
+  };
+  evidence_validation?: Record<string, number>;
+  verification_levels?: Record<string, { performed: boolean; status: string }>;
 }
 
 export interface RunMetrics {
@@ -157,6 +166,15 @@ export interface RunMetrics {
   output_tokens?: number;
   cost_usd?: number;
   grounding_stats?: Record<string, { total_citations: number; verified_citations: number; grounding_rate: number | null }>;
+  claim_metrics?: {
+    total: number;
+    verified: number;
+    partially_supported: number;
+    contradicted: number;
+    cannot_be_assessed: number;
+  };
+  evidence_validation?: Record<string, number>;
+  verification_level_metrics?: Record<string, { papers_with_level: number; performed: number; not_performed: number }>;
 }
 
 export interface HistoryRun {
@@ -173,6 +191,12 @@ export interface HistoryRun {
   cost_usd: number;
   input_tokens?: number;
   output_tokens?: number;
+  status?: "running" | "completed" | "failed";
+  stage?: string;
+  progress_pct?: number;
+  paper_statuses?: Record<string, string>;
+  updated_at?: number;
+  last_error?: string | null;
 }
 
 export interface CollectionSummary {

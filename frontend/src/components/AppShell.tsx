@@ -152,7 +152,9 @@ export function AppShell({
             {historyRuns.map((run, idx) => {
               const isActive = activeRunId === run.run_id || (activeRunId === "current" && idx === 0);
               const done = run.papers_completed ?? Math.max(run.papers_count - (run.papers_failed || 0), 0);
-              const pct = run.papers_count ? Math.round((done / run.papers_count) * 100) : 0;
+              const pct = run.progress_pct ?? (run.papers_count ? Math.round((done / run.papers_count) * 100) : 0);
+              const isRunning = run.status === "running";
+              const isFailed = run.status === "failed" || Boolean(run.papers_failed);
               return (
                 <div
                   key={run.run_id}
@@ -180,19 +182,19 @@ export function AppShell({
                     <div className="flex items-center gap-1.5">
                       <span className={cn(
                         "size-1.5 shrink-0 rounded-full",
-                        run.papers_failed ? "bg-amber-500" : "bg-emerald-500",
+                        isRunning ? "animate-pulse bg-sky-500" : isFailed ? "bg-amber-500" : "bg-emerald-500",
                       )} aria-hidden="true" />
                       <div className="line-clamp-2 text-xs font-semibold leading-snug">
                         {lang === "en" ? (run.title || run.source).replace(/^Colección\b/, "Collection") : (run.title || run.source)}
                       </div>
                     </div>
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
-                      <span className={run.papers_failed ? "font-medium text-amber-700 dark:text-amber-300" : undefined}>
-                        {run.papers_failed
-                          ? lang === "es"
-                            ? `${done} / ${run.papers_count} evaluados`
-                            : `${done} / ${run.papers_count} assessed`
-                          : `${run.papers_count} ${run.papers_count === 1 ? "paper" : "papers"}`}
+                      <span className={isRunning ? "font-medium text-sky-700 dark:text-sky-300" : isFailed ? "font-medium text-amber-700 dark:text-amber-300" : undefined}>
+                        {isRunning
+                          ? `${done}/${run.papers_count} · ${lang === "es" ? "En curso" : "Running"}`
+                          : isFailed
+                            ? `${done}/${run.papers_count} · ${lang === "es" ? "Interrumpida" : "Interrupted"}`
+                            : `${run.papers_count} ${run.papers_count === 1 ? "paper" : "papers"}`}
                       </span>
                       <span className="opacity-50">·</span>
                       <span className="font-mono">${Number(run.cost_usd || 0).toFixed(4)}</span>
@@ -209,11 +211,14 @@ export function AppShell({
                         </>
                       )}
                     </div>
+                    <div className="mt-1 truncate font-mono text-[9px] text-muted-foreground/70" title={run.run_id}>
+                      ID {run.run_id}
+                    </div>
                     <div className="mt-2 h-1 overflow-hidden rounded-full bg-muted">
                       <div
                         className={cn(
                           "h-full rounded-full bg-gradient-to-r",
-                          run.papers_failed ? "from-amber-500 to-orange-400" : "from-primary to-cyan-400",
+                          isRunning ? "from-sky-500 to-cyan-400" : isFailed ? "from-amber-500 to-orange-400" : "from-primary to-cyan-400",
                         )}
                         style={{ width: `${pct}%` }}
                       />

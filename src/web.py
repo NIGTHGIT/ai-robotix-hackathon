@@ -45,6 +45,7 @@ from main import _load_dotenv, run_pipeline
 from reviewer import resolve_provider
 
 RUN_STATE_LOCK = threading.Lock()
+RUN_HISTORY_LOCK = threading.Lock()
 RUN_STATE: dict[str, object] = {
     "running": False,
     "source": "data",
@@ -59,6 +60,7 @@ RUN_STATE: dict[str, object] = {
     "paper_statuses": {},
     "last_error": None,
     "last_run_id": None,
+    "run_id": None,
     "status_message": "Listo para auditar",
 }
 
@@ -424,21 +426,114 @@ def _clear_output_papers(out_dir: Path) -> None:
     for item in out_dir.iterdir():
         if item.is_dir() and not item.name.startswith("."):
             shutil.rmtree(item, ignore_errors=True)
+        elif item.is_file() and item.name in {
+            "run_metrics.json", "run_stats.json", "collection_summary.json",
+            "collection_summary.md", "run_metrics.md",
+        }:
+            item.unlink(missing_ok=True)
 
 
-def _archive_run(out_dir: Path, source: str, mode: str) -> str | None:
-    """Snapshot completed audit outputs into out_dir/.history/<run_id>/ for instant history switching."""
+def _new_run_id() -> str:
+    """Return an ID unique to one audit execution, including same-second starts."""
+    return f"{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:8]}"
+
+
+def _write_run_meta(out_dir: Path, run_id: str, updates: dict) -> dict:
+    meta_path = out_dir / ".history" / run_id / "meta.json"
+    with RUN_HISTORY_LOCK:
+        meta = _load_json(meta_path) if meta_path.is_file() else {"run_id": run_id}
+        if not isinstance(meta, dict):
+            meta = {"run_id": run_id}
+        meta.update(updates)
+        meta["updated_at"] = time.time()
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = meta_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(meta_path)
+    return meta
+
+
+def _create_run_record(
+    out_dir: Path,
+    source: str,
+    mode: str,
+    paper_ids: list[str],
+    run_id: str | None = None,
+) -> dict:
+    """Persist an audit's unique history row before any paper processing begins."""
+    rid = run_id or _new_run_id()
+    now = time.time()
+    title = (
+        f"Colección ({len(paper_ids)} papers)"
+        if source == "sample" or len(paper_ids) != 1
+        else source
+    )
+    meta = {
+        "run_id": rid,
+        "created_at": now,
+        "updated_at": now,
+        "source": source,
+        "mode": mode,
+        "title": title,
+        "status": "running",
+        "stage": "queued",
+        "progress_pct": 0,
+        "papers_count": len(paper_ids),
+        "papers_completed": 0,
+        "papers_failed": 0,
+        "paper_ids": paper_ids,
+        "paper_statuses": {paper_id: "queued" for paper_id in paper_ids},
+        "elapsed_seconds": 0.0,
+        "cost_usd": 0.0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_error": None,
+    }
+    run_dir = out_dir / ".history" / rid
+    run_dir.mkdir(parents=True, exist_ok=False)
+    _write_run_meta(out_dir, rid, meta)
+    _sync_history_db(out_dir)
+    return meta
+
+
+def _snapshot_run_paper(out_dir: Path, run_id: str, paper_id: str) -> None:
+    """Copy a finished paper's artifacts into its run-specific history folder."""
+    source_dir = out_dir / paper_id
+    target_dir = out_dir / ".history" / run_id / paper_id
+    if not source_dir.is_dir():
+        return
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for artifact in ("dossier.json", "chunks.jsonl", "report.md", "report.json"):
+        source = source_dir / artifact
+        if source.is_file():
+            temporary = target_dir / f".{artifact}.tmp"
+            shutil.copy2(source, temporary)
+            temporary.replace(target_dir / artifact)
+
+
+def _archive_run(
+    out_dir: Path,
+    source: str,
+    mode: str,
+    run_id: str | None = None,
+    status: str = "completed",
+    last_error: str | None = None,
+) -> str | None:
+    """Snapshot final audit outputs into the same run-specific ID created at start."""
     paper_dirs = [
         p for p in sorted(out_dir.iterdir())
         if p.is_dir() and not p.name.startswith(".") and (p / "dossier.json").is_file()
     ]
-    if not paper_dirs:
+    if not paper_dirs and not run_id:
         return None
 
-    run_id = f"{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    run_id = run_id or _new_run_id()
     hist_root = out_dir / ".history"
     hist_dir = hist_root / run_id
     hist_dir.mkdir(parents=True, exist_ok=True)
+    initial_meta = _load_json(hist_dir / "meta.json") if (hist_dir / "meta.json").is_file() else {}
+    if not isinstance(initial_meta, dict):
+        initial_meta = {}
 
     for fname in ("run_metrics.json", "run_stats.json", "collection_summary.json"):
         src = out_dir / fname
@@ -446,9 +541,9 @@ def _archive_run(out_dir: Path, source: str, mode: str) -> str | None:
             shutil.copy2(src, hist_dir / fname)
 
     first_title = None
-    paper_ids: list[str] = []
+    output_paper_ids: list[str] = []
     for p in paper_dirs:
-        paper_ids.append(p.name)
+        output_paper_ids.append(p.name)
         dst_p = hist_dir / p.name
         dst_p.mkdir(parents=True, exist_ok=True)
         for artifact in ("dossier.json", "chunks.jsonl", "report.md", "report.json"):
@@ -464,6 +559,22 @@ def _archive_run(out_dir: Path, source: str, mode: str) -> str | None:
     metrics = _load_json(metrics_path) if metrics_path.is_file() else {}
     if not isinstance(metrics, dict):
         metrics = {}
+    per_paper = metrics.get("per_paper") if isinstance(metrics.get("per_paper"), dict) else {}
+    derived_failed = sum(
+        1 for result in per_paper.values()
+        if isinstance(result, dict) and result.get("status") == "contingency"
+    )
+    derived_completed = sum(
+        1 for result in per_paper.values()
+        if isinstance(result, dict) and result.get("status") == "ok"
+    )
+    paper_ids = list(initial_meta.get("paper_ids") or output_paper_ids)
+    completed = int(metrics["papers_completed"]) if "papers_completed" in metrics else (
+        derived_completed if per_paper else len(output_paper_ids)
+    )
+    failed = int(metrics["papers_failed"]) if "papers_failed" in metrics else (
+        derived_failed if per_paper else max(0, len(paper_ids) - completed)
+    )
 
     if len(paper_ids) == 1:
         label = str(first_title or paper_ids[0])[:80]
@@ -472,20 +583,34 @@ def _archive_run(out_dir: Path, source: str, mode: str) -> str | None:
 
     meta = {
         "run_id": run_id,
-        "created_at": time.time(),
         "source": source,
         "mode": mode,
         "title": label,
         "papers_count": len(paper_ids),
-        "papers_completed": int(metrics.get("papers_completed", len(paper_ids)) or len(paper_ids)),
-        "papers_failed": int(metrics.get("papers_failed", 0) or 0),
+        "papers_completed": completed,
+        "papers_failed": failed,
         "paper_ids": paper_ids,
         "elapsed_seconds": metrics.get("elapsed_seconds", metrics.get("total_elapsed_seconds", 0)) or 0,
         "cost_usd": metrics.get("cost_usd", metrics.get("total_estimated_cost_usd", 0)) or 0,
         "input_tokens": metrics.get("input_tokens", 0) or 0,
         "output_tokens": metrics.get("output_tokens", 0) or 0,
+        "status": status,
+        "stage": "done" if status == "completed" else "error",
+        "progress_pct": 100 if status == "completed" else int(100 * completed / max(len(paper_ids), 1)),
+        "paper_statuses": {
+            paper_id: (
+                "failed" if status == "failed" and paper_id not in output_paper_ids
+                else "unassessed" if per_paper.get(paper_id, {}).get("status") == "contingency"
+                else "done" if paper_id in output_paper_ids
+                else "failed"
+            )
+            for paper_id in paper_ids
+        },
+        "finished_at": time.time(),
+        "last_error": last_error,
     }
-    (hist_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    meta["created_at"] = initial_meta.get("created_at", time.time())
+    _write_run_meta(out_dir, run_id, meta)
     _sync_history_db(out_dir)
     return run_id
 
@@ -499,25 +624,26 @@ def _sync_history_db(out_dir: Path) -> list[dict]:
             data = _load_json(meta_file)
             if not (isinstance(data, dict) and data.get("run_id")):
                 continue
-            # Backfill totals for older snapshots written before the key fix.
-            if not data.get("elapsed_seconds") or not data.get("cost_usd"):
-                metrics_file = meta_file.parent / "run_metrics.json"
-                metrics = _load_json(metrics_file) if metrics_file.is_file() else {}
-                if isinstance(metrics, dict):
-                    data["elapsed_seconds"] = data.get("elapsed_seconds") or metrics.get("elapsed_seconds") or 0
-                    data["cost_usd"] = data.get("cost_usd") or metrics.get("cost_usd") or 0
-                    data["input_tokens"] = data.get("input_tokens") or metrics.get("input_tokens") or 0
-                    data["output_tokens"] = data.get("output_tokens") or metrics.get("output_tokens") or 0
-                    per_paper = metrics.get("per_paper")
-                    derived_failed = 0
-                    if isinstance(per_paper, dict):
-                        derived_failed = sum(
-                            1 for v in per_paper.values() if isinstance(v, dict) and v.get("status") == "contingency"
-                        )
-                    data["papers_failed"] = data.get("papers_failed") or metrics.get("papers_failed") or derived_failed
-                    data["papers_completed"] = data.get("papers_completed") or metrics.get("papers_completed") or max(
-                        int(data.get("papers_count") or len(per_paper or {})) - int(data["papers_failed"]), 0
+            metrics_file = meta_file.parent / "run_metrics.json"
+            metrics = _load_json(metrics_file) if metrics_file.is_file() else {}
+            if isinstance(metrics, dict):
+                for key in ("elapsed_seconds", "cost_usd", "input_tokens", "output_tokens"):
+                    if key in metrics:
+                        data[key] = metrics[key]
+                per_paper = metrics.get("per_paper")
+                if isinstance(per_paper, dict):
+                    data["papers_failed"] = sum(
+                        1 for v in per_paper.values()
+                        if isinstance(v, dict) and v.get("status") == "contingency"
                     )
+                    data["papers_completed"] = sum(
+                        1 for v in per_paper.values()
+                        if isinstance(v, dict) and v.get("status") == "ok"
+                    )
+                else:
+                    for key in ("papers_completed", "papers_failed"):
+                        if key in metrics:
+                            data[key] = metrics[key]
             runs.append(data)
     runs.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
     db_dir = out_dir / ".db"
@@ -541,6 +667,43 @@ def _list_history_runs(out_dir: Path) -> list[dict]:
     _ensure_current_in_history(out_dir)
     # Always resync so totals and backfills stay correct for runs archived by older builds.
     return _sync_history_db(out_dir)
+
+
+def _recover_interrupted_runs(out_dir: Path) -> int:
+    """Mark persisted in-progress runs failed after a server restart."""
+    hist_root = out_dir / ".history"
+    if not hist_root.is_dir():
+        return 0
+    recovered = 0
+    for meta_path in hist_root.glob("*/meta.json"):
+        meta = _load_json(meta_path)
+        if not isinstance(meta, dict) or meta.get("status") != "running":
+            continue
+        run_id = str(meta.get("run_id") or meta_path.parent.name)
+        paper_ids = list(meta.get("paper_ids") or [])
+        statuses = {}
+        for paper_id in paper_ids:
+            dossier = meta_path.parent / paper_id / "dossier.json"
+            statuses[paper_id] = "done" if dossier.is_file() else "failed"
+        completed = sum(1 for state in statuses.values() if state == "done")
+        _write_run_meta(
+            out_dir,
+            run_id,
+            {
+                "status": "failed",
+                "stage": "error",
+                "progress_pct": int(100 * completed / max(len(paper_ids), 1)),
+                "papers_completed": completed,
+                "papers_failed": len(paper_ids) - completed,
+                "paper_statuses": statuses,
+                "finished_at": time.time(),
+                "last_error": "El servidor se detuvo antes de completar esta auditoría.",
+            },
+        )
+        recovered += 1
+    if recovered:
+        _sync_history_db(out_dir)
+    return recovered
 
 
 def _resolve_run_dir(out_dir: Path, run_id: str | None) -> Path | None:
@@ -580,8 +743,9 @@ def _run_background_audit(
     model_name: str,
     dry_run: bool,
     use_cache: bool,
+    run_id: str,
 ) -> None:
-    """Execute run_pipeline in a background thread while updating RUN_STATE."""
+    """Execute a run while updating its durable history row and per-run snapshots."""
     paper_dirs = discover_paper_dirs(collection_dir)
     started = time.perf_counter()
     prov = resolve_provider(model_name)
@@ -602,35 +766,61 @@ def _run_background_audit(
                 "started_at": started,
                 "paper_statuses": {p.name: "indexing" for p in paper_dirs},
                 "last_error": None,
+                "run_id": run_id,
+                "last_run_id": run_id,
             }
         )
 
     stop_monitor = threading.Event()
+    snapshotted_papers: set[str] = set()
 
     def _monitor() -> None:
         while not stop_monitor.is_set():
             done = 0
+            indexed = 0
             statuses: dict[str, str] = {}
             for p in paper_dirs:
-                if (out_dir / p.name / "report.json").is_file():
+                if (out_dir / p.name / "report.json").is_file() and (out_dir / p.name / "dossier.json").is_file():
                     statuses[p.name] = "done"
                     done += 1
-                else:
+                    if p.name not in snapshotted_papers:
+                        _snapshot_run_paper(out_dir, run_id, p.name)
+                        snapshotted_papers.add(p.name)
+                elif (out_dir / p.name / "chunks.jsonl").is_file():
                     statuses[p.name] = "processing"
-            pct = int(10 + (done / max(len(paper_dirs), 1)) * 85)
+                    indexed += 1
+                else:
+                    statuses[p.name] = "indexing"
+            total = max(len(paper_dirs), 1)
+            indexing = indexed + done < len(paper_dirs)
+            pct = int(5 + (indexed + done) / total * 5) if indexing else int(10 + (done / total) * 85)
             with RUN_STATE_LOCK:
                 RUN_STATE["completed_papers"] = done
                 RUN_STATE["progress_pct"] = min(pct, 95)
                 RUN_STATE["elapsed_seconds"] = round(time.perf_counter() - started, 1)
                 RUN_STATE["paper_statuses"] = statuses
-                RUN_STATE["stage"] = "reviewing" if done < len(paper_dirs) else "summarizing"
+                RUN_STATE["stage"] = "indexing" if indexing else "reviewing" if done < len(paper_dirs) else "summarizing"
                 pending = [name for name, st in statuses.items() if st != "done"]
                 RUN_STATE["current_paper"] = pending[0] if pending else None
                 RUN_STATE["status_message"] = (
-                    f"Auditando {pending[0]} ({done}/{len(paper_dirs)} completados)..."
+                    f"Indexando evidencia ({indexed + done}/{len(paper_dirs)} artículos)..."
+                    if indexing
+                    else f"Auditando {pending[0]} ({done}/{len(paper_dirs)} completados)..."
                     if pending
                     else "Generando resumen de colección y estadísticas..."
                 )
+            _write_run_meta(
+                out_dir,
+                run_id,
+                {
+                    "status": "running",
+                    "stage": "indexing" if indexing else "reviewing" if done < len(paper_dirs) else "summarizing",
+                    "progress_pct": min(pct, 95),
+                    "papers_completed": done,
+                    "paper_statuses": statuses,
+                    "elapsed_seconds": round(time.perf_counter() - started, 1),
+                },
+            )
             stop_monitor.wait(0.6)
 
     mon = threading.Thread(target=_monitor, daemon=True)
@@ -643,7 +833,13 @@ def _run_background_audit(
             dry_run=dry_run,
             use_cache=use_cache,
         )
-        run_id = _archive_run(out_dir, source=source, mode="dry-run" if dry_run else f"{prov}:{model_name}")
+        _archive_run(
+            out_dir,
+            source=source,
+            mode="dry-run" if dry_run else f"{prov}:{model_name}",
+            run_id=run_id,
+            status="completed",
+        )
         with RUN_STATE_LOCK:
             RUN_STATE["completed_papers"] = len(paper_dirs)
             RUN_STATE["progress_pct"] = 100
@@ -653,16 +849,36 @@ def _run_background_audit(
             RUN_STATE["paper_statuses"] = {p.name: "done" for p in paper_dirs}
             RUN_STATE["last_run_id"] = run_id
     except Exception as exc:
+        _archive_run(
+            out_dir,
+            source=source,
+            mode="dry-run" if dry_run else f"{prov}:{model_name}",
+            run_id=run_id,
+            status="failed",
+            last_error=f"{type(exc).__name__}: {exc}",
+        )
         with RUN_STATE_LOCK:
             RUN_STATE["stage"] = "error"
             RUN_STATE["status_message"] = f"Error: {type(exc).__name__}"
             RUN_STATE["last_error"] = f"{type(exc).__name__}: {exc}"
+            RUN_STATE["last_run_id"] = run_id
     finally:
         stop_monitor.set()
         mon.join(timeout=1.0)
         with RUN_STATE_LOCK:
             RUN_STATE["running"] = False
             RUN_STATE["elapsed_seconds"] = round(time.perf_counter() - started, 2)
+        final_status = RUN_STATE.get("stage")
+        _write_run_meta(
+            out_dir,
+            run_id,
+            {
+                "status": "failed" if final_status == "error" else "completed",
+                "stage": str(final_status),
+                "elapsed_seconds": round(time.perf_counter() - started, 2),
+            },
+        )
+        _sync_history_db(out_dir)
 
 
 def make_handler(out_dir: Path):
@@ -722,6 +938,12 @@ def make_handler(out_dir: Path):
 
             if req_path == "/api/eval/history":
                 self._send_json({"runs": list_eval_runs(out_dir)})
+                return
+
+            if req_path == "/api/eval/audit-metrics":
+                metrics_path = out_dir / "run_metrics.json"
+                metrics = _load_json(metrics_path) if metrics_path.is_file() else {}
+                self._send_json({"available": bool(metrics_path.is_file()), "metrics": metrics})
                 return
 
             if req_path == "/api/eval/performance":
@@ -809,6 +1031,42 @@ def make_handler(out_dir: Path):
                 return
 
             if req_path == "/api/status":
+                req_run = (qs.get("run") or [""])[0].strip()
+                if req_run and req_run != "current":
+                    run_dir = _resolve_run_dir(out_dir, req_run)
+                    meta_path = run_dir / "meta.json" if run_dir else None
+                    if meta_path is None or not meta_path.is_file():
+                        self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    meta = _load_json(meta_path)
+                    if not isinstance(meta, dict):
+                        self._send_json({"error": "Invalid run metadata"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                        return
+                    statuses = meta.get("paper_statuses") or {}
+                    current = next((pid for pid, state in statuses.items() if state in {"processing", "indexing"}), None)
+                    run_status = str(meta.get("status") or "completed")
+                    self._send_json({
+                        "running": run_status == "running",
+                        "run_id": req_run,
+                        "source": meta.get("source", ""),
+                        "mode": meta.get("mode", ""),
+                        "stage": meta.get("stage", "done"),
+                        "current_paper": current,
+                        "completed_papers": meta.get("papers_completed", 0),
+                        "total_papers": meta.get("papers_count", len(statuses)),
+                        "progress_pct": meta.get("progress_pct", 100 if run_status == "completed" else 0),
+                        "elapsed_seconds": meta.get("elapsed_seconds", 0),
+                        "started_at": meta.get("created_at"),
+                        "paper_statuses": statuses,
+                        "last_error": meta.get("last_error"),
+                        "last_run_id": req_run,
+                        "status_message": (
+                            f"Auditoría en curso ({meta.get('papers_completed', 0)}/{meta.get('papers_count', 0)} artículos)..."
+                            if run_status == "running"
+                            else "Auditoría completada." if run_status == "completed" else "La auditoría terminó con error."
+                        ),
+                    })
+                    return
                 with RUN_STATE_LOCK:
                     snapshot = dict(RUN_STATE)
                     if snapshot["running"] and snapshot["started_at"]:
@@ -1096,17 +1354,50 @@ def make_handler(out_dir: Path):
                 model_name = str(payload.get("model") or default_model)
                 use_cache = bool(payload.get("use_cache", False))
                 run_async = bool(payload.get("async", False))
+                prov_used = resolve_provider(model_name)
+                has_key = bool(os.environ.get("OPENAI_API_KEY") if prov_used == "openai" else os.environ.get("GEMINI_API_KEY"))
+                effective_dry_run = dry_run or not has_key
+                run_mode = "dry-run" if effective_dry_run else f"{prov_used}:{model_name}"
+                run_paper_dirs = discover_paper_dirs(run_dir)
+                if not run_paper_dirs:
+                    self._send_json({"error": "No se detectaron papers válidos tras aplicar los filtros."}, status=HTTPStatus.BAD_REQUEST)
+                    return
 
                 _clear_output_papers(out_dir)
+                run_record = _create_run_record(
+                    out_dir,
+                    source=source_label,
+                    mode=run_mode,
+                    paper_ids=[p.name for p in run_paper_dirs],
+                )
+                run_id = str(run_record["run_id"])
+                with RUN_STATE_LOCK:
+                    RUN_STATE.update({
+                        "running": True,
+                        "source": source_label,
+                        "mode": run_mode,
+                        "stage": "indexing",
+                        "current_paper": run_paper_dirs[0].name,
+                        "completed_papers": 0,
+                        "total_papers": len(run_paper_dirs),
+                        "progress_pct": 5,
+                        "elapsed_seconds": 0.0,
+                        "started_at": time.perf_counter(),
+                        "paper_statuses": {p.name: "indexing" for p in run_paper_dirs},
+                        "last_error": None,
+                        "last_run_id": run_id,
+                        "run_id": run_id,
+                        "status_message": f"Indexando {len(run_paper_dirs)} artículos y preparando evidencia...",
+                    })
 
                 if run_async:
                     t = threading.Thread(
                         target=_run_background_audit,
-                        args=(run_dir, out_dir, source_label, model_name, dry_run, use_cache),
+                        args=(run_dir, out_dir, source_label, model_name, effective_dry_run, use_cache, run_id),
                         daemon=True,
                     )
                     t.start()
-                    self._send_json({"ok": True, "started": True}, status=HTTPStatus.ACCEPTED)
+                    self._send_json({"ok": True, "started": True, "run_id": run_id, "run": run_record}, status=HTTPStatus.ACCEPTED)
                     return
 
                 try:
@@ -1114,14 +1405,19 @@ def make_handler(out_dir: Path):
                         collection_dir=run_dir,
                         out_dir=out_dir,
                         model_name=model_name,
-                        dry_run=dry_run,
+                        dry_run=effective_dry_run,
                         use_cache=use_cache,
                     )
-                    prov_used = resolve_provider(model_name)
-                    run_id = _archive_run(out_dir, source=source_label, mode="dry-run" if dry_run else f"{prov_used}:{model_name}")
+                    _archive_run(out_dir, source=source_label, mode=run_mode, run_id=run_id, status="completed")
+                    with RUN_STATE_LOCK:
+                        RUN_STATE.update({"running": False, "stage": "done", "progress_pct": 100, "last_run_id": run_id})
                     self._send_json({"ok": True, "metrics": meta, "run_id": run_id})
                 except Exception as exc:
-                    self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                    error = f"{type(exc).__name__}: {exc}"
+                    _archive_run(out_dir, source=source_label, mode=run_mode, run_id=run_id, status="failed", last_error=error)
+                    with RUN_STATE_LOCK:
+                        RUN_STATE.update({"running": False, "stage": "error", "last_error": error, "last_run_id": run_id})
+                    self._send_json({"error": error, "run_id": run_id}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
 
             if req_path == "/api/history/delete":
@@ -1208,6 +1504,7 @@ def main() -> None:
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=8765, help="Bind port")
     args = parser.parse_args()
+    _recover_interrupted_runs(args.out)
 
     ThreadingHTTPServer.allow_reuse_address = True
     server = ThreadingHTTPServer((args.host, args.port), make_handler(args.out))

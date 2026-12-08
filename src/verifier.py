@@ -6,16 +6,74 @@ import hashlib
 import re
 from typing import Literal
 
-from models import ClaimCheck, EvidenceCandidate, EvidenceChunk, ReviewDossier
+from models import ClaimCheck, EvidenceCandidate, EvidenceChunk, EvidenceValidationEvent, ReviewDossier
 
 WHITESPACE_RE = re.compile(r"\s+")
+ELLIPSIS_RE = re.compile(r"(?:\.{2,}|…+)")
+
+
+def _validation_history(
+    location_ok: bool,
+    text_ok: bool,
+    relevance_ok: bool,
+    terminal: str,
+    reason: str = "",
+) -> list[EvidenceValidationEvent]:
+    """Record deterministic checks in order; terminal state never hides failed stages."""
+    return [
+        EvidenceValidationEvent(state="CANDIDATE_FOUND", method="reviewer_citation", passed=True),
+        EvidenceValidationEvent(state="LOCATION_VERIFIED", method="indexed_source_lookup", passed=location_ok),
+        EvidenceValidationEvent(state="TEXT_VERIFIED", method="exact_normalized_source_match", passed=text_ok),
+        EvidenceValidationEvent(state="RELEVANCE_VERIFIED", method="claim_overlap_screen", passed=relevance_ok),
+        EvidenceValidationEvent(state=terminal, method="deterministic_grounding", passed=terminal in {"SUPPORTS_CLAIM", "CONTRADICTS_CLAIM", "PARTIALLY_SUPPORTS"}, rationale=reason),
+    ]
 
 
 def _normalize(text: str) -> str:
     """Normalize whitespace, unicode dashes, and soft PDF hyphenation for quote matching."""
     text = text.replace("-\n", "").replace("\u00ad", "")
     text = text.replace("–", "-").replace("—", "-").replace("−", "-")
+    # PDF extractors often vary only in spacing around statistical operators
+    # (for example ``P = 0.01`` vs ``P=0.01``). Canonicalize that typography
+    # without relaxing word or number matching.
+    text = re.sub(r"\s*([=<>])\s*", r"\1", text)
     return WHITESPACE_RE.sub(" ", text).strip().lower()
+
+
+def _normalize_with_offsets(text: str) -> tuple[str, list[int], list[int]]:
+    """Normalize text while mapping each normalized character to its source span."""
+    chars: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "-" and i + 1 < len(text) and text[i + 1] == "\n":
+            i += 2
+            continue
+        if ch == "\u00ad":
+            i += 1
+            continue
+        if ch in "–—−":
+            ch = "-"
+        lowered = ch.lower()
+        if ch.isspace():
+            if chars and chars[-1] == " ":
+                ends[-1] = i + 1
+            else:
+                chars.append(" ")
+                starts.append(i)
+                ends.append(i + 1)
+        else:
+            for out_ch in lowered:
+                chars.append(out_ch)
+                starts.append(i)
+                ends.append(i + 1)
+        i += 1
+    normalized = "".join(chars).strip()
+    left_trim = len("".join(chars)) - len("".join(chars).lstrip())
+    right_trim = len("".join(chars).rstrip())
+    return normalized, starts[left_trim:right_trim], ends[left_trim:right_trim]
 
 
 STOPWORDS = {
@@ -126,6 +184,168 @@ def verify_quote_in_chunk(quote: str, chunk: EvidenceChunk) -> bool:
     return q_norm in t_norm
 
 
+def _merge_page_chunks(chunks: list[EvidenceChunk]) -> tuple[str, list[EvidenceChunk]]:
+    """Reconstruct a page from overlapping index chunks without inventing text.
+
+    PDF pages are split for model context, so a genuine verbatim quotation may
+    straddle a chunk boundary. The indexer uses overlapping windows; this joins
+    only exact suffix/prefix overlaps and retains the original extracted text.
+    """
+    ordered = sorted(chunks, key=lambda c: (c.char_start if c.char_start is not None else 0, c.chunk_id))
+    if not ordered:
+        return "", []
+    merged = ordered[0].text
+    previous = ordered[0]
+    for chunk in ordered[1:]:
+        text = chunk.text
+        max_overlap = min(len(merged), len(text), 600)
+        overlap = next(
+            (n for n in range(max_overlap, 31, -1) if merged[-n:] == text[:n]),
+            0,
+        )
+        if overlap:
+            merged += text[overlap:]
+        elif (
+            previous.char_end is not None
+            and chunk.char_start is not None
+            and chunk.char_start <= previous.char_end + 1
+        ):
+            # Adjacent source spans may differ at a trimmed boundary; keep a
+            # whitespace separator only when the index offsets prove there is
+            # no missing source interval.
+            merged += "\n" + text
+        else:
+            return "", ordered
+        previous = chunk
+    return merged, ordered
+
+
+def _page_quote_match(
+    quote: str,
+    chunks_by_id: dict[str, EvidenceChunk],
+    *,
+    source_file: str | None = None,
+    page: int | None = None,
+) -> EvidenceChunk | None:
+    """Verify an exact quote on a reconstructed PDF page and return its anchor.
+
+    Matching is constrained to one original source file and one PDF page. The
+    citation therefore keeps an exact page reference even when its text spans
+    two or more context chunks.
+    """
+    q_norm = _normalize(quote)
+    if not q_norm:
+        return None
+    groups: dict[tuple[str, int], list[EvidenceChunk]] = {}
+    for chunk in chunks_by_id.values():
+        if chunk.source_type != "pdf" or chunk.page is None:
+            continue
+        if source_file is not None and chunk.source_file != source_file:
+            continue
+        if page is not None and chunk.page != page:
+            continue
+        groups.setdefault((chunk.source_file, chunk.page), []).append(chunk)
+
+    matches: list[EvidenceChunk] = []
+    for _, page_chunks in groups.items():
+        page_text, ordered = _merge_page_chunks(page_chunks)
+        if q_norm not in _normalize(page_text):
+            continue
+        # Anchor the citation to the chunk containing the beginning of the
+        # quote where possible. The page remains the authoritative location.
+        prefix = q_norm[: min(32, len(q_norm))]
+        anchor = next((c for c in ordered if prefix in _normalize(c.text)), ordered[0])
+        matches.append(anchor)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _relocate_exact_quote(
+    quote: str,
+    claim_text: str,
+    chunks_by_id: dict[str, EvidenceChunk],
+) -> EvidenceChunk | None:
+    """Relocate a literal quote only when its source location is unambiguous.
+
+    Models sometimes return a real verbatim quote with the wrong chunk ID. We
+    can safely correct that metadata when the complete normalized quote occurs
+    in one unique file/page. Ambiguous matches remain unverified.
+    """
+    matches = [c for c in chunks_by_id.values() if verify_quote_in_chunk(quote, c)]
+    if not matches:
+        return _page_quote_match(quote, chunks_by_id)
+
+    by_location: dict[tuple[str, int | None, str], list[EvidenceChunk]] = {}
+    for chunk in matches:
+        key = (chunk.source_file, chunk.page, chunk.source_type)
+        by_location.setdefault(key, []).append(chunk)
+    if len(by_location) == 1:
+        return matches[0]
+
+    claim_tokens = _content_tokens(claim_text)
+    ranked = sorted(
+        [
+            (
+            len(claim_tokens & _content_tokens(" ".join(c.text for c in group))),
+            key,
+            group,
+            )
+            for key, group in by_location.items()
+        ],
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+        return None
+    return ranked[0][2][0]
+
+
+def _reconstruct_ellipsized_quote(
+    quote: str,
+    claim_text: str,
+    chunks_by_id: dict[str, EvidenceChunk],
+) -> tuple[str, EvidenceChunk] | None:
+    """Expand omitted text only when all quote fragments occur in order on one page."""
+    fragments = [p.strip() for p in ELLIPSIS_RE.split(quote) if p.strip()]
+    if len(fragments) < 2 or any(len(_normalize(p)) < 8 for p in fragments):
+        return None
+    parts = [_normalize(p) for p in fragments]
+    candidates: list[tuple[int, str, int | None, str, EvidenceChunk, str]] = []
+    for chunk in chunks_by_id.values():
+        normalized, starts, ends = _normalize_with_offsets(chunk.text)
+        first = normalized.find(parts[0])
+        if first < 0:
+            continue
+        cursor = first + len(parts[0])
+        last_end = cursor
+        found = True
+        for part in parts[1:]:
+            pos = normalized.find(part, cursor)
+            if pos < 0:
+                found = False
+                break
+            last_end = pos + len(part)
+            cursor = last_end
+        if not found or last_end - first > 1000:
+            continue
+        raw_start, raw_end = starts[first], ends[last_end - 1]
+        reconstructed = chunk.text[raw_start:raw_end].strip()
+        if not verify_quote_in_chunk(reconstructed, chunk):
+            continue
+        score = len(_content_tokens(claim_text) & _content_tokens(reconstructed))
+        candidates.append((score, chunk.source_file, chunk.page, chunk.source_type, chunk, reconstructed))
+
+    if not candidates:
+        return None
+    by_location: dict[tuple[str, int | None, str], list[tuple[int, EvidenceChunk, str]]] = {}
+    for score, source_file, page, source_type, chunk, reconstructed in candidates:
+        by_location.setdefault((source_file, page, source_type), []).append((score, chunk, reconstructed))
+    ranked = sorted(by_location.items(), key=lambda item: max(x[0] for x in item[1]), reverse=True)
+    if len(ranked) > 1 and max(x[0] for x in ranked[0][1]) == max(x[0] for x in ranked[1][1]):
+        return None
+    best = max(ranked[0][1], key=lambda x: x[0])
+    return best[2], best[1]
+
+
 def verify_dossier_grounding(
     dossier: ReviewDossier,
     chunks_by_id: dict[str, EvidenceChunk],
@@ -145,6 +365,10 @@ def verify_dossier_grounding(
         valid = []
         for cit in cits:
             total_citations += 1
+            claimed_source = cit.source_file
+            claimed_pdf_page = cit.pdf_page
+            claimed_printed_page = cit.printed_page or cit.printed_page_number
+            claimed_location = cit.location or ""
             norm_q = _normalize(cit.evidence_quote)
             cit.normalized_quote = norm_q
             cit.original_snippet = cit.evidence_quote
@@ -156,6 +380,25 @@ def verify_dossier_grounding(
                 f"{dossier.paper_id}|{cit.chunk_id}|{norm_q}".encode("utf-8")
             ).hexdigest()[:10]
             chunk = chunks_by_id.get(cit.chunk_id)
+            if chunk is None or not verify_quote_in_chunk(cit.evidence_quote, chunk):
+                relocated = _relocate_exact_quote(cit.evidence_quote, claim_text, chunks_by_id)
+                if relocated is not None:
+                    chunk = relocated
+                    cit.chunk_id = relocated.chunk_id
+                else:
+                    expanded = _reconstruct_ellipsized_quote(cit.evidence_quote, claim_text, chunks_by_id)
+                    if expanded is not None:
+                        reconstructed, chunk = expanded
+                        cit.original_snippet = cit.evidence_quote
+                        cit.evidence_quote = reconstructed
+                        norm_q = _normalize(reconstructed)
+                        cit.normalized_quote = norm_q
+                        cit.normalized_snippet = norm_q
+                        cit.content_hash = hashlib.sha256(reconstructed.encode("utf-8")).hexdigest()[:12]
+                        cit.chunk_id = chunk.chunk_id
+                cit.evidence_id = "EV-" + hashlib.sha256(
+                    f"{dossier.paper_id}|{cit.chunk_id}|{norm_q}".encode("utf-8")
+                ).hexdigest()[:10]
             if chunk is not None:
                 if chunk.source_type == "pdf":
                     cit.extraction_method = "pdf_pymupdf"
@@ -178,10 +421,64 @@ def verify_dossier_grounding(
                 cit.extraction_method = "unlocated"
 
             loc_ok = chunk is not None
-            txt_ok = bool(chunk is not None and verify_quote_in_chunk(cit.evidence_quote, chunk))
+            txt_ok = bool(
+                chunk is not None
+                and (
+                    verify_quote_in_chunk(cit.evidence_quote, chunk)
+                    or (
+                        chunk.source_type == "pdf"
+                        and _page_quote_match(
+                            cit.evidence_quote,
+                            chunks_by_id,
+                            source_file=chunk.source_file,
+                            page=chunk.page,
+                        ) is not None
+                    )
+                )
+            )
+            cit.text_exists = txt_ok
+            cit.source_correct = bool(
+                chunk is not None
+                and chunk.paper_id == dossier.paper_id
+                and claimed_source == chunk.source_file
+            )
+            if chunk is not None and chunk.source_type == "pdf":
+                page_match = re.search(r"(?i)\b(?:pdf\s*)?p(?:age)?\.?\s*(\d+)\b", claimed_location)
+                printed_match = re.search(r"(?i)\bprinted\s*p(?:age)?\.?\s*(\d+)\b", claimed_location)
+                location_parts = [part.strip() for part in claimed_location.split(",") if part.strip()]
+                declared_section = location_parts[-1] if len(location_parts) > 1 else ""
+                section_match = bool(
+                    not declared_section
+                    or not chunk.section
+                    or chunk.section.lower() == "unknown"
+                    or chunk.section.casefold() == declared_section.casefold()
+                )
+                cit.location_correct = bool(
+                    (claimed_pdf_page is None or claimed_pdf_page == chunk.page)
+                    and (claimed_printed_page is None or str(claimed_printed_page).strip() == str(chunk.printed_page or "").strip())
+                    and (printed_match is None or chunk.printed_page is None or printed_match.group(1) == str(chunk.printed_page).strip())
+                    and (page_match is None or int(page_match.group(1)) == chunk.page)
+                    and section_match
+                )
+                if cit.figure_table and cit.figure_table.casefold() not in {"not identified", "unknown"}:
+                    target = re.sub(r"[^a-z0-9]+", "", cit.figure_table.casefold())
+                    haystack = re.sub(r"[^a-z0-9]+", "", f"{chunk.source_file} {chunk.text}".casefold())
+                    cit.location_correct = cit.location_correct and target in haystack
+            elif chunk is not None:
+                cit.location_correct = bool(
+                    (cit.line_start is None or chunk.line_start is None or cit.line_start == chunk.line_start)
+                    and (cit.line_end is None or chunk.line_end is None or cit.line_end <= chunk.line_end)
+                )
+                if cit.sheet_or_cells:
+                    sheet = cit.sheet_or_cells.split("!", 1)[0].strip()
+                    if sheet:
+                        cit.location_correct = cit.location_correct and sheet.casefold() in chunk.text.casefold()
+            else:
+                cit.location_correct = False
             if txt_ok and chunk is not None:
                 rel_status = verify_quote_relevance(claim_text, cit.evidence_quote)
                 cit.validation_result = rel_status
+                cit.claim_relevant = rel_status == "located_relevant"
                 c_toks = _content_tokens(claim_text)
                 q_toks = _content_tokens(cit.evidence_quote)
                 cit.retrieval_score = round(len(c_toks & q_toks) / max(len(c_toks), 1), 4) if c_toks else 1.0
@@ -190,12 +487,16 @@ def verify_dossier_grounding(
                     cit.claim_relation = "irrelevant"
                     cit.support_relation = "contextual"
                     cit.evidence_state = "REJECTED"
+                    cit.lifecycle_state = "REJECTED"
+                    cit.validation_history = _validation_history(True, True, False, "REJECTED", "Cita literal localizada pero irrelevante para la afirmación.")
                     if cand_out is not None:
                         cand_out.append(EvidenceCandidate(
                             evidence_id=cit.evidence_id, chunk_id=cit.chunk_id, source_file=chunk.source_file,
                             location=cit.location, quote=cit.evidence_quote, retrieval_score=cit.retrieval_score or 0.0,
                             state="REJECTED", location_verified=True, text_verified=True, relevance_verified=False,
-                            supports_claim=False, rejection_reason="Cita literal localizada pero irrelevante para la afirmación.",
+                            source_correct=cit.source_correct, location_correct=cit.location_correct, supports_claim=False, rejection_reason="Cita literal localizada pero irrelevante para la afirmación.",
+                            lifecycle_state="REJECTED",
+                            validation_history=_validation_history(True, True, False, "REJECTED", "Cita literal localizada pero irrelevante para la afirmación."),
                         ))
                     continue
                 if rel_status == "incomplete_quote":
@@ -203,12 +504,16 @@ def verify_dossier_grounding(
                     cit.claim_relation = "insufficient"
                     cit.support_relation = "insufficient"
                     cit.evidence_state = "REJECTED"
+                    cit.lifecycle_state = "REJECTED"
+                    cit.validation_history = _validation_history(True, True, False, "REJECTED", "Fragmento de cita incompleto o demasiado corto.")
                     if cand_out is not None:
                         cand_out.append(EvidenceCandidate(
                             evidence_id=cit.evidence_id, chunk_id=cit.chunk_id, source_file=chunk.source_file,
                             location=cit.location, quote=cit.evidence_quote, retrieval_score=cit.retrieval_score or 0.0,
                             state="REJECTED", location_verified=True, text_verified=True, relevance_verified=False,
-                            supports_claim=False, rejection_reason="Fragmento de cita incompleto o demasiado corto.",
+                            source_correct=cit.source_correct, location_correct=cit.location_correct, supports_claim=False, rejection_reason="Fragmento de cita incompleto o demasiado corto.",
+                            lifecycle_state="REJECTED",
+                            validation_history=_validation_history(True, True, False, "REJECTED", "Fragmento de cita incompleto o demasiado corto."),
                         ))
                     continue
                 overclaim_reason = detect_overclaiming(claim_text, cit.evidence_quote)
@@ -219,19 +524,27 @@ def verify_dossier_grounding(
                     cit.validation_result = "insufficient_evidence"
                     cit.why_relevant = overclaim_reason
                     cit.evidence_state = "REJECTED"
+                    cit.lifecycle_state = "PARTIALLY_SUPPORTS"
+                    cit.validation_history = _validation_history(True, True, True, "PARTIALLY_SUPPORTS", overclaim_reason)
                     if cand_out is not None:
                         cand_out.append(EvidenceCandidate(
                             evidence_id=cit.evidence_id, chunk_id=cit.chunk_id, source_file=chunk.source_file,
                             location=cit.location, quote=cit.evidence_quote, retrieval_score=cit.retrieval_score or 0.0,
-                            state="REJECTED", location_verified=True, text_verified=True, relevance_verified=True,
-                            supports_claim=False, rejection_reason=overclaim_reason,
+                            state="PARTIALLY_SUPPORTS", location_verified=True, text_verified=True, relevance_verified=True,
+                            source_correct=cit.source_correct, location_correct=cit.location_correct, supports_claim=False, rejection_reason=overclaim_reason,
+                            lifecycle_state="PARTIALLY_SUPPORTS",
+                            validation_history=_validation_history(True, True, True, "PARTIALLY_SUPPORTS", overclaim_reason),
                         ))
                     continue
 
                 cit.verified = True
+                # Literal grounding and semantic support are separate outcomes.
+                cit.claim_supported = False
                 cit.claim_relation = "supports"
                 cit.support_relation = "direct_support"
                 cit.evidence_state = "SUPPORTS_CLAIM"
+                cit.lifecycle_state = "SUPPORTS_CLAIM"
+                cit.validation_history = _validation_history(True, True, True, "SUPPORTS_CLAIM")
                 cit.source_file = chunk.source_file
                 cit.pdf_page = chunk.page
                 cit.printed_page = chunk.printed_page
@@ -273,24 +586,33 @@ def verify_dossier_grounding(
                         evidence_id=cit.evidence_id, chunk_id=cit.chunk_id, source_file=cit.source_file,
                         location=cit.location, quote=cit.evidence_quote, retrieval_score=cit.retrieval_score or 1.0,
                         state="SUPPORTS_CLAIM", location_verified=True, text_verified=True, relevance_verified=True,
-                        supports_claim=True, rejection_reason="",
+                        source_correct=cit.source_correct, location_correct=cit.location_correct, supports_claim=True, rejection_reason="",
+                        lifecycle_state="SUPPORTS_CLAIM",
+                        validation_history=_validation_history(True, True, True, "SUPPORTS_CLAIM"),
                     ))
                 verified_citations += 1
                 valid.append(cit)
             else:
                 cit.verified = False
+                cit.claim_relevant = False
+                cit.claim_supported = False
                 cit.claim_relation = "unlocated"
                 cit.support_relation = "not_found"
                 cit.validation_result = "missing_citation"
                 cit.evidence_state = "REJECTED"
+                cit.lifecycle_state = "REJECTED"
+                reject_reason = "chunk_id no encontrado en índice." if not loc_ok else "El fragmento citado no coincide literalmente con el chunk o página."
+                cit.validation_history = _validation_history(loc_ok, False, False, "REJECTED", reject_reason)
                 if cand_out is not None:
                     cand_out.append(EvidenceCandidate(
                         evidence_id=cit.evidence_id, chunk_id=cit.chunk_id,
                         source_file=chunk.source_file if chunk is not None else cit.source_file,
                         location=cit.location, quote=cit.evidence_quote, retrieval_score=0.0,
                         state="REJECTED", location_verified=loc_ok, text_verified=False, relevance_verified=False,
-                        supports_claim=False,
-                        rejection_reason="chunk_id no encontrado en índice." if not loc_ok else "El fragmento citado no coincide literalmente con el chunk.",
+                        source_correct=cit.source_correct, location_correct=cit.location_correct, supports_claim=False,
+                        rejection_reason=reject_reason,
+                        lifecycle_state="REJECTED",
+                        validation_history=_validation_history(loc_ok, False, False, "REJECTED", reject_reason),
                     ))
         return valid
 
@@ -373,10 +695,29 @@ def verify_dossier_grounding(
             for vc in valid_cits:
                 if g_status == "CONTRADICTED":
                     vc.support_relation = "contradictory"
+                    vc.lifecycle_state = "CONTRADICTS_CLAIM"
+                    terminal = "CONTRADICTS_CLAIM"
                 elif g_status == "PARTIALLY_SUPPORTED":
                     vc.support_relation = "partial_support"
+                    vc.lifecycle_state = "PARTIALLY_SUPPORTS"
+                    terminal = "PARTIALLY_SUPPORTS"
                 else:
                     vc.support_relation = "insufficient"
+                    vc.lifecycle_state = "PARTIALLY_SUPPORTS"
+                    terminal = "PARTIALLY_SUPPORTS"
+                vc.validation_history.append(EvidenceValidationEvent(
+                    state=terminal,
+                    method="statistical_claim_guard",
+                    passed=g_status == "CONTRADICTED",
+                    rationale=stat_guard_hit[1],
+                ))
+                for candidate in cands:
+                    if candidate.evidence_id == vc.evidence_id:
+                        candidate.lifecycle_state = terminal  # type: ignore[assignment]
+                        candidate.state = terminal  # type: ignore[assignment]
+                        candidate.validation_history = list(vc.validation_history)
+                        candidate.supports_claim = False
+                        candidate.rejection_reason = stat_guard_hit[1]
         elif check.verdict == "Contradicted":
             check.scientific_status = "CONTRADICTED"
             for vc in valid_cits:
@@ -395,6 +736,27 @@ def verify_dossier_grounding(
             check.scientific_status = "NOT_ASSESSABLE"
 
         check.citations = valid_cits
+        citation_by_id = {citation.evidence_id: citation for citation in valid_cits}
+        for citation in valid_cits:
+            citation.claim_supported = bool(
+                citation.claim_relevant
+                and citation.source_correct
+                and citation.location_correct
+                and check.verdict == "Verified"
+                and check.scientific_status == "SUPPORTED"
+            )
+        if check.verdict == "Verified" and valid_cits and not any(c.claim_supported for c in valid_cits):
+            check.verdict = "Cannot be assessed"
+            check.scientific_status = "INSUFFICIENT_EVIDENCE"
+            check.rationale = (
+                f"{check.rationale} [Downgraded: literal text was found, but source, location, or claim support "
+                "did not pass all independent checks.]"
+            )
+            for citation in valid_cits:
+                citation.claim_supported = False
+        for candidate in cands:
+            grounded_citation = citation_by_id.get(candidate.evidence_id)
+            candidate.claim_supported = bool(grounded_citation and grounded_citation.claim_supported)
         updated_checks.append(check)
 
     dossier.evidence_check = updated_checks

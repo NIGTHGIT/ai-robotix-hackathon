@@ -122,6 +122,38 @@ export interface BenchmarkIntegrity {
   };
 }
 
+interface AuditMetricsPayload {
+  available: boolean;
+  metrics: {
+    mode?: string;
+    papers_completed?: number;
+    papers_count?: number;
+    elapsed_seconds?: number;
+    cost_usd?: number;
+    claim_metrics?: Record<string, number>;
+    evidence_validation?: Record<string, number>;
+    citation_validation?: Record<string, { numerator: number; denominator: number }>;
+    quantitative_validation?: Record<string, { numerator: number; denominator: number }>;
+    consistency_validation?: {
+      contradictions_detected: number;
+      contradictions_resolved: number;
+      contradictions_pending: number;
+      summary_consistent: { numerator: number; denominator: number };
+      recommendation_consistent: { numerator: number; denominator: number };
+      confidence_calibrated: { numerator: number; denominator: number };
+      pre_publication_blocking_errors: number;
+      pre_publication_passed: { numerator: number; denominator: number };
+    };
+    verification_level_metrics?: Record<string, { papers_with_level: number; performed: number; not_performed: number }>;
+    per_paper?: Record<string, {
+      verified_citations?: number;
+      total_citations?: number;
+      claim_metrics?: Record<string, number>;
+      verification_levels?: Record<string, { performed: boolean; status: string }>;
+    }>;
+  };
+}
+
 export interface EvalCriterion {
   id: string;
   name_es: string;
@@ -280,6 +312,7 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   const [critFilter, setCritFilter] = useState("ALL");
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [activeCriterionId, setActiveCriterionId] = useState<string>("dossier_quality");
+  const [auditMetrics, setAuditMetrics] = useState<AuditMetricsPayload | null>(null);
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -333,6 +366,10 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   useEffect(() => {
     void loadHistory();
     void loadStability();
+    fetch("/api/eval/audit-metrics")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: AuditMetricsPayload | null) => { if (j) setAuditMetrics(j); })
+      .catch(() => {});
     fetch("/api/eval/performance")
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => { if (j) setPerfData(j); })
@@ -489,6 +526,106 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
           </div>
         </CardHeader>
       </Card>
+
+      {auditMetrics?.available && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">{lang === "es" ? "Métricas de la última auditoría" : "Latest audit metrics"}</CardTitle>
+            <CardDescription>
+              {lang === "es"
+                ? `Ejecución ${auditMetrics.metrics.mode || "desconocida"}; ${auditMetrics.metrics.papers_completed ?? 0}/${auditMetrics.metrics.papers_count ?? 0} artículos; ${auditMetrics.metrics.elapsed_seconds ?? 0}s; $${(auditMetrics.metrics.cost_usd ?? 0).toFixed(4)}.`
+                : `Run ${auditMetrics.metrics.mode || "unknown"}; ${auditMetrics.metrics.papers_completed ?? 0}/${auditMetrics.metrics.papers_count ?? 0} papers; ${auditMetrics.metrics.elapsed_seconds ?? 0}s; $${(auditMetrics.metrics.cost_usd ?? 0).toFixed(4)}.`}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {[
+                [lang === "es" ? "Afirmaciones" : "Claims", `${auditMetrics.metrics.claim_metrics?.total ?? 0}`, `${lang === "es" ? "respaldadas" : "supported"}: ${auditMetrics.metrics.claim_metrics?.verified ?? 0} · ${lang === "es" ? "parciales" : "partial"}: ${auditMetrics.metrics.claim_metrics?.partially_supported ?? 0} · ${lang === "es" ? "contradichas" : "contradicted"}: ${auditMetrics.metrics.claim_metrics?.contradicted ?? 0} · ${lang === "es" ? "no evaluables" : "not assessable"}: ${auditMetrics.metrics.claim_metrics?.cannot_be_assessed ?? 0}`],
+                [lang === "es" ? "Citas localizadas literalmente" : "Literally located citations", `${Object.values(auditMetrics.metrics.per_paper || {}).reduce((sum, p) => sum + (p.verified_citations || 0), 0)} / ${Object.values(auditMetrics.metrics.per_paper || {}).reduce((sum, p) => sum + (p.total_citations || 0), 0)}`, lang === "es" ? "ubicación y texto; no equivale a respaldo científico" : "location and text; not scientific support"],
+                [lang === "es" ? "Candidatos de evidencia" : "Evidence candidates", `${auditMetrics.metrics.evidence_validation?.total_candidates ?? 0}`, `${lang === "es" ? "ubicación" : "location"}: ${auditMetrics.metrics.evidence_validation?.location_verified ?? 0} · ${lang === "es" ? "texto" : "text"}: ${auditMetrics.metrics.evidence_validation?.text_verified ?? 0} · ${lang === "es" ? "relación" : "relation"}: ${auditMetrics.metrics.evidence_validation?.relevance_verified ?? 0}`],
+                [lang === "es" ? "Reproducción computacional" : "Computational reproduction", `${auditMetrics.metrics.verification_level_metrics?.computational_reproduction?.performed ?? 0} / ${auditMetrics.metrics.verification_level_metrics?.computational_reproduction?.papers_with_level ?? 0}`, lang === "es" ? "artículos con ejecución de código reportada" : "papers reporting code execution"],
+              ].map(([title, value, detail]) => (
+                <div key={title} className="rounded-lg border p-3">
+                  <div className="text-xs text-muted-foreground">{title}</div>
+                  <div className="mt-1 text-xl font-semibold">{value}</div>
+                  <div className="mt-1 text-[11px] leading-snug text-muted-foreground">{detail}</div>
+                </div>
+              ))}
+            </div>
+            {auditMetrics.metrics.citation_validation && (
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+                {Object.entries(auditMetrics.metrics.citation_validation).map(([key, metric]) => (
+                  <div key={key} className="rounded-md border p-2 text-xs">
+                    <div className="text-muted-foreground">{key.replaceAll("_", " ")}</div>
+                    <div className="font-semibold">{metric.numerator} / {metric.denominator}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {auditMetrics.metrics.quantitative_validation && (
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {Object.entries(auditMetrics.metrics.quantitative_validation).map(([key, metric]) => (
+                  <div key={key} className="rounded-md border p-2 text-xs">
+                    <div className="text-muted-foreground">{key.replaceAll("_", " ")}</div>
+                    <div className="font-semibold">{metric.numerator} / {metric.denominator}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {auditMetrics.metrics.consistency_validation && (
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-muted-foreground">
+                  {lang === "es"
+                    ? "Consistencia lógica, calibración y puerta previa a publicación"
+                    : "Logical consistency, confidence calibration & pre-publication gate"}
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  {[
+                    [
+                      lang === "es" ? "Contradicciones detectadas" : "Contradictions detected",
+                      `${auditMetrics.metrics.consistency_validation.contradictions_detected}`,
+                      lang === "es"
+                        ? `resueltas: ${auditMetrics.metrics.consistency_validation.contradictions_resolved} · pendientes: ${auditMetrics.metrics.consistency_validation.contradictions_pending}`
+                        : `resolved: ${auditMetrics.metrics.consistency_validation.contradictions_resolved} · pending: ${auditMetrics.metrics.consistency_validation.contradictions_pending}`,
+                    ],
+                    [
+                      lang === "es" ? "Consistencia del resumen" : "Summary consistency",
+                      `${auditMetrics.metrics.consistency_validation.summary_consistent.numerator} / ${auditMetrics.metrics.consistency_validation.summary_consistent.denominator}`,
+                      lang === "es" ? "dossiers sin contradicción resumen-afirmaciones" : "dossiers without summary-claim contradictions",
+                    ],
+                    [
+                      lang === "es" ? "Consistencia recomendación / confianza" : "Recommendation / confidence",
+                      `${auditMetrics.metrics.consistency_validation.recommendation_consistent.numerator}/${auditMetrics.metrics.consistency_validation.recommendation_consistent.denominator} · ${auditMetrics.metrics.consistency_validation.confidence_calibrated.numerator}/${auditMetrics.metrics.consistency_validation.confidence_calibrated.denominator}`,
+                      lang === "es" ? "justificación alineada · confianza calibrada" : "rationale aligned · confidence calibrated",
+                    ],
+                    [
+                      lang === "es" ? "Puerta previa a publicación" : "Pre-publication gate",
+                      `${auditMetrics.metrics.consistency_validation.pre_publication_passed.numerator} / ${auditMetrics.metrics.consistency_validation.pre_publication_passed.denominator}`,
+                      lang === "es"
+                        ? `errores bloqueantes: ${auditMetrics.metrics.consistency_validation.pre_publication_blocking_errors}`
+                        : `blocking errors: ${auditMetrics.metrics.consistency_validation.pre_publication_blocking_errors}`,
+                    ],
+                  ].map(([title, value, detail]) => (
+                    <div key={title} className="rounded-md border p-2 text-xs">
+                      <div className="text-muted-foreground">{title}</div>
+                      <div className="font-semibold">{value}</div>
+                      <div className="text-[11px] text-muted-foreground">{detail}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead><tr className="border-b text-left text-muted-foreground"><th className="py-2 pr-3">{lang === "es" ? "Artículo" : "Paper"}</th><th className="py-2 pr-3">{lang === "es" ? "Afirmaciones (total / no evaluables)" : "Claims (total / not assessable)"}</th><th className="py-2 pr-3">{lang === "es" ? "Citas verificadas literalmente / total" : "Literally verified citations / total"}</th></tr></thead>
+                <tbody>{Object.entries(auditMetrics.metrics.per_paper || {}).map(([paperId, paper]) => (
+                  <tr key={paperId} className="border-b last:border-0"><td className="py-2 pr-3 font-mono">{paperId}</td><td className="py-2 pr-3">{paper.claim_metrics?.total ?? 0} / {paper.claim_metrics?.cannot_be_assessed ?? 0}</td><td className="py-2 pr-3">{paper.verified_citations ?? 0} / {paper.total_citations ?? 0}</td></tr>
+                ))}</tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {loading && !activeRun ? (
         <Card className="p-8 text-center text-sm text-muted-foreground">Cargando historial de evaluaciones...</Card>
