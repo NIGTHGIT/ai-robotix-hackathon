@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   BadgeCheck,
   CheckCircle2,
+  CircleDollarSign,
   CircleHelp,
   Copy,
   Download,
@@ -18,10 +19,10 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import type { Citation, ReviewDossier } from "../types";
+import type { Citation, PerPaperStat, ReviewDossier } from "../types";
 import { confidenceKey, type TFunc } from "../i18n";
 import { ConfidenceBadge, ContingencyBadge, StatusBadge, statusKind } from "../components/Badge";
-import { safeArray } from "../lib/format";
+import { formatCost, safeArray } from "../lib/format";
 import { cn } from "@/lib/utils";
 import { shortTitle } from "./CollectionView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -39,6 +40,7 @@ interface Props {
   /** Technical failure from run metrics; overrides the dossier flag when present. */
   contingency?: boolean;
   errorCause?: string | null;
+  paperStat?: PerPaperStat | null;
 }
 
 interface PaperMeta {
@@ -104,7 +106,7 @@ function StatTile({ icon: Icon, label, value, mono }: { icon: typeof FileText; l
   );
 }
 
-export function DossierView({ paper, t, onBack, onInspect, onToast, contingency, errorCause }: Props) {
+export function DossierView({ paper, t, onBack, onInspect, onToast, contingency, errorCause, paperStat }: Props) {
   const [activeSec, setActiveSec] = useState("sec-1");
   const [focusedClaim, setFocusedClaim] = useState(0);
   const [meta, setMeta] = useState<PaperMeta | null>(null);
@@ -250,10 +252,13 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
             </div>
           </div>
 
-          <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className={cn("mt-5 grid grid-cols-2 gap-2", paperStat?.cost_usd != null ? "sm:grid-cols-5" : "sm:grid-cols-4")}>
             <StatTile icon={ListChecks} label={t("stat_claims")} value={String(checks.length)} />
             <StatTile icon={BadgeCheck} label={t("stat_citations")} value={`${verifiedCitations} / ${totalCitations}`} />
             <StatTile icon={ShieldCheck} label={t("stat_confidence")} value={t(confidenceKey(paper.confidence))} />
+            {paperStat?.cost_usd != null && (
+              <StatTile icon={CircleDollarSign} label={t("cost_label")} value={formatCost(paperStat.cost_usd)} mono />
+            )}
             <StatTile icon={FileText} label={t("stat_doi")} value={meta?.doi || "—"} mono />
           </div>
         </CardContent>

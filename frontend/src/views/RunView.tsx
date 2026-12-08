@@ -293,7 +293,22 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
                       </span>
                       <strong className="truncate text-sm">{pid}</strong>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {stat?.cost_usd != null && (
+                        <Badge variant="outline" className="font-mono text-[11px] font-normal">
+                          {formatCost(stat.cost_usd)}
+                        </Badge>
+                      )}
+                      {stat?.elapsed_seconds != null && (
+                        <Badge variant="outline" className="font-mono text-[11px] font-normal text-muted-foreground">
+                          {formatSeconds(stat.elapsed_seconds)}
+                        </Badge>
+                      )}
+                      {stat?.input_tokens != null && (
+                        <Badge variant="secondary" className="hidden font-mono text-[10px] font-normal sm:inline-flex">
+                          {formatNumber(stat.input_tokens)} / {formatNumber(stat.output_tokens)} tok
+                        </Badge>
+                      )}
                       {isContingency && <ContingencyBadge t={t} title={stat?.error_cause || undefined} />}
                       {isDone ? (
                         <Button size="sm" className="gap-1.5" onClick={() => onOpenPaper(pid)}>

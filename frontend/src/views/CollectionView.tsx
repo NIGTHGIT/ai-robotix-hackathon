@@ -389,6 +389,11 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
                             <>
                               <StatusBadge label={p.recommendation} t={t} kind="recommendation" />
                               <ConfidenceBadge value={p.confidence} t={t} />
+                              {m.per_paper?.[p.paper_id]?.cost_usd != null && (
+                                <Badge variant="outline" className="font-mono text-[10px]">
+                                  {formatCost(m.per_paper[p.paper_id]?.cost_usd)}
+                                </Badge>
+                              )}
                             </>
                           )}
                         </div>
@@ -410,6 +415,7 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
                       <TableHead className="text-[10px] tracking-wider uppercase">{t("col_paper")}</TableHead>
                       <TableHead className="text-[10px] tracking-wider uppercase">{t("col_rec")}</TableHead>
                       <TableHead className="text-[10px] tracking-wider uppercase">{t("col_conf")}</TableHead>
+                      <TableHead className="text-[10px] tracking-wider uppercase">{t("cost_label")}</TableHead>
                       <TableHead className="text-[10px] tracking-wider uppercase">{t("col_verdicts")}</TableHead>
                       <TableHead className="w-10"><span className="sr-only">{t("next")}</span></TableHead>
                     </TableRow>
@@ -440,6 +446,9 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
                           </TableCell>
                           <TableCell>
                             {isContingency ? <span className="text-xs text-muted-foreground">—</span> : <ConfidenceBadge value={p.confidence} t={t} />}
+                          </TableCell>
+                          <TableCell className="font-mono text-xs text-muted-foreground">
+                            {formatCost(m.per_paper?.[p.paper_id]?.cost_usd)}
                           </TableCell>
                           <TableCell><VerdictBar checks={checks} /></TableCell>
                           <TableCell>

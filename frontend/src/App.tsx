@@ -346,6 +346,7 @@ export function App() {
           onToast={showToast}
           contingency={activePaperStat?.status === "contingency" || activePaper.audit_status === "contingency"}
           errorCause={activePaperStat?.error_cause ?? null}
+          paperStat={activePaperStat ?? null}
         />
       );
     }
