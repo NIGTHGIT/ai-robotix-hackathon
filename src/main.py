@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from data_checker import inspect_paper_assets
 from indexer import discover_paper_dirs, index_paper_folder
 from models import ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier, RunManifest
+from precision import finalize_dossier
 from reviewer import (
     build_collection_summary,
     classify_api_error,
@@ -180,9 +181,13 @@ def _process_single_paper(
             usage["llm_calls"] = int(g_usage.get("llm_calls", 1) or 1)
             omitted_n = int(g_usage.get("omitted_chunks", 0))
             usage["omitted_chunks"] = omitted_n
+            usage["selected_chunk_ids"] = set(g_usage.get("selected_chunk_ids") or [])
             if omitted_n > 0:
                 sample = ", ".join(g_usage.get("omitted_files_sample") or [])
-                note = f"Context budget omitted {omitted_n} lower-priority chunks ({sample}) to avoid token overflow."
+                note = (
+                    f"Initial prompt context selected {len(usage['selected_chunk_ids'])} chunks and omitted "
+                    f"{omitted_n} chunks ({sample}); all {len(chunks)} chunks remained available for staged recovery."
+                )
                 if note not in dossier.reporting_gaps.missing_information:
                     dossier.reporting_gaps.missing_information.append(note)
         usage["stage_timings"]["review_s"] = round(time.perf_counter() - t_rev0, 3)  # type: ignore[index]
@@ -252,6 +257,8 @@ def _process_single_paper(
         except Exception:
             pass
 
+    init_ids = usage.get("selected_chunk_ids") if isinstance(usage.get("selected_chunk_ids"), set) else None
+    dossier = finalize_dossier(dossier, chunks, assets, initial_chunk_ids=init_ids)
     canonical_records = build_canonical_claim_registry(paper_id, dossier)
     dossier.summary = _clamp_summary_150_words(dossier.summary)
 

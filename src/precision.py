@@ -21,10 +21,12 @@ from typing import Any, Iterable
 
 from models import (
     Citation,
+    ContextCoverageStats,
     DataVerificationLevel,
     EconomicAnalysisItem,
     EvidenceRecovery,
     Finding,
+    InternalContradiction,
     MetricComparison,
     MetricSpec,
     QuantitativeCheck,
@@ -1561,8 +1563,131 @@ def classify_sample_discrepancies(dossier: ReviewDossier) -> ReviewDossier:
     return dossier
 
 
+def validate_dossier_consistency(dossier: ReviewDossier) -> ReviewDossier:
+    """Detect internal numeric/upper-bound contradictions between summary, claims, and verified quotes."""
+    contradictions: list[InternalContradiction] = []
+    summary_text = dossier.summary or ""
+    bound_matches = list(
+        re.finditer(
+            r"(?i)(?:at most|no more than|up to|como máximo|a lo sumo|<=)\s*(\d+(?:\.\d+)?)\s*%",
+            summary_text,
+        )
+    )
+    if bound_matches:
+        evidence_pcts: list[tuple[float, str, str]] = []
+        for chk in dossier.evidence_check or []:
+            for cit in chk.citations or []:
+                for m in re.finditer(r"(\d+(?:\.\d+)?)\s*%", cit.evidence_quote or ""):
+                    evidence_pcts.append((float(m.group(1)), cit.evidence_quote, cit.location or cit.source_file))
+            for m in re.finditer(r"(\d+(?:\.\d+)?)\s*%", chk.claim_text or ""):
+                evidence_pcts.append((float(m.group(1)), chk.claim_text, f"Claim #{chk.claim_number}"))
+
+        for bm in bound_matches:
+            bound_val = float(bm.group(1))
+            ctx_low = summary_text[max(0, bm.start() - 60) : min(len(summary_text), bm.end() + 40)].lower()
+            topic_kw = next((k for k in ("reclassif", "reclasif", "sensitiv", "error", "mutation") if k in ctx_low), "")
+            higher = [
+                (val, snip, loc)
+                for val, snip, loc in evidence_pcts
+                if val > bound_val + 0.05 and (not topic_kw or topic_kw[:6] in snip.lower())
+            ]
+            if higher:
+                vals_str = ", ".join(sorted({f"{v}%" for v, _, _ in higher}))
+                cid = f"IC-{len(contradictions) + 1}"
+                expl = (
+                    f"El resumen afirma un límite máximo de {bound_val}%, pero el propio dossier/evidencia "
+                    f"reporta valores superiores ({vals_str})."
+                )
+                contradictions.append(
+                    InternalContradiction(
+                        contradiction_id=cid,
+                        sections_involved=["summary", "evidence_check"],
+                        snippets=[bm.group(0), *[s[:120] for _, s, _ in higher[:3]]],
+                        locations=["Resumen", *[l for _, _, l in higher[:3]]],
+                        discrepancy_type="summary_vs_evidence_bound",
+                        severity="high",
+                        resolution_status="flagged_for_authors",
+                        explanation=expl,
+                    )
+                )
+                if expl not in dossier.reporting_gaps.documented_problems:
+                    dossier.reporting_gaps.documented_problems.append(expl)
+                if "reconciliación" not in summary_text.lower() and "discrepancia" not in summary_text.lower():
+                    dossier.summary = f"{summary_text.strip()} [Discrepancia interna: resumen indica <= {bound_val}%, pero la evidencia cita {vals_str}.]"
+
+    dossier.internal_contradictions = contradictions
+    return dossier
+
+
+def recover_from_omitted_chunks(
+    dossier: ReviewDossier,
+    all_chunks: list[Any],
+    initial_chunk_ids: set[str] | None = None,
+) -> ReviewDossier:
+    """Search ALL chunks (including those omitted from initial prompt) for unresolved claims and record coverage."""
+    total_avail = len(all_chunks)
+    init_ids = set(initial_chunk_ids) if initial_chunk_ids is not None else {c.chunk_id for c in all_chunks}
+    omitted_chunks = [c for c in all_chunks if c.chunk_id not in init_ids]
+    later_recovered = 0
+    uncovered = 0
+
+    if omitted_chunks:
+        try:
+            from perf import HybridRetriever
+
+            retriever = HybridRetriever(omitted_chunks)
+            for chk in dossier.evidence_check or []:
+                if chk.verdict == "Cannot be assessed" or not chk.citations:
+                    hits = retriever.search(chk.claim_text, top_k=2)
+                    if hits and hits[0][1] > 0.15:
+                        later_recovered += len(hits)
+                        best_c, best_score = hits[0]
+                        dossier.evidence_recovery.append(
+                            EvidenceRecovery(
+                                claim_id=chk.claim_id or f"C{chk.claim_number}",
+                                claim_text=chk.claim_text,
+                                outcome="insufficient_evidence",
+                                searched_scope=sorted({c.source_file for c, _ in hits}),
+                                rationale=(
+                                    f"Búsqueda posterior en fragmentos omitidos recuperó candidato en "
+                                    f"{best_c.source_file} (score={best_score}); requiere validación literal."
+                                ),
+                            )
+                        )
+                    else:
+                        uncovered += 1
+        except Exception:
+            uncovered = sum(1 for c in (dossier.evidence_check or []) if c.verdict == "Cannot be assessed")
+    else:
+        uncovered = sum(1 for c in (dossier.evidence_check or []) if c.verdict == "Cannot be assessed")
+
+    dossier.context_coverage = ContextCoverageStats(
+        total_available_chunks=total_avail,
+        initial_context_chunks=len(init_ids),
+        omitted_from_initial_context=len(omitted_chunks),
+        later_recovered_chunks=later_recovered,
+        uncovered_claims=uncovered,
+    )
+    return dossier
+
+
+def _question_topic_bucket(text: str) -> str:
+    low = _norm(text)
+    if any(k in low for k in ("denominator", "denominador", "2377", "2434", "sample size", "tamaño de muestra")):
+        return "denominators"
+    if any(k in low for k in ("population", "cohort", "cohorte", "symptomatic", "sintomát", "inclusion", "exclusion")):
+        return "population"
+    if any(k in low for k in ("code", "código", "script", "reproduc", "github", "software", "r ")):
+        return "reproduction"
+    if any(k in low for k in ("c-statistic", "p-value", "p=", "reclassif", "reclasif", "confidence interval", "statistic")):
+        return "statistical"
+    if any(k in low for k in ("generaliz", "external", "validat", "asymptomatic")):
+        return "generalization"
+    return "other"
+
+
 def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> ReviewDossier:
-    """Derive assisted editorial recommendation from real findings and deduplicate neutral author questions."""
+    """Derive assisted editorial recommendation from severity/impact and deduplicate questions by topic."""
     if dossier.audit_status == "contingency":
         dossier.is_assisted_recommendation = True
         dossier.recommendation_basis = [
@@ -1575,6 +1700,12 @@ def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> Rev
     verified = [c for c in checks if c.verdict == "Verified" or c.scientific_status == "SUPPORTED"]
     not_assessed = [c for c in checks if c.verdict == "Cannot be assessed"]
     confirmed_errors = [f for f in (dossier.findings or []) if f.finding_type in ("confirmed_error", "confirmed_contradiction")]
+    high_findings = [f for f in (dossier.findings or []) if f.severity == "high"]
+    high_scientific = [
+        f for f in high_findings
+        if f.finding_type in ("confirmed_error", "confirmed_contradiction", "apparent_discrepancy")
+    ]
+    high_internal = [ic for ic in (dossier.internal_contradictions or []) if ic.severity == "high"]
     qcs = dossier.data_and_code_check.quantitative_checks or []
     qc_discrepancies = [q for q in qcs if q.status == "discrepancy"]
     qc_verified = [q for q in qcs if q.status == "verified"]
@@ -1582,20 +1713,26 @@ def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> Rev
     basis: list[str] = []
     if len(contradicted) >= 2 or len(confirmed_errors) >= 2:
         dossier.recommendation = "Reject"
-        basis.append(f"{len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} error(es)/contradicción(es) confirmada(s).")
-    elif contradicted or confirmed_errors or qc_discrepancies or (checks and len(verified) == 0):
+        basis.append(f"{len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} error(es)/contradicción(es) confirmada(s) que invalidan las conclusiones.")
+    elif contradicted or confirmed_errors or qc_discrepancies or high_internal or len(high_scientific) >= 2 or len(high_findings) >= 3 or (checks and len(verified) == 0):
         dossier.recommendation = "Major revision"
         if contradicted or confirmed_errors:
-            basis.append(f"Se detectaron {len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} problema(s) confirmado(s).")
+            basis.append(f"Se detectaron {len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} problema(s) confirmado(s) con impacto en los resultados.")
+        if high_internal:
+            basis.append(f"{len(high_internal)} contradicción(es) interna(s) de severidad alta entre resumen y evidencia.")
         if qc_discrepancies:
             basis.append(f"{len(qc_discrepancies)} discrepancia(s) cuantitativa(s) en datos.")
+        if len(high_findings) >= 3:
+            basis.append(f"{len(high_findings)} hallazgos críticos (severidad alta) que requieren corrección antes de publicar.")
         if checks and len(verified) == 0:
             basis.append("Ninguna afirmación principal cuenta con respaldo verificable suficiente.")
-    elif not not_assessed and verified and qc_verified and not dossier.reporting_gaps.documented_problems:
+    elif not not_assessed and verified and qc_verified and not dossier.reporting_gaps.documented_problems and not high_findings:
         dossier.recommendation = "Accept"
         basis.append(f"Todas las afirmaciones ({len(verified)}/{len(checks)}) y {len(qc_verified)} chequeos cuantitativos fueron verificados sin problemas documentados.")
     else:
         dossier.recommendation = "Minor revision"
+        if high_findings and not high_scientific:
+            basis.append(f"{len(high_findings)} observación(es) de presentación/documentación sin invalidar los resultados numéricos verificados.")
         if not_assessed:
             basis.append(f"{len(not_assessed)}/{len(checks)} afirmación(es) permanecen no evaluables o con respaldo parcial.")
         if dossier.reporting_gaps.documented_problems:
@@ -1611,25 +1748,33 @@ def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> Rev
             f"[Recomendación asistida basada en: {'; '.join(basis)}]"
         ).strip()
 
-    # Deduplicate author questions and drop questions already answered by verified claims
+    # Topic-aware semantic deduplication of author questions
     verified_quotes_text = " ".join(
         cit.evidence_quote.lower()
         for c in verified
         for cit in (c.citations or [])
     )
     cleaned_qs: list[str] = []
-    seen_q_norms: list[set[str]] = []
+    seen_by_bucket: dict[str, list[tuple[set[str], set[str]]]] = {}
     for q in dossier.questions_for_authors or []:
         q_clean = _WS_RE.sub(" ", str(q)).strip()
         if not q_clean:
             continue
+        bucket = _question_topic_bucket(q_clean)
         q_toks = _tokens(q_clean)
-        if any(len(q_toks & prev) / max(len(q_toks | prev), 1) >= 0.72 for prev in seen_q_norms if q_toks and prev):
+        q_nums = set(re.findall(r"\d+(?:\.\d+)?", q_clean))
+        prev_list = seen_by_bucket.setdefault(bucket, [])
+        thresh = 0.35 if bucket != "other" else 0.70
+        if any(
+            (len(q_toks & prev_t) / max(len(q_toks | prev_t), 1) >= thresh)
+            or (bucket != "other" and q_nums and prev_n and q_nums == prev_n)
+            for prev_t, prev_n in prev_list
+            if q_toks and prev_t
+        ):
             continue
-        # Skip trivial missing-info question if verified quote already directly contains the exact answer
         if len(q_toks) >= 4 and verified_quotes_text and sum(1 for t in q_toks if t in verified_quotes_text) / len(q_toks) >= 0.85:
             continue
-        seen_q_norms.append(q_toks)
+        prev_list.append((q_toks, q_nums))
         cleaned_qs.append(q_clean)
     dossier.questions_for_authors = cleaned_qs
     return dossier
@@ -1639,6 +1784,7 @@ def finalize_dossier(
     dossier: ReviewDossier,
     chunks: Iterable[Any],
     assets: dict[str, object],
+    initial_chunk_ids: set[str] | None = None,
 ) -> ReviewDossier:
     """Run all precision post-processing in the correct order before export."""
     from stability import compute_dossier_indicators, deduplicate_semantic_claims
@@ -1655,6 +1801,8 @@ def finalize_dossier(
     normalize_reporting_gaps(dossier)
     _recovery_fallback(dossier, chunk_list)
     deduplicate_semantic_claims(dossier)
+    validate_dossier_consistency(dossier)
+    recover_from_omitted_chunks(dossier, chunk_list, initial_chunk_ids=initial_chunk_ids)
     classify_findings(dossier)
     build_verification_register(dossier, assets)
     build_three_level_verification(dossier, assets)

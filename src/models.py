@@ -482,6 +482,29 @@ class ClaimChangeLog(BaseModel):
     removed_claims: list[str] = Field(default_factory=list)
 
 
+class InternalContradiction(BaseModel):
+    """Internal dossier contradiction detected between summary, claims, evidence, or tables."""
+
+    contradiction_id: str
+    sections_involved: list[str] = Field(default_factory=list)
+    snippets: list[str] = Field(default_factory=list)
+    locations: list[str] = Field(default_factory=list)
+    discrepancy_type: str = "numeric_contradiction"
+    severity: Literal["high", "medium", "low"] = "high"
+    resolution_status: Literal["unresolved", "reconciled", "flagged_for_authors"] = "unresolved"
+    explanation: str = ""
+
+
+class ContextCoverageStats(BaseModel):
+    """Tracks full-document vs initial-context chunk coverage and staged recovery."""
+
+    total_available_chunks: int = 0
+    initial_context_chunks: int = 0
+    omitted_from_initial_context: int = 0
+    later_recovered_chunks: int = 0
+    uncovered_claims: int = 0
+
+
 class RunManifest(BaseModel):
     """Execution provenance manifest distinguishing fresh runs vs exact replays."""
 
@@ -1023,6 +1046,8 @@ class ReviewDossier(BaseModel):
     claim_changelog: ClaimChangeLog | None = None
     recommendation_basis: list[str] = Field(default_factory=list)
     is_assisted_recommendation: bool = True
+    internal_contradictions: list[InternalContradiction] = Field(default_factory=list)
+    context_coverage: ContextCoverageStats | None = None
 
     @field_validator("recommendation", mode="before")
     @classmethod

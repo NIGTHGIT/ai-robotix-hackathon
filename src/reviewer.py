@@ -178,6 +178,7 @@ def _select_context_chunks(
     meta = {
         "total_chunks": len(chunks),
         "selected_chunks": len(selected),
+        "selected_chunk_ids": sorted(seen),
         "omitted_chunks": max(0, len(chunks) - len(selected)),
         "omitted_files_sample": omitted_files[:5],
     }
