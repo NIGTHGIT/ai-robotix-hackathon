@@ -1619,43 +1619,146 @@ def validate_dossier_consistency(dossier: ReviewDossier) -> ReviewDossier:
     return dossier
 
 
+def _extract_verbatim_candidate(claim_text: str, chunk: Any) -> str | None:
+    """Extract the highest-overlap verbatim sentence or CSV row from a chunk without altering characters."""
+    c_nums = set(re.findall(r"\d+(?:\.\d+)?", claim_text or ""))
+    c_toks = _tokens(claim_text)
+    # If claim names a specific Table/Figure (e.g. Table S9), require it in the chunk
+    ref_match = re.search(r"(?i)\b(table\s+[a-z0-9]+|figure\s+[a-z0-9]+)\b", claim_text or "")
+    if ref_match:
+        ref_key = _norm(ref_match.group(1)).replace(" ", "")
+        chunk_hay = _norm(f"{chunk.source_file} {chunk.text}").replace(" ", "").replace("_", "")
+        if ref_key not in chunk_hay:
+            return None
+    if chunk.source_type in {"csv", "code", "r_doc"}:
+        candidates = [ln.strip() for ln in chunk.text.splitlines() if ln.strip()]
+    else:
+        candidates = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", chunk.text) if len(s.strip()) >= 15]
+    best_line = None
+    best_score = 0.0
+    best_overlap = 0.0
+    for cand in candidates:
+        cand_toks = _tokens(cand)
+        if not cand_toks or not c_toks:
+            continue
+        overlap = len(c_toks & cand_toks) / max(len(c_toks), 1)
+        cand_nums = set(re.findall(r"\d+(?:\.\d+)?", cand))
+        num_bonus = 0.30 if (c_nums and (c_nums & cand_nums)) else 0.0
+        sc = overlap + num_bonus
+        if sc > best_score:
+            best_score = sc
+            best_overlap = overlap
+            best_line = cand
+    if best_line and best_overlap >= 0.45 and best_score >= 0.50:
+        return best_line
+    return None
+
+
 def recover_from_omitted_chunks(
     dossier: ReviewDossier,
     all_chunks: list[Any],
     initial_chunk_ids: set[str] | None = None,
 ) -> ReviewDossier:
-    """Search ALL chunks (including those omitted from initial prompt) for unresolved claims and record coverage."""
+    """Adaptive staged recovery across ALL chunks (PDF pages, tables, figures, CSV, Excel) with strict grounding."""
+    from verifier import (
+        detect_overclaiming,
+        detect_statistical_misinterpretation,
+        verify_quote_in_chunk,
+        verify_quote_relevance,
+    )
+    from models import EvidenceCandidate
+
     total_avail = len(all_chunks)
     init_ids = set(initial_chunk_ids) if initial_chunk_ids is not None else {c.chunk_id for c in all_chunks}
     omitted_chunks = [c for c in all_chunks if c.chunk_id not in init_ids]
     later_recovered = 0
     uncovered = 0
 
-    if omitted_chunks:
+    if all_chunks:
         try:
             from perf import HybridRetriever
 
-            retriever = HybridRetriever(omitted_chunks)
+            retriever = HybridRetriever(all_chunks)
             for chk in dossier.evidence_check or []:
-                if chk.verdict == "Cannot be assessed" or not chk.citations:
-                    hits = retriever.search(chk.claim_text, top_k=2)
-                    if hits and hits[0][1] > 0.15:
-                        later_recovered += len(hits)
-                        best_c, best_score = hits[0]
-                        dossier.evidence_recovery.append(
-                            EvidenceRecovery(
-                                claim_id=chk.claim_id or f"C{chk.claim_number}",
-                                claim_text=chk.claim_text,
-                                outcome="insufficient_evidence",
-                                searched_scope=sorted({c.source_file for c, _ in hits}),
-                                rationale=(
-                                    f"Búsqueda posterior en fragmentos omitidos recuperó candidato en "
-                                    f"{best_c.source_file} (score={best_score}); requiere validación literal."
-                                ),
+                if (chk.verdict == "Cannot be assessed" or not chk.citations) and not chk.non_significant_guard_triggered:
+                    chk.recovery_attempts = min(2, chk.recovery_attempts + 1)
+                    # Stage 1: broad hybrid search across all chunks (tables, CSV, PDF)
+                    hits = retriever.search(chk.claim_text, top_k=4)
+                    if not hits:
+                        hits = retriever.search(chk.claim_text, table_only=True, top_k=3)
+                    promoted = False
+                    for best_c, best_score in hits:
+                        if best_score < 0.15:
+                            continue
+                        quote = _extract_verbatim_candidate(chk.claim_text, best_c)
+                        if not quote:
+                            continue
+                        if not verify_quote_in_chunk(quote, best_c):
+                            continue
+                        if verify_quote_relevance(chk.claim_text, quote) != "located_relevant":
+                            continue
+                        if detect_overclaiming(chk.claim_text, quote) is not None:
+                            continue
+                        stat_hit = detect_statistical_misinterpretation(chk.claim_text, quote)
+                        if stat_hit is not None:
+                            chk.candidate_evidences.append(
+                                EvidenceCandidate(
+                                    chunk_id=best_c.chunk_id, source_file=best_c.source_file,
+                                    location=f"p{best_c.page or 1}", quote=quote, retrieval_score=best_score,
+                                    state="REJECTED", location_verified=True, text_verified=True,
+                                    relevance_verified=True, supports_claim=False, rejection_reason=stat_hit[1],
+                                )
+                            )
+                            continue
+                        # Passed all deterministic grounding checks!
+                        loc = f"PDF p. {best_c.page}, {best_c.section}" if best_c.page else f"{best_c.source_file}:L{best_c.line_start or 1}"
+                        cit = Citation(
+                            chunk_id=best_c.chunk_id,
+                            source_file=best_c.source_file,
+                            location=loc,
+                            evidence_quote=quote,
+                            pdf_page=best_c.page,
+                            printed_page=best_c.printed_page,
+                            line_start=best_c.line_start,
+                            line_end=best_c.line_end,
+                            verified=True,
+                            evidence_state="SUPPORTS_CLAIM",
+                            support_relation="direct_support",
+                            retrieval_score=best_score,
+                        )
+                        chk.citations.append(cit)
+                        chk.candidate_evidences.append(
+                            EvidenceCandidate(
+                                chunk_id=best_c.chunk_id, source_file=best_c.source_file,
+                                location=loc, quote=quote, retrieval_score=best_score,
+                                state="SUPPORTS_CLAIM", location_verified=True, text_verified=True,
+                                relevance_verified=True, supports_claim=True,
                             )
                         )
-                    else:
+                        chk.verdict = "Verified"
+                        chk.scientific_status = "SUPPORTED"
+                        chk.citation_verification_status = "verified"
+                        chk.recovery_status = "evidence_found"
+                        chk.rationale = f"{chk.rationale} [Recuperación adaptativa verificada en {loc}.]"
+                        later_recovered += 1
+                        promoted = True
+                        break
+                    if not promoted:
                         uncovered += 1
+                        if hits and hits[0][1] > 0.15:
+                            best_c, best_score = hits[0]
+                            dossier.evidence_recovery.append(
+                                EvidenceRecovery(
+                                    claim_id=chk.claim_id or f"C{chk.claim_number}",
+                                    claim_text=chk.claim_text,
+                                    outcome="insufficient_evidence",
+                                    searched_scope=sorted({c.source_file for c, _ in hits}),
+                                    rationale=(
+                                        f"Búsqueda adaptativa revisó {len(hits)} candidatos (mejor={best_c.source_file}, "
+                                        f"score={best_score}), pero ninguno superó el grounding estricto."
+                                    ),
+                                )
+                            )
         except Exception:
             uncovered = sum(1 for c in (dossier.evidence_check or []) if c.verdict == "Cannot be assessed")
     else:
@@ -1673,13 +1776,17 @@ def recover_from_omitted_chunks(
 
 def _question_topic_bucket(text: str) -> str:
     low = _norm(text)
+    if any(k in low for k in ("reclassif", "reclasif")):
+        return "reclassification"
     if any(k in low for k in ("denominator", "denominador", "2377", "2434", "sample size", "tamaño de muestra")):
         return "denominators"
+    if any(k in low for k in ("supplement", "suplement", "appendix", "anexo")):
+        return "supplement"
     if any(k in low for k in ("population", "cohort", "cohorte", "symptomatic", "sintomát", "inclusion", "exclusion")):
         return "population"
-    if any(k in low for k in ("code", "código", "script", "reproduc", "github", "software", "r ")):
+    if any(k in low for k in ("code", "código", "script", "reproduc", "github", "software")):
         return "reproduction"
-    if any(k in low for k in ("c-statistic", "p-value", "p=", "reclassif", "reclasif", "confidence interval", "statistic")):
+    if any(k in low for k in ("c-statistic", "p-value", "p=", "confidence interval", "statistic")):
         return "statistical"
     if any(k in low for k in ("generaliz", "external", "validat", "asymptomatic")):
         return "generalization"
@@ -1714,7 +1821,7 @@ def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> Rev
     if len(contradicted) >= 2 or len(confirmed_errors) >= 2:
         dossier.recommendation = "Reject"
         basis.append(f"{len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} error(es)/contradicción(es) confirmada(s) que invalidan las conclusiones.")
-    elif contradicted or confirmed_errors or qc_discrepancies or high_internal or len(high_scientific) >= 2 or len(high_findings) >= 3 or (checks and len(verified) == 0):
+    elif contradicted or confirmed_errors or qc_discrepancies or high_internal or len(high_scientific) >= 2 or (checks and len(verified) == 0):
         dossier.recommendation = "Major revision"
         if contradicted or confirmed_errors:
             basis.append(f"Se detectaron {len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} problema(s) confirmado(s) con impacto en los resultados.")
@@ -1722,8 +1829,8 @@ def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> Rev
             basis.append(f"{len(high_internal)} contradicción(es) interna(s) de severidad alta entre resumen y evidencia.")
         if qc_discrepancies:
             basis.append(f"{len(qc_discrepancies)} discrepancia(s) cuantitativa(s) en datos.")
-        if len(high_findings) >= 3:
-            basis.append(f"{len(high_findings)} hallazgos críticos (severidad alta) que requieren corrección antes de publicar.")
+        if len(high_scientific) >= 2:
+            basis.append(f"{len(high_scientific)} hallazgos científicos de alto impacto que comprometen las conclusiones.")
         if checks and len(verified) == 0:
             basis.append("Ninguna afirmación principal cuenta con respaldo verificable suficiente.")
     elif not not_assessed and verified and qc_verified and not dossier.reporting_gaps.documented_problems and not high_findings:
@@ -1765,9 +1872,11 @@ def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> Rev
         q_nums = set(re.findall(r"\d+(?:\.\d+)?", q_clean))
         prev_list = seen_by_bucket.setdefault(bucket, [])
         thresh = 0.35 if bucket != "other" else 0.70
+        narrow_bucket = bucket in {"reclassification", "supplement", "reproduction"}
         if any(
             (len(q_toks & prev_t) / max(len(q_toks | prev_t), 1) >= thresh)
             or (bucket != "other" and q_nums and prev_n and q_nums == prev_n)
+            or (narrow_bucket and not (q_nums and prev_n and q_nums != prev_n))
             for prev_t, prev_n in prev_list
             if q_toks and prev_t
         ):

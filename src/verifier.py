@@ -6,7 +6,7 @@ import hashlib
 import re
 from typing import Literal
 
-from models import ClaimCheck, EvidenceChunk, ReviewDossier
+from models import ClaimCheck, EvidenceCandidate, EvidenceChunk, ReviewDossier
 
 WHITESPACE_RE = re.compile(r"\s+")
 
@@ -140,7 +140,7 @@ def verify_dossier_grounding(
     total_citations = 0
     verified_citations = 0
 
-    def _verify_cit_list(cits: list, claim_text: str = "", claim_id: str = "") -> list:
+    def _verify_cit_list(cits: list, claim_text: str = "", claim_id: str = "", cand_out: list[EvidenceCandidate] | None = None) -> list:
         nonlocal total_citations, verified_citations
         valid = []
         for cit in cits:
@@ -177,7 +177,9 @@ def verify_dossier_grounding(
                 cit.evidence_type = "unknown"
                 cit.extraction_method = "unlocated"
 
-            if chunk is not None and verify_quote_in_chunk(cit.evidence_quote, chunk):
+            loc_ok = chunk is not None
+            txt_ok = bool(chunk is not None and verify_quote_in_chunk(cit.evidence_quote, chunk))
+            if txt_ok and chunk is not None:
                 rel_status = verify_quote_relevance(claim_text, cit.evidence_quote)
                 cit.validation_result = rel_status
                 c_toks = _content_tokens(claim_text)
@@ -187,11 +189,27 @@ def verify_dossier_grounding(
                     cit.verified = False
                     cit.claim_relation = "irrelevant"
                     cit.support_relation = "contextual"
+                    cit.evidence_state = "REJECTED"
+                    if cand_out is not None:
+                        cand_out.append(EvidenceCandidate(
+                            evidence_id=cit.evidence_id, chunk_id=cit.chunk_id, source_file=chunk.source_file,
+                            location=cit.location, quote=cit.evidence_quote, retrieval_score=cit.retrieval_score or 0.0,
+                            state="REJECTED", location_verified=True, text_verified=True, relevance_verified=False,
+                            supports_claim=False, rejection_reason="Cita literal localizada pero irrelevante para la afirmación.",
+                        ))
                     continue
                 if rel_status == "incomplete_quote":
                     cit.verified = False
                     cit.claim_relation = "insufficient"
                     cit.support_relation = "insufficient"
+                    cit.evidence_state = "REJECTED"
+                    if cand_out is not None:
+                        cand_out.append(EvidenceCandidate(
+                            evidence_id=cit.evidence_id, chunk_id=cit.chunk_id, source_file=chunk.source_file,
+                            location=cit.location, quote=cit.evidence_quote, retrieval_score=cit.retrieval_score or 0.0,
+                            state="REJECTED", location_verified=True, text_verified=True, relevance_verified=False,
+                            supports_claim=False, rejection_reason="Fragmento de cita incompleto o demasiado corto.",
+                        ))
                     continue
                 overclaim_reason = detect_overclaiming(claim_text, cit.evidence_quote)
                 if overclaim_reason:
@@ -200,11 +218,20 @@ def verify_dossier_grounding(
                     cit.support_relation = "insufficient"
                     cit.validation_result = "insufficient_evidence"
                     cit.why_relevant = overclaim_reason
+                    cit.evidence_state = "REJECTED"
+                    if cand_out is not None:
+                        cand_out.append(EvidenceCandidate(
+                            evidence_id=cit.evidence_id, chunk_id=cit.chunk_id, source_file=chunk.source_file,
+                            location=cit.location, quote=cit.evidence_quote, retrieval_score=cit.retrieval_score or 0.0,
+                            state="REJECTED", location_verified=True, text_verified=True, relevance_verified=True,
+                            supports_claim=False, rejection_reason=overclaim_reason,
+                        ))
                     continue
 
                 cit.verified = True
                 cit.claim_relation = "supports"
                 cit.support_relation = "direct_support"
+                cit.evidence_state = "SUPPORTS_CLAIM"
                 cit.source_file = chunk.source_file
                 cit.pdf_page = chunk.page
                 cit.printed_page = chunk.printed_page
@@ -241,6 +268,13 @@ def verify_dossier_grounding(
                 elif chunk.page is not None:
                     printed = f", printed p. {chunk.printed_page}" if chunk.printed_page else ""
                     cit.location = f"PDF p. {chunk.page}{printed}, {chunk.section}"
+                if cand_out is not None:
+                    cand_out.append(EvidenceCandidate(
+                        evidence_id=cit.evidence_id, chunk_id=cit.chunk_id, source_file=cit.source_file,
+                        location=cit.location, quote=cit.evidence_quote, retrieval_score=cit.retrieval_score or 1.0,
+                        state="SUPPORTS_CLAIM", location_verified=True, text_verified=True, relevance_verified=True,
+                        supports_claim=True, rejection_reason="",
+                    ))
                 verified_citations += 1
                 valid.append(cit)
             else:
@@ -248,6 +282,16 @@ def verify_dossier_grounding(
                 cit.claim_relation = "unlocated"
                 cit.support_relation = "not_found"
                 cit.validation_result = "missing_citation"
+                cit.evidence_state = "REJECTED"
+                if cand_out is not None:
+                    cand_out.append(EvidenceCandidate(
+                        evidence_id=cit.evidence_id, chunk_id=cit.chunk_id,
+                        source_file=chunk.source_file if chunk is not None else cit.source_file,
+                        location=cit.location, quote=cit.evidence_quote, retrieval_score=0.0,
+                        state="REJECTED", location_verified=loc_ok, text_verified=False, relevance_verified=False,
+                        supports_claim=False,
+                        rejection_reason="chunk_id no encontrado en índice." if not loc_ok else "El fragmento citado no coincide literalmente con el chunk.",
+                    ))
         return valid
 
     updated_checks: list[ClaimCheck] = []
@@ -255,9 +299,17 @@ def verify_dossier_grounding(
         cid = check.claim_id or f"C{check.claim_number}"
         check.statistical_domain = classify_statistical_domain(check.claim_text)
         raw_cit_count = len(check.citations) + sum(len(s.citations) for s in check.subclaims)
-        valid_cits = _verify_cit_list(check.citations, check.claim_text, cid)
+        cands: list[EvidenceCandidate] = []
+        valid_cits = _verify_cit_list(check.citations, check.claim_text, cid, cand_out=cands)
         for sub in check.subclaims:
-            sub_valid = _verify_cit_list(sub.citations, sub.text, sub.subclaim_id)
+            sub_valid = _verify_cit_list(sub.citations, sub.text, sub.subclaim_id, cand_out=cands)
+            for vc in sub_valid:
+                sub_hit = detect_statistical_misinterpretation(sub.text, vc.evidence_quote)
+                if sub_hit:
+                    sg_status, sg_reason = sub_hit
+                    sub.rationale = f"{sub.rationale} [{sg_reason}]"
+                    sub.verdict = "Contradicted" if sg_status == "CONTRADICTED" else "Cannot be assessed"
+                    break
             if not sub_valid and sub.verdict != "Cannot be assessed":
                 sub.verdict = "Cannot be assessed"
                 sub.rationale = f"{sub.rationale} [Downgraded: no verified citation passed grounding check.]"
@@ -265,6 +317,7 @@ def verify_dossier_grounding(
             for vc in sub_valid:
                 if vc.chunk_id not in {c.chunk_id for c in valid_cits}:
                     valid_cits.append(vc)
+        check.candidate_evidences = cands
 
         stat_guard_hit: tuple[str, str] | None = None
         for vc in valid_cits:

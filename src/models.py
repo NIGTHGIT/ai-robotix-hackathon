@@ -404,6 +404,41 @@ class Citation(BaseModel):
     retrieval_score: float | None = None
     claim_id: str = ""
     support_relation: SupportRelationType = "not_found"
+    evidence_state: Literal[
+        "RETRIEVED",
+        "LOCATION_VERIFIED",
+        "TEXT_VERIFIED",
+        "RELEVANCE_VERIFIED",
+        "SUPPORTS_CLAIM",
+        "REJECTED",
+    ] = "RETRIEVED"
+
+
+EvidenceStateType = Literal[
+    "RETRIEVED",
+    "LOCATION_VERIFIED",
+    "TEXT_VERIFIED",
+    "RELEVANCE_VERIFIED",
+    "SUPPORTS_CLAIM",
+    "REJECTED",
+]
+
+
+class EvidenceCandidate(BaseModel):
+    """Independent 6-stage state record for every retrieved/evaluated evidence candidate."""
+
+    evidence_id: str = ""
+    chunk_id: str
+    source_file: str = ""
+    location: str = ""
+    quote: str = ""
+    retrieval_score: float = 0.0
+    state: EvidenceStateType = "RETRIEVED"
+    location_verified: bool = False
+    text_verified: bool = False
+    relevance_verified: bool = False
+    supports_claim: bool = False
+    rejection_reason: str = ""
 
 
 class CanonicalClaimRecord(BaseModel):
@@ -886,8 +921,10 @@ class ClaimCheck(BaseModel):
     rationale: str
     subclaims: list[SubClaimCheck] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
+    candidate_evidences: list[EvidenceCandidate] = Field(default_factory=list)
     recovery_status: RecoveryStatus = "not_needed"
     recovery_note: str | None = None
+    recovery_attempts: int = 0
 
     @field_validator("verdict", mode="before")
     @classmethod
