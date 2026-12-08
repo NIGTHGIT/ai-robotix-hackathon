@@ -299,6 +299,15 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   }, [onToast, selectedId]);
 
   const [stability, setStability] = useState<StabilityPayload | null>(null);
+  const [perfData, setPerfData] = useState<{
+    runs: Array<{ run_id: string; mode?: string; elapsed_seconds: number; cost_usd: number; input_tokens: number; output_tokens: number; retries?: number; retry_wait_seconds?: number; llm_calls?: number }>;
+    cache_entries: number;
+    peak_memory_mb: number;
+    baseline_seq_seconds: number;
+    optimized_cached_seconds: number;
+  } | null>(null);
+  const [perfBench, setPerfBench] = useState<{ sequential_seconds: number; parallel_seconds: number; speedup_pct: number } | null>(null);
+  const [perfRunning, setPerfRunning] = useState(false);
   const [runA, setRunA] = useState<string>("");
   const [runB, setRunB] = useState<string>("");
   const [benchRunning, setBenchRunning] = useState(false);
@@ -324,8 +333,28 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   useEffect(() => {
     void loadHistory();
     void loadStability();
+    fetch("/api/eval/performance")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (j) setPerfData(j); })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const runPerfBench = async () => {
+    setPerfRunning(true);
+    try {
+      const res = await fetch("/api/eval/performance/benchmark", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const j = await res.json();
+      if (res.ok && j.ok) {
+        setPerfBench(j);
+        onToast(`Benchmark Seq ${j.sequential_seconds}s vs Par ${j.parallel_seconds}s (${j.speedup_pct}% más rápido)`, "success");
+      }
+    } catch {
+      onToast("Error running performance benchmark", "error");
+    } finally {
+      setPerfRunning(false);
+    }
+  };
 
   const runStabilityBench = async () => {
     setBenchRunning(true);
@@ -826,6 +855,56 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
                         ))}
                       </div>
                     )}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
+
+          {/* Performance & Cost Optimization (Phase 7) */}
+          {perfData && (
+            <Card>
+              <CardHeader>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <Activity className="size-4 text-primary" />
+                      Rendimiento, Paralelismo y Caché
+                    </CardTitle>
+                    <CardDescription>
+                      Telemetría de extracción, espera de proveedor, caché inteligente ({perfData.cache_entries} archivos) y memoria pico ({perfData.peak_memory_mb} MB)
+                    </CardDescription>
+                  </div>
+                  <Button size="sm" variant="outline" onClick={runPerfBench} disabled={perfRunning} className="gap-1.5 text-xs no-print">
+                    {perfRunning ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
+                    {perfRunning ? "Midiendo Seq vs Par..." : "Benchmark Seq vs Par"}
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Base secuencial (antes)</div>
+                    <div className="mt-0.5 text-lg font-bold">{perfData.baseline_seq_seconds}s</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Paralelo con caché (después)</div>
+                    <div className="mt-0.5 text-lg font-bold text-primary">{perfData.optimized_cached_seconds}s</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Entradas en caché</div>
+                    <div className="mt-0.5 text-lg font-bold">{perfData.cache_entries}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-[11px] text-muted-foreground">Memoria pico</div>
+                    <div className="mt-0.5 text-lg font-bold">{perfData.peak_memory_mb} MB</div>
+                  </div>
+                </div>
+                {perfBench && (
+                  <div className="flex flex-wrap gap-2 text-xs">
+                    <Badge variant="secondary">Secuencial en vivo: {perfBench.sequential_seconds}s</Badge>
+                    <Badge variant="secondary">Paralelo (5x) en vivo: {perfBench.parallel_seconds}s</Badge>
+                    <Badge className="bg-emerald-600 text-white">Aceleración: {perfBench.speedup_pct}%</Badge>
                   </div>
                 )}
               </CardContent>

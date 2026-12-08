@@ -508,8 +508,8 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                 wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
                 sheets = wb.sheetnames
                 report["excel_checks"].append(f"{rel}: {len(sheets)} sheets {sheets}")
-                is_huge = path.stat().st_size >= 10 * 1024 * 1024
-                row_cap = 200 if is_huge else 3000
+                is_huge = path.stat().st_size >= 5 * 1024 * 1024
+                row_cap = 150 if is_huge else 400
                 for s_name in sheets[:20]:
                     ws = wb[s_name]
                     non_empty = 0
@@ -517,7 +517,7 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                     data_rows: list[list[str]] = []
                     first_col_vals: set[str] = set()
                     yes_counts: dict[str, int] = {}
-                    for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
+                    for r_idx, row in enumerate(ws.iter_rows(max_row=row_cap, values_only=True)):
                         if r_idx >= row_cap:
                             break
                         vals = [str(c).strip() if c is not None else "" for c in row[:20]]

@@ -138,6 +138,8 @@ def _process_single_paper(
         "is_contingency": False,
         "repaired_on_retry": False,
         "omitted_chunks": 0,
+        "llm_calls": 0,
+        "stage_timings": {"extract_and_assets_s": 0.0, "review_s": 0.0, "verify_s": 0.0},
     }
     assets: dict[str, list[str]] = {
         "corrections_found": [],
@@ -151,12 +153,15 @@ def _process_single_paper(
     try:
         from concurrent.futures import ThreadPoolExecutor
 
+        t_ext0 = time.perf_counter()
         with ThreadPoolExecutor(max_workers=2) as io_pool:
             f_chunks = io_pool.submit(index_paper_folder, paper_dir)
             f_assets = io_pool.submit(inspect_paper_assets, paper_dir)
             chunks = f_chunks.result()
             assets = f_assets.result()
+        usage["stage_timings"]["extract_and_assets_s"] = round(time.perf_counter() - t_ext0, 3)  # type: ignore[index]
         chunks_by_id = {c.chunk_id: c for c in chunks}
+        t_rev0 = time.perf_counter()
         if not any(c.source_type == "pdf" for c in chunks):
             usage["error_cause"] = "missing_primary_pdf"
             dossier = review_paper_dry_run(paper_id, chunks, assets)
@@ -172,6 +177,7 @@ def _process_single_paper(
             usage["retries"] = int(g_usage.get("retries", 0))
             usage["retry_wait_seconds"] = float(g_usage.get("retry_wait_seconds", 0.0))
             usage["rate_limit_429_count"] = int(g_usage.get("rate_limit_429_count", 0))
+            usage["llm_calls"] = int(g_usage.get("llm_calls", 1) or 1)
             omitted_n = int(g_usage.get("omitted_chunks", 0))
             usage["omitted_chunks"] = omitted_n
             if omitted_n > 0:
@@ -179,6 +185,7 @@ def _process_single_paper(
                 note = f"Context budget omitted {omitted_n} lower-priority chunks ({sample}) to avoid token overflow."
                 if note not in dossier.reporting_gaps.missing_information:
                     dossier.reporting_gaps.missing_information.append(note)
+        usage["stage_timings"]["review_s"] = round(time.perf_counter() - t_rev0, 3)  # type: ignore[index]
     except Exception as exc:
         chunks_by_id = {c.chunk_id: c for c in chunks}
         cause, is_transient = classify_api_error(exc)
@@ -222,8 +229,10 @@ def _process_single_paper(
             audit_status="contingency",
         )
 
+    t_ver0 = time.perf_counter()
     candidate = copy.deepcopy(dossier)
     dossier, stats = verify_dossier_grounding(dossier, chunks_by_id)
+    usage["stage_timings"]["verify_s"] = round(time.perf_counter() - t_ver0, 3)  # type: ignore[index]
     if not use_dry_run and stats["verified_citations"] == 0 and (stats["total_citations"] or 0) > 0:
         try:
             retry, r_usage = review_paper_llm_with_usage(
@@ -269,6 +278,14 @@ def _process_single_paper(
             json.dumps({"dossier": dossier.model_dump(), "stats": stats}, indent=2),
             encoding="utf-8",
         )
+
+    # Incremental per-paper checkpoint (Phase 7 §8)
+    ckpt_dir = out_dir / ".checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / f"{paper_id}.json").write_text(
+        json.dumps({"paper_id": paper_id, "status": "done", "stage_timings": usage["stage_timings"]}),
+        encoding="utf-8",
+    )
 
     elapsed = round(time.perf_counter() - paper_started, 3)
     return dossier, stats, elapsed, usage
@@ -453,6 +470,16 @@ def run_pipeline(
     manifest.parent_run_id = parent_rid
     (out_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
 
+    import resource
+
+    peak_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    total_llm_calls = sum(int(r[3].get("llm_calls", 0) or 0) for r in results)
+    stage_totals = {
+        "extract_and_assets_s": round(sum(float((r[3].get("stage_timings") or {}).get("extract_and_assets_s", 0.0)) for r in results), 3),
+        "review_s": round(sum(float((r[3].get("stage_timings") or {}).get("review_s", 0.0)) for r in results), 3),
+        "verify_s": round(sum(float((r[3].get("stage_timings") or {}).get("verify_s", 0.0)) for r in results), 3),
+    }
+
     elapsed = round(time.perf_counter() - t0, 2)
     prov_label = "OpenAI" if provider == "openai" else "Google Gemini"
     run_meta = {
@@ -470,6 +497,9 @@ def run_pipeline(
         "papers_completed": completed_papers,
         "papers_failed": len(dossiers) - completed_papers,
         "cache_hits": cache_hits,
+        "total_llm_calls": total_llm_calls,
+        "peak_memory_mb": peak_mb,
+        "stage_timings": stage_totals,
         "elapsed_seconds": elapsed,
         "wall_time_seconds": elapsed,
         "retry_wait_seconds": round(total_retry_wait, 3),

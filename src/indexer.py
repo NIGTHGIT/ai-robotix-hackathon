@@ -220,15 +220,13 @@ def index_excel(
                 ws = wb[sheet_name]
                 rows_preview: list[str] = []
                 row_count = 0
-                for row in ws.iter_rows(values_only=True):
+                for row in ws.iter_rows(max_row=max_rows_per_sheet, values_only=True):
                     row_count += 1
-                    if row_count <= max_rows_per_sheet:
-                        cells = [str(c) if c is not None else "" for c in row[:15]]
-                        if any(cells):
-                            rows_preview.append(" | ".join(cells))
-                    elif row_count > 5000:
-                        break
-                summary_text = (f"Sheet: {sheet_name} (rows_scanned={row_count})\n" + "\n".join(rows_preview)).strip()
+                    cells = [str(c) if c is not None else "" for c in row[:15]]
+                    if any(cells):
+                        rows_preview.append(" | ".join(cells))
+                total_rows = ws.max_row if isinstance(ws.max_row, int) and ws.max_row >= row_count else row_count
+                summary_text = (f"Sheet: {sheet_name} (rows_scanned={total_rows})\n" + "\n".join(rows_preview)).strip()
                 if summary_text:
                     chunks.append(
                         EvidenceChunk(
@@ -382,36 +380,68 @@ def discover_paper_dirs(collection_dir: Path) -> list[Path]:
     return []
 
 
-def index_paper_folder(paper_dir: Path) -> list[EvidenceChunk]:
-    """Index all supported files inside a single paper directory."""
+def _index_single_file(paper_id: str, path: Path, rel_path: str, cache: object | None = None) -> list[EvidenceChunk]:
+    ext = path.suffix.lower()
+    cache_key = ""
+    if cache is not None:
+        cached, cache_key = cache.get_chunks(path, paper_id, rel_path)  # type: ignore[attr-defined]
+        if cached is not None:
+            return cached
+
+    extracted: list[EvidenceChunk] = []
+    if ext == ".pdf":
+        extracted = index_pdf(paper_id, path, rel_path)
+    elif ext in {".csv", ".tsv"}:
+        extracted = index_csv_or_text(paper_id, path, rel_path, "csv")
+    elif ext in {".xlsx", ".xls"}:
+        extracted = index_excel(paper_id, path, rel_path)
+    elif ext in {".rda", ".rds", ".rdata"}:
+        extracted = index_rdata(paper_id, path, rel_path)
+    elif ext == ".ipynb":
+        extracted = index_ipynb(paper_id, path, rel_path)
+    elif ext in {".parquet", ".h5", ".h5ad"}:
+        extracted = index_parquet_or_hdf(paper_id, path, rel_path)
+    elif ext in {".gz", ".zip"}:
+        extracted = index_compressed_preview(paper_id, path, rel_path)
+    elif ext == ".rd":
+        extracted = index_csv_or_text(paper_id, path, rel_path, "r_doc")
+    elif ext in CODE_EXTS:
+        extracted = index_csv_or_text(paper_id, path, rel_path, "code")
+    elif ext in TEXT_EXTS or path.name.upper() in TEXT_NAMES:
+        extracted = index_csv_or_text(paper_id, path, rel_path, "text")
+
+    if cache is not None and cache_key and extracted:
+        cache.put_chunks(cache_key, extracted)  # type: ignore[attr-defined]
+    return extracted
+
+
+def index_paper_folder(paper_dir: Path, *, use_extraction_cache: bool = True) -> list[EvidenceChunk]:
+    """Index all supported files inside a single paper directory concurrently."""
+    from concurrent.futures import ThreadPoolExecutor
+
     paper_id = paper_dir.name
+    files = [
+        (path, path.relative_to(paper_dir).as_posix())
+        for path in sorted(paper_dir.rglob("*"))
+        if path.is_file() and "__pycache__" not in path.parts and not any(p.startswith(".") for p in path.relative_to(paper_dir).parts)
+    ]
+    if not files:
+        return []
+
+    cache = None
+    if use_extraction_cache:
+        try:
+            from perf import ExtractionCache
+            cache = ExtractionCache()
+        except Exception:
+            cache = None
+
     all_chunks: list[EvidenceChunk] = []
-
-    for path in sorted(paper_dir.rglob("*")):
-        if not path.is_file() or "__pycache__" in path.parts or any(p.startswith(".") for p in path.relative_to(paper_dir).parts):
-            continue
-        rel_path = path.relative_to(paper_dir).as_posix()
-        ext = path.suffix.lower()
-
-        if ext == ".pdf":
-            all_chunks.extend(index_pdf(paper_id, path, rel_path))
-        elif ext in {".csv", ".tsv"}:
-            all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "csv"))
-        elif ext in {".xlsx", ".xls"}:
-            all_chunks.extend(index_excel(paper_id, path, rel_path))
-        elif ext in {".rda", ".rds", ".rdata"}:
-            all_chunks.extend(index_rdata(paper_id, path, rel_path))
-        elif ext == ".ipynb":
-            all_chunks.extend(index_ipynb(paper_id, path, rel_path))
-        elif ext in {".parquet", ".h5", ".h5ad"}:
-            all_chunks.extend(index_parquet_or_hdf(paper_id, path, rel_path))
-        elif ext in {".gz", ".zip"}:
-            all_chunks.extend(index_compressed_preview(paper_id, path, rel_path))
-        elif ext == ".rd":
-            all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "r_doc"))
-        elif ext in CODE_EXTS:
-            all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "code"))
-        elif ext in TEXT_EXTS or path.name.upper() in TEXT_NAMES:
-            all_chunks.extend(index_csv_or_text(paper_id, path, rel_path, "text"))
-
+    if len(files) == 1:
+        p, rel = files[0]
+        all_chunks.extend(_index_single_file(paper_id, p, rel, cache))
+    else:
+        with ThreadPoolExecutor(max_workers=min(2, len(files))) as pool:
+            for res in pool.map(lambda item: _index_single_file(paper_id, item[0], item[1], cache), files):
+                all_chunks.extend(res)
     return all_chunks
