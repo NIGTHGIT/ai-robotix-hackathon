@@ -186,37 +186,29 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
   const title = meta?.title || shortTitle(paper.paper_id);
 
   const citationChip = (cit: Citation, citations: Citation[], idx: number) => (
-    <button
+    <Button
       key={`${cit.chunk_id}-${idx}`}
       type="button"
+      variant="outline"
+      size="sm"
       onClick={() => onInspect(citations, idx)}
-      title={`${cit.source_file} · ${cit.location}`}
+      title={`${cit.source_file} · ${cit.location}${cit.evidence_quote ? ` — ${cit.evidence_quote}` : ""}`}
       className={cn(
-        "group w-full rounded-xl border px-3 py-2 text-left text-xs transition-all",
+        "h-auto max-w-full gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium",
         cit.verified
-          ? "border-emerald-500/30 bg-emerald-500/[0.05] text-emerald-900 hover:bg-emerald-500/10 dark:text-emerald-200"
-          : "border-amber-500/30 bg-amber-500/[0.05] text-amber-900 hover:bg-amber-500/10 dark:text-amber-200",
+          ? "border-emerald-500/30 bg-emerald-500/[0.06] text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+          : "border-amber-500/30 bg-amber-500/[0.06] text-amber-700 hover:bg-amber-500/10 dark:text-amber-300",
       )}
     >
-      <div className="flex flex-wrap items-center gap-1.5 font-medium">
-        {cit.verified ? <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" /> : <CircleHelp className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />}
-        <span className="truncate">{cit.source_file} · {cit.location}</span>
-        {cit.figure_table && cit.figure_table !== "not identified" && (
-          <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">{cit.figure_table}</Badge>
-        )}
-        {cit.paragraph && (
-          <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px]">{cit.paragraph}</Badge>
-        )}
-      </div>
-      {cit.evidence_quote && (
-        <p className="mt-1 line-clamp-2 font-mono text-[11px] text-foreground/85">
-          “{cit.evidence_quote}”
-        </p>
-      )}
-      {cit.why_relevant && (
-        <p className="mt-0.5 text-[11px] text-muted-foreground">{cit.why_relevant}</p>
-      )}
-    </button>
+      {cit.verified ? <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" /> : <CircleHelp className="size-3.5 shrink-0" aria-hidden="true" />}
+      <span className="truncate">
+        {cit.source_file} · {cit.location}
+        {cit.evidence_quote ? ` — “${cit.evidence_quote.slice(0, 48).trim()}...”` : ""}
+      </span>
+      <span className="shrink-0 font-semibold underline decoration-current/50 underline-offset-2">
+        Leer más
+      </span>
+    </Button>
   );
 
   return (
