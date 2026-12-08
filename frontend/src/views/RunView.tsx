@@ -279,8 +279,8 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard }: Props)
           {papers.map(([pid, st], idx) => {
             const isDone = st === "done" || st === "contingency";
             const isCurrent = statusView?.current_paper === pid && !isDone;
-            const ready = safeArray(effectiveDash?.papers).find((p) => p.paper_id === pid);
-            const stat = metrics.per_paper?.[pid];
+            const ready = finished ? safeArray(effectiveDash?.papers).find((p) => p.paper_id === pid) : undefined;
+            const stat = finished ? metrics.per_paper?.[pid] : undefined;
             const isContingency = stat?.status === "contingency" || ready?.audit_status === "contingency" || st === "contingency";
             const paperActiveIdx = isDone ? STAGE_KEYS.length : isCurrent ? Math.max(activeIdx, 1) : 0;
             return (
