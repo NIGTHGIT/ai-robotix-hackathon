@@ -186,7 +186,7 @@ export function AppShell({
                         {lang === "en" ? (run.title || run.source).replace(/^Colección\b/, "Collection") : (run.title || run.source)}
                       </div>
                     </div>
-                    <div className="mt-1.5 flex items-center gap-1.5 text-[10px] text-muted-foreground">
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
                       <span className={run.papers_failed ? "font-medium text-amber-700 dark:text-amber-300" : undefined}>
                         {run.papers_failed
                           ? lang === "es"
@@ -196,6 +196,18 @@ export function AppShell({
                       </span>
                       <span className="opacity-50">·</span>
                       <span className="font-mono">${Number(run.cost_usd || 0).toFixed(4)}</span>
+                      {run.elapsed_seconds != null && (
+                        <>
+                          <span className="opacity-50">·</span>
+                          <span className="font-mono">{Math.round(Number(run.elapsed_seconds))}s</span>
+                        </>
+                      )}
+                      {run.created_at && (
+                        <>
+                          <span className="opacity-50">·</span>
+                          <span className="font-mono">{new Date(run.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                        </>
+                      )}
                     </div>
                     <div className="mt-2 h-1 overflow-hidden rounded-full bg-muted">
                       <div
@@ -246,10 +258,10 @@ export function AppShell({
       <div className="app-grid pointer-events-none fixed inset-0 -z-10" aria-hidden="true" />
 
       {/* Desktop sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-40 hidden w-72 flex-col border-r border-sidebar-border bg-sidebar/80 text-sidebar-foreground backdrop-blur-2xl lg:flex">
-        <div className="flex h-16 items-center border-b border-sidebar-border/80 px-4">{brand}</div>
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-72 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar/80 text-sidebar-foreground backdrop-blur-2xl lg:flex">
+        <div className="flex h-16 shrink-0 items-center border-b border-sidebar-border/80 px-4">{brand}</div>
 
-        <div className="px-3 pt-4">
+        <div className="shrink-0 px-3 pt-4 pb-2">
           <Button
             asChild
             className="group w-full justify-start gap-2 rounded-xl bg-gradient-to-r from-blue-600 via-blue-500 to-cyan-500 text-white shadow-lg shadow-blue-600/20 transition-all hover:shadow-blue-500/30 dark:from-blue-500 dark:via-blue-400 dark:to-cyan-400 dark:text-slate-950"
@@ -262,9 +274,9 @@ export function AppShell({
           </Button>
         </div>
 
-        <ScrollArea className="flex-1 px-3 py-4">{sidebarBody()}</ScrollArea>
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">{sidebarBody()}</div>
 
-        <div className="space-y-3 border-t border-sidebar-border/80 p-4">
+        <div className="shrink-0 space-y-3 border-t border-sidebar-border/80 p-4">
           <div className="relative overflow-hidden rounded-xl border border-primary/20 bg-gradient-to-br from-primary/[0.09] via-transparent to-cyan-500/[0.06] p-3">
             <div className="flex items-center gap-2 text-[10px] font-semibold tracking-[0.14em] text-primary uppercase">
               <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse-soft" aria-hidden="true" />

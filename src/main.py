@@ -224,7 +224,7 @@ def _process_single_paper(
 
     candidate = copy.deepcopy(dossier)
     dossier, stats = verify_dossier_grounding(dossier, chunks_by_id)
-    if not use_dry_run and stats["verified_citations"] < stats["total_citations"]:
+    if not use_dry_run and stats["verified_citations"] == 0 and (stats["total_citations"] or 0) > 0:
         try:
             retry, r_usage = review_paper_llm_with_usage(
                 paper_id, chunks, assets, model_name=model_name, repair_invalid_citations=True
@@ -232,6 +232,7 @@ def _process_single_paper(
             usage["input_tokens"] += int(r_usage["input_tokens"])
             usage["output_tokens"] += int(r_usage["output_tokens"])
             usage["cost_usd"] = round(float(usage["cost_usd"]) + float(r_usage["cost_usd"]), 6)
+            usage["retries"] = int(usage.get("retries", 0)) + int(r_usage.get("retries", 0))
             retry, retry_stats = verify_dossier_grounding(retry, chunks_by_id)
             cur_verified_claims = sum(1 for c in dossier.evidence_check if c.verdict == "Verified")
             retry_verified_claims = sum(1 for c in retry.evidence_check if c.verdict == "Verified")
