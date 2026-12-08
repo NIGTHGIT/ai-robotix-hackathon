@@ -180,3 +180,4 @@ def test_meigs_staged_recovery_over_omitted_chunks_and_five_paper_regression():
         assert p_dos.indicators is not None
         assert len(p_dos.verification_levels) == 3
         assert p_dos.context_coverage is not None
+
