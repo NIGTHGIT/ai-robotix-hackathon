@@ -185,6 +185,16 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
 
   const title = meta?.title || shortTitle(paper.paper_id);
 
+  const shortLoc = (cit: Citation) => {
+    const file = cit.source_file.split("/").pop() || cit.source_file;
+    if (cit.pdf_page != null) return `${file} · p. ${cit.pdf_page}`;
+    if (cit.line_start != null) {
+      const span = cit.line_end && cit.line_end !== cit.line_start ? `L${cit.line_start}-${cit.line_end}` : `L${cit.line_start}`;
+      return `${file} · ${span}`;
+    }
+    return `${file} · ${cit.location}`;
+  };
+
   const citationChip = (cit: Citation, citations: Citation[], idx: number) => (
     <Button
       key={`${cit.chunk_id}-${idx}`}
@@ -202,8 +212,8 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
     >
       {cit.verified ? <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" /> : <CircleHelp className="size-3.5 shrink-0" aria-hidden="true" />}
       <span className="truncate">
-        {cit.source_file} · {cit.location}
-        {cit.evidence_quote ? ` — “${cit.evidence_quote.slice(0, 48).trim()}...”` : ""}
+        {shortLoc(cit)}
+        {cit.evidence_quote ? ` · “${cit.evidence_quote.slice(0, 48).trim()}...”` : ""}
       </span>
       <span className="shrink-0 font-semibold underline decoration-current/50 underline-offset-2">
         Leer más
