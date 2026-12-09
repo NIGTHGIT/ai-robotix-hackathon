@@ -3788,6 +3788,29 @@ _CORRECTION_FILE_RE = re.compile(r"(?i)correction|erratum|errata|corrigendum")
 _CORRECTION_STATEMENT_RE = re.compile(
     r"(?i)[^.\n]{0,200}(?:should read|should have been|should be|instead of|incorrectly|incorrect|reversed|inverted|regret)[^.\n]{0,320}"
 )
+_CORRECTION_PAIR_RE = re.compile(
+    r"(?P<old>\d+(?:[.,]\d+)?)\s*(?:should\s+(?:read|be|have\s+been)|instead\s+of|was\s+incorrectly(?:\s+reported\s+as)?)\s*(?P<new>\d+(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
+_CORRECTION_DOT = "\u0002"
+
+
+def _protect_decimal_dots(text: str) -> str:
+    """Keep 0.45 as one token so sentence terminators do not cut it."""
+    return re.sub(r"(?<=\d)\.(?=\d)", _CORRECTION_DOT, text or "")
+
+
+def _sentence_with_number(text: str, number: str) -> str:
+    """The shortest literal sentence containing ``number``, or ''."""
+    for sentence in re.split(r"(?<=[.!?])\s+", text or ""):
+        if number in sentence:
+            return sentence.strip()
+    return ""
+
+
+def _replace_number(text: str, old: str, new: str) -> str:
+    """Replace a whole numeric token, never part of a longer number."""
+    return re.sub(rf"(?<![\d.]){re.escape(old)}(?![\d])", new, text or "", count=1)
 
 
 def extract_corrections(dossier: ReviewDossier, chunks: Iterable[Any]) -> ReviewDossier:
@@ -3796,6 +3819,12 @@ def extract_corrections(dossier: ReviewDossier, chunks: Iterable[Any]) -> Review
     A correction is part of the paper package, not a third-party assessment. It
     is never cited as a result: it is registered, mapped to affected claims, and
     only produces a possible finding when the corrected value is absent.
+
+    When the correction gives an old -> new value and the affected sub-claim
+    still quotes the old one, the sub-claim is rewritten with the corrected
+    value. One consolidated ``[COR-01: ...]`` note per claim records the literal
+    correction and paper sentences; it is stored in ``recovery_note`` because
+    final rationales are regenerated from verdicts later.
     """
     chunk_list = list(chunks)
     correction_chunks = [c for c in chunk_list if _CORRECTION_FILE_RE.search(getattr(c, "source_file", ""))]
@@ -3808,9 +3837,12 @@ def extract_corrections(dossier: ReviewDossier, chunks: Iterable[Any]) -> Review
         for number in re.findall(r"\d+(?:[.,]\d+)?", chunk.text or "")
     }
     existing = {record.correction_id for record in dossier.correction_register}
+    claims_by_id = {(check.claim_id or f"C{check.claim_number}"): check for check in dossier.evidence_check}
+    correction_notes: dict[str, list[str]] = {}
     for chunk in correction_chunks:
-        for match in _CORRECTION_STATEMENT_RE.finditer(chunk.text or ""):
-            statement = _WS_RE.sub(" ", match.group(0)).strip()
+        protected_text = _protect_decimal_dots(chunk.text or "")
+        for match in _CORRECTION_STATEMENT_RE.finditer(protected_text):
+            statement = _WS_RE.sub(" ", match.group(0).replace(_CORRECTION_DOT, ".")).strip()
             if len(statement) < 25:
                 continue
             numbers = {number.replace(",", ".") for number in re.findall(r"\d+(?:[.,]\d+)?", statement)}
@@ -3852,6 +3884,42 @@ def extract_corrections(dossier: ReviewDossier, chunks: Iterable[Any]) -> Review
                     source_correct=True,
                     claim_relevant=True,
                 )
+            # Literal paper sentence for the uncorrected value (never the correction file).
+            paper_quote, paper_location = "", ""
+            for number in sorted(numbers):
+                for paper_chunk in chunk_list:
+                    if _CORRECTION_FILE_RE.search(paper_chunk.source_file):
+                        continue
+                    sentence = _sentence_with_number(paper_chunk.text or "", number)
+                    if sentence and verify_quote_in_chunk(sentence, paper_chunk):
+                        paper_quote, paper_location = sentence, _location(paper_chunk)
+                        break
+                if paper_quote:
+                    break
+            pairs = [
+                (pair.group("old").replace(",", "."), pair.group("new").replace(",", "."))
+                for pair in _CORRECTION_PAIR_RE.finditer(statement)
+            ]
+            for claim_id in affected:
+                claim = claims_by_id.get(claim_id)
+                if claim is None:
+                    continue
+                notes = correction_notes.setdefault(claim_id, [])
+                if citation:
+                    notes.append(f'corrección "{statement[:140]}" ({citation.location})')
+                else:
+                    notes.append(f"corrección: {statement[:140]}")
+                if paper_quote:
+                    notes.append(f'paper "{paper_quote[:140]}" ({paper_location})')
+                for old, new in pairs:
+                    rewritten = []
+                    for sub in claim.subclaims:
+                        if old in (sub.text or ""):
+                            sub.text = _replace_number(sub.text, old, new)
+                            rewritten.append(sub.subclaim_id or "subafirmación")
+                    notes.append(
+                        f"valor {old} -> {new}" + (f" en {', '.join(rewritten)}" if rewritten else " (sin subafirmación con ese valor)")
+                    )
             dossier.correction_register.append(
                 CorrectionRecord(
                     correction_id=correction_id,
@@ -3870,7 +3938,7 @@ def extract_corrections(dossier: ReviewDossier, chunks: Iterable[Any]) -> Review
                         finding_type="apparent_discrepancy",
                         statement=f"Corrección de la carpeta no aplicada en esta copia: {statement[:180]}",
                         evidence_source=chunk.source_file,
-                        locations=[_location(chunk)],
+                        locations=[_location(chunk)] + ([paper_location] if paper_location else []),
                         citations=[citation] if citation else [],
                         severity="medium",
                         confidence="Medium",
@@ -3879,6 +3947,17 @@ def extract_corrections(dossier: ReviewDossier, chunks: Iterable[Any]) -> Review
                         origin="deterministic",
                     )
                 )
+    # One consolidated notes list per claim, kept in a durable field.
+    for claim_id, notes in correction_notes.items():
+        claim = claims_by_id.get(claim_id)
+        if claim is None:
+            continue
+        unique = list(dict.fromkeys(notes))
+        block = "[COR-01: " + "; ".join(unique) + "]"
+        existing_note = claim.recovery_note or ""
+        if "[COR-01:" in existing_note:
+            existing_note = re.sub(r"\s*\[COR-01:[^\]]*\]", "", existing_note).strip()
+        claim.recovery_note = (existing_note + " " + block).strip()
     return dossier
 
 

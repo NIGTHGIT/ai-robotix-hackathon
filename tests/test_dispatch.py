@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from dispatch import collect, dispatch_table, dispatch_text
+from dispatch import collect, dispatch_cross_text, dispatch_table, dispatch_text, extract_category_counts
 from models import DataCodeCheck, ReportingGaps, ReviewDossier
 from precision import finalize_dossier
 
@@ -183,4 +183,116 @@ def test_folder_dispatch_runs_on_xlsx_sheets(tmp_path: Path):
         sheet.append(row)
     workbook.save(data_dir / "samples.xlsx")
     assert "classification_metrics" in _operations(paper)
+
+
+# LOTE 3: DTA-01 / DTA-02
+
+
+def test_label_order_reversed_is_possible_inconsistency():
+    outcomes = dispatch_table(
+        ["stage", "n"],
+        [["I", "30"], ["II", "20"], ["III", "10"]],
+        source="data/stages.csv",
+        input_hash="hash",
+    )
+    dta = [o for o in outcomes if o.rule_id == "DTA-02"]
+    assert len(dta) == 1
+    assert "follows=reversed" in dta[0].check["recomputed_result"]
+    assert dta[0].check["status"] == "discrepancy"
+    assert dta[0].check["comparability"] == "uncertain"
+    assert dta[0].question
+
+
+def test_object_vs_text_with_and_without_documented_filter():
+    obj = extract_category_counts(
+        ["alteration", "n"],
+        [["amplification", "10"], ["deletion", "5"], ["mutation", "7"]],
+        source="data/alterations.csv",
+    )
+    assert obj is not None
+    without_filter = dispatch_cross_text(
+        [obj],
+        "Amplification was found in 12 samples, deletion in 7 samples and mutation in 9 samples.",
+        source="paper.pdf",
+    )
+    assert len(without_filter) == 1
+    assert without_filter[0].check["comparability"] == "uncertain"
+    assert without_filter[0].question
+
+    with_filter = dispatch_cross_text(
+        [obj],
+        "Samples were filtered to exclude low quality; amplification in 12 samples, deletion in 7 samples and mutation in 9 samples.",
+        source="paper.pdf",
+    )
+    assert len(with_filter) == 1
+    assert with_filter[0].check["comparability"] == "not_applicable"
+    assert not with_filter[0].question
+
+
+# LOTE 3: COR-01 rewrites the sub-claim and keeps one notes list per claim
+
+
+def test_correction_rewrites_subclaim_and_keeps_one_note_list():
+    from models import ClaimCheck, EvidenceChunk, SubClaimCheck
+    from precision import extract_corrections
+
+    dossier = ReviewDossier(
+        paper_id="synthetic",
+        summary="synthetic",
+        main_claims=["The allele frequency was 0.45."],
+        evidence_check=[
+            ClaimCheck(
+                claim_id="C1",
+                claim_number=1,
+                claim_text="The allele frequency was 0.45.",
+                verdict="Cannot be assessed",
+                rationale="No verified citation.",
+                subclaims=[
+                    SubClaimCheck(
+                        subclaim_id="C1.1",
+                        text="The allele frequency was 0.45 in cases.",
+                        verdict="Cannot be assessed",
+                        rationale="Pending.",
+                    )
+                ],
+            )
+        ],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(),
+        questions_for_authors=[],
+        recommendation="Minor revision",
+        confidence="Low",
+        recommendation_rationale="synthetic",
+    )
+    chunks = [
+        EvidenceChunk(
+            chunk_id="p::paper::p5::c1",
+            paper_id="p",
+            source_file="paper.pdf",
+            source_type="pdf",
+            page=5,
+            text="The allele frequency was 0.45 in cases and 0.20 in controls.",
+        ),
+        EvidenceChunk(
+            chunk_id="p::correction::p1::c1",
+            paper_id="p",
+            source_file="supplements/correction.pdf",
+            source_type="pdf",
+            page=1,
+            text="In Table 2, the allele frequency 0.45 should read 0.54. We regret the error.",
+        ),
+    ]
+    extract_corrections(dossier, chunks)
+
+    assert dossier.correction_register
+    record = dossier.correction_register[0]
+    assert record.status == "not_applied_in_this_copy"
+    assert record.citation is not None and record.citation.verified
+    claim = dossier.evidence_check[0]
+    assert "0.54" in claim.subclaims[0].text
+    assert "0.45" not in claim.subclaims[0].text
+    assert claim.recovery_note is not None
+    assert claim.recovery_note.count("[COR-01:") == 1
+    assert 'paper "The allele frequency was 0.45' in claim.recovery_note
+
 

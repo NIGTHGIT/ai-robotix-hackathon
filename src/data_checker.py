@@ -15,7 +15,7 @@ import xlrd
 from indexer import extract_pdf_pages, is_prohibited_assessment_file
 from decision import contexts_comparable
 from dispatch import collect as collect_dispatch
-from dispatch import dispatch_table, dispatch_text
+from dispatch import dispatch_cross_text, dispatch_table, dispatch_text, extract_category_counts
 from models import ExecutionRecord
 from version import ENGINE_VERSION
 
@@ -604,6 +604,7 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
         "quantitative_checks": [],
         "author_questions": [],
     }
+    tabular_objects: list[dict] = []
 
     for path in sorted(paper_dir.rglob("*")):
         if not path.is_file() or "__pycache__" in path.parts or any(p.startswith(".") for p in path.relative_to(paper_dir).parts):
@@ -638,6 +639,9 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                         input_hash=_hash_file(path),
                     ),
                 )
+                category_counts = extract_category_counts(header, rows[1:], source=rel)
+                if category_counts:
+                    tabular_objects.append(category_counts)
             except Exception as exc:
                 report["unreadable_or_binary"].append(f"presente pero no legible: {rel} ({exc}); las afirmaciones que dependen de él quedan como Cannot be assessed.")
 
@@ -693,6 +697,11 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                                 input_hash=xlsx_hash,
                             ),
                         )
+                        category_counts = extract_category_counts(
+                            header_row, data_rows, source=f"{rel} [{s_name}]"
+                        )
+                        if category_counts:
+                            tabular_objects.append(category_counts)
                         low_hdrs = [h.lower() for h in header_row]
                         # A. Cohort / group / stage breakdown
                         grp_idx = next((i for i, h in enumerate(low_hdrs) if any(k in h for k in ("tumor type", "group", "cohort", "diagnosis"))), None)
@@ -965,6 +974,14 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                         source=f"{main_pdf.relative_to(paper_dir).as_posix()} PDF p. {page_idx}",
                     ),
                 )
+            collect_dispatch(
+                report,
+                dispatch_cross_text(
+                    tabular_objects,
+                    "\n".join(pages),
+                    source=f"{main_pdf.relative_to(paper_dir).as_posix()} PDF text",
+                ),
+            )
         except Exception as exc:
             report["unreadable_or_binary"].append(f"presente pero no legible: {main_pdf.name} ({exc}); las afirmaciones que dependen de él quedan como Cannot be assessed.")
 

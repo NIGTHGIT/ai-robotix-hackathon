@@ -31,10 +31,12 @@ from models import ExecutionRecord
 from recompute import (
     classification_metrics,
     classify_table_shape,
+    compare_object_to_text,
     contingency,
     count_unique,
     exactly_vs_at_least,
     implied_count,
+    label_order_consistency,
     median_stratum_vs_global,
     reconcile_denominators,
     summary_stats,
@@ -985,6 +987,85 @@ def _median_stratum_check(
     )
 
 
+def _label_order_check(
+    headers: list[str], rows: list[list[str]], source: str, input_hash: str
+) -> DispatchOutcome | None:
+    """DTA-02: printed label order versus the derived numeric order."""
+    label_idx = next(
+        (
+            i
+            for i, h in enumerate(headers)
+            if any(k in h.lower() for k in ("label", "stage", "grade", "order", "rank", "class", "group"))
+        ),
+        None,
+    )
+    if label_idx is None:
+        return None
+    value_idx = next(
+        (i for i, h in enumerate(headers) if i != label_idx and len(_numeric_values(rows, i)) >= 3),
+        None,
+    )
+    if value_idx is None:
+        return None
+    labels = [row[label_idx].strip() for row in rows if label_idx < len(row) and row[label_idx].strip()]
+    derived = _numeric_values(rows, value_idx)
+    if len(labels) != len(derived) or len(derived) < 3:
+        return None
+    ordered_context = any(
+        token in " ".join(labels).lower() for token in ("stage", "grade", "i", "ii", "iii", "iv")
+    ) or any(k in headers[label_idx].lower() for k in ("stage", "grade", "order", "rank"))
+    if not ordered_context:
+        return None
+    result = label_order_consistency(derived, labels)
+    if result.get("status") == "not_performed":
+        return None
+    follows = str(result.get("follows"))
+    printed_text = f"{float(result['printed_r']):.3f}"
+    swapped_text = f"{float(result['swapped_r']):.3f}"
+    output = {"printed_r": printed_text, "swapped_r": swapped_text, "follows": follows, "labels": labels[:8]}
+    execution = _execution(
+        source,
+        "label_order_consistency",
+        {"label_column": headers[label_idx], "value_column": headers[value_idx]},
+        output,
+        "r = ±1 solo prueba consistencia interna; cuál etiqueta es verdadera lo dice la corrección del paper.",
+        input_hash=input_hash,
+    )
+    reversed_order = follows == "reversed"
+    return DispatchOutcome(
+        rule_id="DTA-02",
+        status="not_comparable" if reversed_order else "consistent",
+        technique="DTA-02",
+        execution=execution,
+        question=(
+            "¿El orden de las etiquetas de la tabla corresponde al de los valores, o están invertidas?"
+            if reversed_order
+            else ""
+        ),
+        check=_check(
+            claim_or_metric=f"Label order consistency in '{headers[label_idx]}'",
+            data_used=source,
+            procedure="DTA-02 label_order_consistency (printed order vs reversed order).",
+            recomputed_result=f"printed_r={printed_text}; swapped_r={swapped_text}; follows={follows}",
+            published_result="printed label order",
+            difference=f"follows {follows}",
+            conclusion=(
+                "Los valores siguen el orden de etiquetas impreso."
+                if not reversed_order
+                else "Los valores siguen el orden inverso al de las etiquetas impresas; puede ser una tabla pre-corrección."
+            ),
+            status="verified" if not reversed_order else "discrepancy",
+            execution_id=execution["execution_id"],
+            comparability="equivalent" if not reversed_order else "uncertain",
+            comparability_reason="" if not reversed_order else "El orden impreso no coincide con el derivado; la corrección diría cuál es correcto.",
+            metric_definition="Order correlation between labels and values",
+            unit="correlation",
+            denominator=str(len(derived)),
+            calculation_method="correlation of values with printed order and with reversed order",
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class TableRule:
     rule_id: str
@@ -999,6 +1080,7 @@ TABLE_RULES: tuple[TableRule, ...] = (
     TableRule("DEN-02", ("group_counts", "frequencies", "unknown"), _union_check),
     TableRule("DEN-03", ("group_counts", "unknown"), _exactly_at_least_check),
     TableRule("REC-07", ("group_counts", "unknown"), _median_stratum_check),
+    TableRule("DTA-02", ("group_counts", "individual_values", "unknown"), _label_order_check),
 )
 
 
@@ -1021,3 +1103,156 @@ def dispatch_table(
         if outcome is not None and outcome.applicable:
             outcomes.append(outcome)
     return outcomes
+
+
+# ---------------------------------------------------------------------------
+# DTA-01: data object versus text figures (needs both a table and paper text)
+# ---------------------------------------------------------------------------
+
+_DOCUMENTED_FILTER_RE = re.compile(
+    r"(?i)(?:data|records|samples|patients|cases|genes)[^.]{0,80}(?:were |was )?"
+    r"(?:filtered|excluded|removed|restricted)|(?:after|applying)[^.]{0,40}(?:filter|exclusion)"
+    r"|(?:subset|derived)\s+(?:of|from)"
+)
+
+
+def extract_category_counts(
+    headers: list[str],
+    rows: list[list[str]],
+    *,
+    source: str,
+) -> dict[str, Any] | None:
+    """Category -> count for one table, used later by DTA-01."""
+    if not headers or len(rows) < 2:
+        return None
+    category_idx = next(
+        (
+            i
+            for i, h in enumerate(headers)
+            if not _numeric_values(rows, i)
+            and 2 <= len({row[i].strip() for row in rows if i < len(row) and row[i].strip()}) <= 30
+        ),
+        None,
+    )
+    if category_idx is None:
+        return None
+    count_idx = next(
+        (i for i, h in enumerate(headers) if i != category_idx and _count_like(h) and len(_numeric_values(rows, i)) >= 2),
+        None,
+    )
+    if count_idx is None:
+        return None
+    categories: dict[str, int] = {}
+    for row in rows:
+        if category_idx < len(row) and count_idx < len(row):
+            label = row[category_idx].strip()
+            value = _to_float(row[count_idx])
+            if label and value is not None:
+                categories[label] = categories.get(label, 0) + int(value)
+    if len(categories) < 2:
+        return None
+    return {"source": source, "categories": categories}
+
+
+def dispatch_cross_text(
+    objects: Iterable[dict[str, Any]],
+    text: str,
+    *,
+    source: str,
+) -> list[DispatchOutcome]:
+    """DTA-01: compare parsed data-object counts with figures stated in the text."""
+    outcomes: list[DispatchOutcome] = []
+    documented_filter = bool(_DOCUMENTED_FILTER_RE.search(text or ""))
+    for obj in objects:
+        categories = obj.get("categories") or {}
+        text_counts: dict[str, int] = {}
+        for category in categories:
+            if len(str(category)) < 3:
+                continue
+            match = re.search(
+                r"(?<![A-Za-z0-9])"
+                + re.escape(str(category))
+                + r"[^.\n]{0,40}?(?:(?:n\s*=\s*|[:=]\s*)(\d+)"
+                + r"|(\d+)\s+(?:samples|patients|cases|records|genes|individuals|participants))",
+                text or "",
+                re.IGNORECASE,
+            )
+            if match:
+                text_counts[str(category)] = int(match.group(1) or match.group(2))
+        if len(text_counts) < 3:
+            continue
+        object_counts = {category: int(categories[category]) for category in text_counts}
+        result = compare_object_to_text(object_counts, text_counts)
+        object_total = int(result["object_total"])
+        text_total = int(result["text_total"])
+        differences = int(len(result["differences"]))
+        output = {
+            "object_total": object_total,
+            "text_total": text_total,
+            "differences": differences,
+            "status": result["status"],
+            "documented_filter": documented_filter,
+        }
+        execution = _execution(
+            source,
+            "object_vs_text_counts",
+            {"object_file": obj.get("source", ""), "categories": sorted(text_counts)},
+            output,
+            "Compara conteos del objeto de datos con cifras del texto; un subconjunto filtrado documentado no es un error.",
+        )
+        derived = result["status"] == "not_comparable"
+        if result["status"] == "consistent":
+            status, conclusion, comparability, question = (
+                "verified",
+                "Los conteos del objeto de datos coinciden con las cifras del texto.",
+                "equivalent",
+                "",
+            )
+        elif derived and documented_filter:
+            status, conclusion, comparability, question = (
+                "verified",
+                "No comparable: el objeto es un subconjunto filtrado y el filtro está documentado; no se declara hallazgo.",
+                "not_applicable",
+                "",
+            )
+        else:
+            status = "discrepancy"
+            comparability = "uncertain"
+            conclusion = (
+                "Los conteos del objeto no coinciden con el texto"
+                + ("; el objeto tiene menos registros (posible derivado filtrado no documentado)." if derived else ".")
+            )
+            question = "¿El objeto de datos y las cifras del texto describen la misma población, o aplicaron un filtro no documentado?"
+        outcomes.append(
+            DispatchOutcome(
+                rule_id="DTA-01",
+                status="consistent" if status == "verified" else "not_comparable",
+                technique="DTA-01",
+                execution=execution,
+                question=question,
+                check=_check(
+                    claim_or_metric="Data object counts versus text figures",
+                    data_used=f"{obj.get('source', '')}; {source}",
+                    procedure="DTA-01 compare_object_to_text with a documented-filter guard.",
+                    recomputed_result=f"object_total={object_total}; text_total={text_total}",
+                    published_result="; ".join(f"{k}={v}" for k, v in sorted(text_counts.items())[:6]),
+                    difference=f"differences={differences}",
+                    conclusion=conclusion,
+                    status=status,
+                    execution_id=execution["execution_id"],
+                    comparability=comparability,
+                    comparability_reason=(
+                        "" if comparability == "equivalent"
+                        else ("Subconjunto derivado con filtro documentado." if derived and documented_filter
+                              else "No se demostró que objeto y texto usen la misma definición/población.")
+                    ),
+                    metric_definition="Category counts from a data object versus the paper text",
+                    unit="count",
+                    denominator=f"text_total={text_total}",
+                    population="data object versus text statement",
+                    calculation_method="per-category counts compared one to one",
+                ),
+            )
+        )
+    return outcomes
+
