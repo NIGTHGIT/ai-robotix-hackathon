@@ -103,3 +103,84 @@ def test_summary_stats_are_guarded_when_censored():
     assert summary[0].status == "not_comparable"
     assert summary[0].check["comparability"] == "uncertain"
     assert "Kaplan-Meier" in summary[0].check["conclusion"]
+
+
+# LOTE 2 integration: synthetic folder, positive and negative case per technique
+
+
+def _csv(path: Path, header: list[str], rows: list[list[str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(",".join(row) for row in [header, *rows]) + "\n", encoding="utf-8")
+
+
+def _operations(paper_dir: Path) -> set[str]:
+    from data_checker import inspect_paper_assets
+
+    report = inspect_paper_assets(paper_dir)
+    return {str(item.get("operation")) for item in report.get("executions", [])}
+
+
+def test_folder_dispatch_rec04_positive_and_negative(tmp_path: Path):
+    positive = tmp_path / "positive"
+    _csv(
+        positive / "data" / "samples.csv",
+        ["sample_id", "label", "prediction"],
+        [["S1", "cancer", "cancer"], ["S2", "cancer", "cancer"], ["S3", "cancer", "healthy"],
+         ["S4", "healthy", "healthy"], ["S5", "healthy", "cancer"], ["S6", "healthy", "healthy"]],
+    )
+    assert "classification_metrics" in _operations(positive)
+
+    negative = tmp_path / "negative"
+    _csv(negative / "data" / "samples.csv", ["sample_id", "value"], [["S1", "1"], ["S2", "2"], ["S3", "3"], ["S4", "4"], ["S5", "5"]])
+    assert "classification_metrics" not in _operations(negative)
+
+
+def test_folder_dispatch_den02_positive_and_negative(tmp_path: Path):
+    positive = tmp_path / "positive"
+    _csv(positive / "data" / "groups.csv", ["group", "n_a", "n_b", "total"], [["g1", "10", "15", "40"]])
+    assert "union_vs_sum" in _operations(positive)
+
+    negative = tmp_path / "negative"
+    _csv(negative / "data" / "groups.csv", ["group", "n_a", "n_b"], [["g1", "10", "15"]])
+    assert "union_vs_sum" not in _operations(negative)
+
+
+def test_folder_dispatch_den03_positive_and_negative(tmp_path: Path):
+    counts = [["2"]] * 27 + [["1"]] * 8 + [["0"]] * 65
+    positive = tmp_path / "positive"
+    _csv(positive / "data" / "distribution.csv", ["score_count", "at_least_2_pct"], [[row[0], "47.0"] for row in counts])
+    assert "exactly_vs_at_least" in _operations(positive)
+
+    negative = tmp_path / "negative"
+    _csv(negative / "data" / "distribution.csv", ["score_count", "share"], [[row[0], "47.0"] for row in counts])
+    assert "exactly_vs_at_least" not in _operations(negative)
+
+
+def test_folder_dispatch_rec07_positive_and_negative(tmp_path: Path):
+    positive = tmp_path / "positive"
+    _csv(positive / "data" / "strata.csv", ["stratum", "events", "at_risk"], [["A", "10", "100"], ["B", "20", "100"], ["C", "90", "200"]])
+    assert "median_stratum_vs_global" in _operations(positive)
+
+    negative = tmp_path / "negative"
+    _csv(negative / "data" / "strata.csv", ["stratum", "events", "at_risk"], [["A", "10", "100"], ["B", "20", "100"]])
+    assert "median_stratum_vs_global" not in _operations(negative)
+
+
+def test_folder_dispatch_runs_on_xlsx_sheets(tmp_path: Path):
+    import openpyxl
+
+    paper = tmp_path / "paper"
+    data_dir = paper / "data"
+    data_dir.mkdir(parents=True)
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "samples"
+    sheet.append(["sample_id", "label", "prediction"])
+    for row in [
+        ["S1", "cancer", "cancer"], ["S2", "cancer", "cancer"], ["S3", "cancer", "healthy"],
+        ["S4", "healthy", "healthy"], ["S5", "healthy", "cancer"], ["S6", "healthy", "healthy"],
+    ]:
+        sheet.append(row)
+    workbook.save(data_dir / "samples.xlsx")
+    assert "classification_metrics" in _operations(paper)
+

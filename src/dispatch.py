@@ -29,10 +29,14 @@ from typing import Any, Callable, Iterable
 from decision import contexts_comparable
 from models import ExecutionRecord
 from recompute import (
+    classification_metrics,
     classify_table_shape,
     contingency,
     count_unique,
+    exactly_vs_at_least,
     implied_count,
+    median_stratum_vs_global,
+    reconcile_denominators,
     summary_stats,
 )
 from version import ENGINE_VERSION
@@ -604,6 +608,383 @@ def _summary_stats_check(headers: list[str], rows: list[list[str]], source: str,
     )
 
 
+# ---------------------------------------------------------------------------
+# REC-04 / DEN-02 / DEN-03 / REC-07
+# ---------------------------------------------------------------------------
+
+_LABEL_HINTS = ("label", "truth", "actual", "observed", "class", "diagnosis", "gold")
+_PRED_HINTS = ("pred", "called", "classified")
+_POSITIVE_HINTS = ("positive", "case", "cancer", "disease", "malignant", "abnormal", "yes", "true")
+_PUBLISHED_METRIC_HINTS = {"sensitivity": "sensitivity", "specificity": "specificity", "accuracy": "accuracy"}
+
+
+def _positive_label(labels: list[str]) -> str:
+    unique = sorted(set(labels))
+    for label in unique:
+        if any(hint in label.lower() for hint in _POSITIVE_HINTS):
+            return label
+    counts = {label: labels.count(label) for label in unique}
+    return min(counts, key=lambda label: counts[label]) if counts else ""
+
+
+def _classification_check(
+    headers: list[str], rows: list[list[str]], source: str, input_hash: str
+) -> DispatchOutcome | None:
+    """REC-04: sensitivity/specificity/accuracy from per-sample rows."""
+    label_idx = next((i for i, h in enumerate(headers) if any(k in h.lower() for k in _LABEL_HINTS)), None)
+    pred_idx = next(
+        (i for i, h in enumerate(headers) if i != label_idx and any(k in h.lower() for k in _PRED_HINTS)),
+        None,
+    )
+    if label_idx is None or pred_idx is None:
+        return None
+    pairs: list[tuple[str, str]] = []
+    for row in rows:
+        if label_idx < len(row) and pred_idx < len(row):
+            label, pred = row[label_idx].strip(), row[pred_idx].strip()
+            if label and pred and label.lower() not in {"na", "n/a"} and pred.lower() not in {"na", "n/a"}:
+                pairs.append((label, pred))
+    if len(pairs) < 5:
+        return None
+    positive = _positive_label([label for label, _ in pairs])
+    result = classification_metrics(pairs, positive)
+
+    published: dict[str, float] = {}
+    for header_idx, header in enumerate(headers):
+        for hint, key in _PUBLISHED_METRIC_HINTS.items():
+            if hint in header.lower() and result.get(key) is not None:
+                value = next((v for v in _numeric_values(rows, header_idx)), None)
+                if value is not None:
+                    if value > 1.0 and float(result[key]) <= 1.0:
+                        value /= 100.0
+                    published[key] = value
+    mismatches = [key for key, value in published.items() if abs(value - float(result[key])) > 0.005]
+
+    metrics_text = {
+        key: f"{float(result[key]):.3f}"
+        for key in ("sensitivity", "specificity", "accuracy")
+        if result.get(key) is not None
+    }
+    recomputed = "; ".join(f"{key}={value}" for key, value in metrics_text.items())
+    published_text = "; ".join(f"{key}={value}" for key, value in published.items()) or "not declared"
+    output = {
+        "positive_label": positive,
+        "pairs": len(pairs),
+        "counts": result["counts"],
+        **metrics_text,
+        "published": {key: str(value) for key, value in published.items()},
+    }
+    execution = _execution(
+        source,
+        "classification_metrics",
+        {"label_column": headers[label_idx], "prediction_column": headers[pred_idx], "positive_label": positive},
+        output,
+        "Sensibilidad/especificidad calculadas sobre las filas suministradas; describen esta tabla, no el modelo del paper.",
+        input_hash=input_hash,
+    )
+    if mismatches:
+        status, conclusion, comparability = (
+            "discrepancy",
+            f"Las métricas publicadas {', '.join(mismatches)} no coinciden con las recalculadas por fila.",
+            "uncertain",
+        )
+        question = f"¿Cómo calcularon {', '.join(mismatches)} publicado frente a las filas por muestra suministradas?"
+    else:
+        status = "verified"
+        comparability = "equivalent"
+        conclusion = (
+            "Las métricas publicadas coinciden con las recalculadas."
+            if published
+            else "Métricas recalculadas por fila; no hay métrica publicada en la tabla que comparar."
+        )
+        question = ""
+    return DispatchOutcome(
+        rule_id="REC-04",
+        status="consistent" if status == "verified" else "not_comparable",
+        technique="REC-04",
+        execution=execution,
+        question=question,
+        check=_check(
+            claim_or_metric="Per-sample classification metrics",
+            data_used=source,
+            procedure="REC-04 classification_metrics on label/prediction rows.",
+            recomputed_result=recomputed,
+            published_result=published_text,
+            difference="N/A" if not mismatches else f"mismatches={mismatches}",
+            conclusion=conclusion,
+            status=status,
+            execution_id=execution["execution_id"],
+            comparability=comparability,
+            comparability_reason="Filas por muestra suministradas; la etiqueta positiva se infiere de la tabla." if comparability == "equivalent" else "La métrica publicada no está definida igual que la recalculada.",
+            metric_definition="Sensitivity, specificity, accuracy",
+            unit="proportion",
+            denominator=str(len(pairs)),
+            population=f"rows with positive label '{positive}'",
+            calculation_method="tp/(tp+fn), tn/(tn+fp), (tp+tn)/n",
+        ),
+    )
+
+
+def _union_check(
+    headers: list[str], rows: list[list[str]], source: str, input_hash: str
+) -> DispatchOutcome | None:
+    """DEN-02 intent (sum vs union) using DEN-01's relation classifier."""
+    total_idx = next(
+        (i for i, h in enumerate(headers) if any(k in h.lower() for k in ("total", "union", "combined", "overall"))),
+        None,
+    )
+    count_cols = [
+        (header, index)
+        for index, header in enumerate(headers)
+        if index != total_idx
+        and (_count_like(header) or any(k in header.lower() for k in ("events", "cases", "affected")))
+    ]
+    if len(count_cols) < 2 or total_idx is None:
+        return None
+    used = 0
+    explained = 0
+    unexplained: list[str] = []
+    for row in rows:
+        total = _to_float(row[total_idx]) if total_idx < len(row) else None
+        parts = [_to_float(row[index]) for _, index in count_cols if index < len(row)]
+        parts = [int(p) for p in parts if p is not None]
+        if total is None or len(parts) < 2:
+            continue
+        total_int = int(total)
+        used += 1
+        result = reconcile_denominators(
+            [{"n": part, "context": header} for (header, _), part in zip(count_cols, parts)]
+            + [{"n": total_int, "context": "union/total"}]
+        )
+        relation = next((r for r in result.get("relations", []) if str(total_int) in r), "")
+        if sum(parts) == total_int or (sum(parts) > total_int and all(part <= total_int for part in parts)):
+            explained += 1
+        else:
+            unexplained.append(f"{'+'.join(map(str, parts))} vs {total_int}" + (f" ({relation})" if relation else ""))
+    if used == 0:
+        return None
+    output = {"rows_used": used, "explained": explained, "unexplained": len(unexplained), "examples": unexplained[:3]}
+    execution = _execution(
+        source,
+        "union_vs_sum",
+        {"part_columns": [h for h, _ in count_cols], "total_column": headers[total_idx]},
+        output,
+        "Comprueba si el total es la unión de las partes (solapamiento) o su suma; no decide cuál es correcta sin la definición del paper.",
+        input_hash=input_hash,
+    )
+    if unexplained:
+        status, conclusion, comparability = (
+            "discrepancy",
+            "El total no se explica como suma ni como unión de las partes declaradas.",
+            "uncertain",
+        )
+        question = "¿El total de la tabla es la unión de los grupos o su suma, y cómo trataron el solapamiento?"
+    else:
+        status, conclusion, comparability, question = (
+            "verified",
+            "Cada total se explica como suma exacta o como unión con solapamiento.",
+            "equivalent",
+            "",
+        )
+    return DispatchOutcome(
+        rule_id="DEN-02",
+        status="consistent" if status == "verified" else "not_comparable",
+        technique="DEN-02 (clasificador de relaciones DEN-01)",
+        execution=execution,
+        question=question,
+        check=_check(
+            claim_or_metric="Part counts versus total/union",
+            data_used=source,
+            procedure="DEN-01 reconcile_denominators applied to parts + total (sum/subset relations).",
+            recomputed_result=f"rows={used}; explained={explained}; unexplained={len(unexplained)}",
+            published_result=f"total column '{headers[total_idx]}'",
+            difference="; ".join(unexplained[:3]) or "N/A",
+            conclusion=conclusion,
+            status=status,
+            execution_id=execution["execution_id"],
+            comparability=comparability,
+            comparability_reason="" if comparability == "equivalent" else "La definición de total (suma vs unión) no está documentada.",
+            metric_definition="Sum versus union of overlapping groups",
+            unit="count",
+            denominator=f"{used} rows",
+            calculation_method="sum(parts) compared with total; subset relation when overlap",
+        ),
+    )
+
+
+def _exactly_at_least_check(
+    headers: list[str], rows: list[list[str]], source: str, input_hash: str
+) -> DispatchOutcome | None:
+    """DEN-03: exactly-k versus at-least-k when the table declares the definition."""
+    pct_idx = next(
+        (
+            i
+            for i, h in enumerate(headers)
+            if any(k in h.lower() for k in ("exactly", "exactamente", "at least", "al menos", "at_least", "atleast"))
+            and any(k in h.lower() for k in ("pct", "percent", "%"))
+        ),
+        None,
+    )
+    if pct_idx is None:
+        return None
+    count_idx = next(
+        (i for i, h in enumerate(headers) if i != pct_idx and _count_like(h)),
+        None,
+    )
+    if count_idx is None:
+        return None
+    counts = [int(v) for v in _numeric_values(rows, count_idx)]
+    published = next((v for v in _numeric_values(rows, pct_idx)), None)
+    if len(counts) < 5 or published is None:
+        return None
+    digits = re.search(r"\d+", headers[pct_idx])
+    k = int(digits.group(0)) if digits else max(counts)
+    result = exactly_vs_at_least(counts, k, published)
+    if result.get("status") == "not_performed":
+        return None
+    matches = result.get("matches") or []
+    output = {
+        "k": k,
+        "exactly": str(result["exactly"]),
+        "at_least": str(result["at_least"]),
+        "published": str(published),
+        "matches": matches,
+    }
+    execution = _execution(
+        source,
+        "exactly_vs_at_least",
+        {"count_column": headers[count_idx], "percentage_column": headers[pct_idx], "k": k},
+        output,
+        "Compara la definición publicada (exactamente k o al menos k) con la distribución de conteos.",
+        input_hash=input_hash,
+    )
+    if matches:
+        status, conclusion, comparability, question = (
+            "verified",
+            f"El porcentaje publicado coincide con la definición '{matches[0]}'.",
+            "equivalent",
+            "",
+        )
+    else:
+        status, conclusion, comparability = (
+            "discrepancy",
+            str(result.get("reason") or "La definición publicada no corresponde a exactamente-k ni a al-menos-k."),
+            "uncertain",
+        )
+        question = f"¿El porcentaje publicado corresponde a exactamente {k} o a al menos {k}?"
+    return DispatchOutcome(
+        rule_id="DEN-03",
+        status="consistent" if status == "verified" else "not_comparable",
+        technique="DEN-03",
+        execution=execution,
+        question=question,
+        check=_check(
+            claim_or_metric=f"Exactly {k} versus at least {k}",
+            data_used=source,
+            procedure="DEN-03 exactly_vs_at_least over the count distribution.",
+            recomputed_result=f"exactly={result['exactly']}; at_least={result['at_least']}",
+            published_result=f"{published}",
+            difference=f"k={k}",
+            conclusion=conclusion,
+            status=status,
+            execution_id=execution["execution_id"],
+            comparability=comparability,
+            comparability_reason="" if comparability == "equivalent" else "La definición exactly/at-least no coincide con el porcentaje publicado.",
+            metric_definition="Definition of the published percentage",
+            unit="%",
+            denominator=str(len(counts)),
+            calculation_method="share of counts equal to / at least k",
+        ),
+    )
+
+
+def _median_stratum_check(
+    headers: list[str], rows: list[list[str]], source: str, input_hash: str
+) -> DispatchOutcome | None:
+    """REC-07: median of stratum rates versus the pooled rate."""
+    numerator_idx = next(
+        (i for i, h in enumerate(headers) if any(k in h.lower() for k in ("event", "case", "affected", "positive", "death"))),
+        None,
+    )
+    denominator_idx = next(
+        (
+            i
+            for i, h in enumerate(headers)
+            if i != numerator_idx
+            and any(k in h.lower() for k in ("at_risk", "denominator", "total", "participants"))
+        ),
+        None,
+    )
+    if numerator_idx is None or denominator_idx is None:
+        return None
+    strata: list[tuple[int, int]] = []
+    for row in rows:
+        if numerator_idx < len(row) and denominator_idx < len(row):
+            numerator, denominator = _to_float(row[numerator_idx]), _to_float(row[denominator_idx])
+            if numerator is not None and denominator is not None and denominator > 0 and 0 <= numerator <= denominator:
+                strata.append((int(numerator), int(denominator)))
+    if len(strata) < 3:
+        return None
+    result = median_stratum_vs_global(strata)
+    if result.get("status") == "not_performed":
+        return None
+    differ = bool(result.get("differ"))
+    median_text = f"{float(result['median_of_strata']):.2f}"
+    pooled_text = f"{float(result['pooled']):.2f}"
+    output = {
+        "median_of_strata": median_text,
+        "pooled": pooled_text,
+        "strata": len(strata),
+        "differ": differ,
+    }
+    execution = _execution(
+        source,
+        "median_stratum_vs_global",
+        {"numerator_column": headers[numerator_idx], "denominator_column": headers[denominator_idx], "strata": len(strata)},
+        output,
+        "La mediana de tasas por estrato y la tasa agrupada son estimadores distintos; el paper debe definir cuál usa.",
+        input_hash=input_hash,
+    )
+    if differ:
+        status, conclusion, comparability = (
+            "discrepancy",
+            "La mediana de las tasas por estrato difiere de la tasa global agrupada.",
+            "uncertain",
+        )
+        question = "¿La tasa principal del paper es la mediana por estrato o la tasa global agrupada?"
+    else:
+        status, conclusion, comparability, question = (
+            "verified",
+            "La mediana por estrato y la tasa agrupada coinciden.",
+            "equivalent",
+            "",
+        )
+    return DispatchOutcome(
+        rule_id="REC-07",
+        status="consistent" if status == "verified" else "not_comparable",
+        technique="REC-07",
+        execution=execution,
+        question=question,
+        check=_check(
+            claim_or_metric="Median stratum rate versus pooled rate",
+            data_used=source,
+            procedure="REC-07 median_stratum_vs_global over numerator/denominator strata.",
+            recomputed_result=f"median_strata={median_text}; pooled={pooled_text}",
+            published_result="not declared",
+            difference=f"{abs(float(result['median_of_strata']) - float(result['pooled'])):.2f}",
+            conclusion=conclusion,
+            status=status,
+            execution_id=execution["execution_id"],
+            comparability=comparability,
+            comparability_reason="" if comparability == "equivalent" else "Mediana por estrato y tasa agrupada son estimadores distintos.",
+            metric_definition="Stratum-weighted rate versus median of stratum rates",
+            unit="%",
+            denominator=str(sum(d for _, d in strata)),
+            calculation_method="100*sum(n)/sum(d) versus median(100*n/d)",
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class TableRule:
     rule_id: str
@@ -614,6 +995,10 @@ class TableRule:
 TABLE_RULES: tuple[TableRule, ...] = (
     TableRule("REC-05", ("individual_values", "group_counts", "frequencies", "per_sample", "unknown"), _unique_key_check),
     TableRule("REC-03", ("individual_values", "group_counts", "frequencies"), _summary_stats_check),
+    TableRule("REC-04", ("per_sample",), _classification_check),
+    TableRule("DEN-02", ("group_counts", "frequencies", "unknown"), _union_check),
+    TableRule("DEN-03", ("group_counts", "unknown"), _exactly_at_least_check),
+    TableRule("REC-07", ("group_counts", "unknown"), _median_stratum_check),
 )
 
 
