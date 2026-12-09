@@ -129,11 +129,20 @@ def test_meigs_golden_checks_and_citations(tmp_path: Path) -> None:
     text = "\n".join(dossier["data_and_code_check"]["verified"] + dossier["data_and_code_check"]["failed"])
     assert "positive_LRs=[0.62, 1.04, 1.73]" in text
     assert "incident_diabetes_cases=255" in text
-    assert "17 (80.0)" in text
+    # An undeclared table denominator is recorded once as a non-comparable
+    # metric comparison, never as a confirmed discrepancy.
+    assert any(
+        "denominador" in json.dumps(m).lower()
+        and m.get("comparability") != "equivalent"
+        for m in dossier["metric_comparisons"]
+    )
     assert "4.1%" in text
-    assert "correction.pdf" not in (paper_out / "chunks.jsonl").read_text(encoding="utf-8")
+    # Corrections are permitted material inside the folder and are now indexed.
+    assert "correction.pdf" in (paper_out / "chunks.jsonl").read_text(encoding="utf-8")
     assert all(cit["verified"] for check in dossier["evidence_check"] for cit in check["citations"])
-    assert any("Supplementary appendix" in x for x in dossier["data_and_code_check"]["could_not_run"])
+    # The paper text never references a supplementary appendix: a README-only
+    # mention must not produce an availability warning.
+    assert not any("Supplementary appendix" in x for x in dossier["data_and_code_check"]["could_not_run"])
     assert any("controlled access" in x.lower() for x in dossier["data_and_code_check"]["could_not_run"])
 
 
@@ -176,7 +185,9 @@ def test_generic_data_checker_reports_untrusted_code_as_unassessed(tmp_path: Pat
 def test_prohibited_assessment_paths_and_titles_are_recognized(tmp_path: Path) -> None:
     from indexer import is_prohibited_assessment_file
 
-    assert is_prohibited_assessment_file(Path("supplements/correction.pdf"))
+    # Corrections/errata inside the paper folder are part of the paper package
+    # (hackathon rule 5a) and must be indexed; only third-party assessments are excluded.
+    assert not is_prohibited_assessment_file(Path("supplements/correction.pdf"))
     assert is_prohibited_assessment_file(Path("reviews/peer_review.txt"))
     assert is_prohibited_assessment_file(Path("analysis/reanalysis.R"))
     assert not is_prohibited_assessment_file(Path("supplements/table_s1.xlsx"))
@@ -207,7 +218,14 @@ def test_summary_clamp_and_disk_cache(tmp_path: Path) -> None:
     meta2 = run_pipeline(collection, out_dir, dry_run=True, use_cache=True)
     assert meta1["cache_hits"] == 0
     assert meta2["cache_hits"] == 1
-    assert set(meta1["claim_metrics"]) == {"total", "verified", "partially_supported", "contradicted", "cannot_be_assessed"}
+    assert set(meta1["claim_metrics"]) == {
+        "total", "verified", "partially_supported", "contradicted", "cannot_be_assessed",
+        "verdicts", "scientific_status",
+    }
+    verdicts = meta1["claim_metrics"]["verdicts"]
+    statuses = meta1["claim_metrics"]["scientific_status"]
+    assert sum(verdicts.values()) == meta1["claim_metrics"]["total"]
+    assert sum(statuses.values()) == meta1["claim_metrics"]["total"]
     assert set(meta1["evidence_validation"]) == {
         "total_candidates", "candidate_found", "location_verified", "text_verified",
         "relevance_verified", "supports_claim", "rejected",

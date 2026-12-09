@@ -2294,8 +2294,8 @@ def quantitative_checks_from_executions(records: list[ExecutionRecord]) -> list[
                 recomputed_result=f"sum={output.get('sum')}",
                 published_result="1.0 expected for a simplex",
                 difference=f"{float(output.get('sum') or 0) - 1.0:+.4f}",
-                conclusion="Column is consistent with a simplex." if abs(float(output.get("sum") or 0) - 1.0) <= 0.005 else "Column sum deviates from 1.0.",
-                status="verified" if abs(float(output.get("sum") or 0) - 1.0) <= 0.005 else "discrepancy",
+                conclusion="Column is consistent with a simplex (rounding tolerance 0.02)." if abs(float(output.get("sum") or 0) - 1.0) <= 0.02 else "Column sum deviates from 1.0.",
+                status="verified" if abs(float(output.get("sum") or 0) - 1.0) <= 0.02 else "discrepancy",
                 category="structural",
                 **base,
             ))

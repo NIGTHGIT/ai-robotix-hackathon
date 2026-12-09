@@ -955,9 +955,11 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
         root_pdfs = [p for p in paper_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"]
         main_pdf = root_pdfs[0] if len(root_pdfs) == 1 else (pdf_files[0] if pdf_files else None)
 
+    main_pages: list[str] = []
     if main_pdf:
         try:
             pages = extract_pdf_pages(main_pdf)
+            main_pages = pages
             report["generic_checks"].extend(
                 _generic_pdf_checks(
                     pages,
@@ -990,18 +992,25 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
     if any(k in readme_text for k in ("controlled access", "dbgap", "restricted access")):
         report["generic_checks"].append("UNASSESSED: Individual-level data are under controlled access; complete participant-level reproduction is not possible.")
 
-    supplement_pdfs = [p for p in pdf_files if "supplement" in p.name.lower() or "appendix" in p.name.lower()]
-    mentions_supplement = (
-        "supplement" in readme_text
-        or "appendix" in readme_text
-        or any(
-            "supplement" in p.name.lower() or "appendix" in p.name.lower()
-            for p in paper_dir.rglob("*")
-            if p.is_file()
+    supplement_reference = None
+    for page_idx, page_text in enumerate(main_pages, start=1):
+        match = re.search(
+            r"(?i)\b((?:supplementary?|supporting)\s+(?:appendix|material|information|table|figure)s?"
+            r"|appendix\s+[A-Z0-9]+)",
+            page_text or "",
         )
-    )
-    if not supplement_pdfs and mentions_supplement:
-        report["generic_checks"].append("UNASSESSED: Supplementary appendix PDF is unavailable; its contents cannot be evaluated.")
+        if match:
+            supplement_reference = (match.group(1).strip(), page_idx)
+            break
+    supplement_files = [
+        p for p in paper_dir.rglob("*")
+        if p.is_file() and any(k in p.name.lower() for k in ("supplement", "appendix", "supporting"))
+    ]
+    if supplement_reference and not supplement_files:
+        report["generic_checks"].append(
+            f"UNASSESSED: {supplement_reference[0]} referenced on PDF p. {supplement_reference[1]} "
+            "is not in the folder; its contents cannot be evaluated."
+        )
 
     if not any(p.suffix.lower() in {".r", ".py", ".sh", ".ipynb", ".m", ".jl"} for p in paper_dir.rglob("*")):
         report["r_and_code_checks"].append("No analysis code supplied; full computational reproduction cannot be assessed.")
