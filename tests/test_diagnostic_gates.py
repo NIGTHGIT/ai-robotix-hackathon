@@ -114,3 +114,13 @@ def test_appendix_warning_only_when_paper_text_references_it(tmp_path: Path):
 
     not_referenced = inspect_paper_assets(make_paper("not_referenced", "This paper reports its main results."))
     assert not any("referenced on PDF p." in item for item in not_referenced["generic_checks"])
+
+
+def test_citation_claim_relation_accepts_llm_variants():
+    from models import Citation
+
+    base = dict(chunk_id="p::paper::p1::c0", source_file="paper.pdf", location="p. 1", evidence_quote="quote")
+    assert Citation(**base, claim_relation="contextual").claim_relation == "insufficient"
+    assert Citation(**base, claim_relation="support").claim_relation == "supports"
+    assert Citation(**base, claim_relation="not_supported").claim_relation == "insufficient"
+    assert Citation(**base, claim_relation="partially-support").claim_relation == "partially_supports"

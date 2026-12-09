@@ -377,6 +377,30 @@ class EvidenceValidationEvent(BaseModel):
     rationale: str = ""
 
 
+_CLAIM_RELATION_ALIASES: dict[str, str] = {
+    "not_supported": "insufficient",
+    "unsupported": "insufficient",
+    "does_not_support": "insufficient",
+    "support": "supports",
+    "supported": "supports",
+    "partial": "partially_supports",
+    "partially": "partially_supports",
+    "partially_support": "partially_supports",
+    "context": "insufficient",
+    "contextual": "insufficient",
+    "background": "insufficient",
+    "contradict": "contradicts",
+    "contradicted": "contradicts",
+    "unrelated": "irrelevant",
+    "not_relevant": "irrelevant",
+    "insufficient_evidence": "insufficient",
+    "unclear": "insufficient",
+    "none": "insufficient",
+    "not_found": "unlocated",
+    "missing": "unlocated",
+}
+
+
 class Citation(BaseModel):
     """Exact traceable reference to an indexed chunk and verbatim quote."""
 
@@ -397,6 +421,11 @@ class Citation(BaseModel):
     line_end: int | None = None
     why_relevant: str | None = None
     normalized_quote: str | None = None
+    # Exact span of the verified quote inside the cited chunk text. These
+    # offsets let the inspector highlight the same literal match the backend
+    # verified, without re-implementing every normalization rule in the UI.
+    quote_char_start: int | None = None
+    quote_char_end: int | None = None
     evidence_type: Literal["pdf_text", "tabular_data", "code", "supplement", "unknown"] | None = None
     claim_relation: Literal["supports", "partially_supports", "contradicts", "irrelevant", "insufficient", "unlocated"] | None = None
     validation_result: Literal[
@@ -443,6 +472,25 @@ class Citation(BaseModel):
     source_correct: bool = False
     claim_relevant: bool = False
     claim_supported: bool = False
+    # Metadata audit flags: a corrected/relocated source or a section mismatch
+    # is recorded separately and never silently treated as a grounding match.
+    source_relocated: bool = False
+    location_section_verified: bool = True
+    # How the quote was retrieved (literal text, term search, BM25, semantic).
+    # Semantic similarity alone never verifies a citation.
+    match_type: Literal["literal", "terms", "bm25", "semantic", "ocr_snapped", "none"] = "none"
+
+    @field_validator("claim_relation", mode="before")
+    @classmethod
+    def _normalize_claim_relation(cls, value: object) -> object:
+        if value is None or value == "":
+            return None
+        return _coerce_choice(
+            value,
+            _CLAIM_RELATION_ALIASES,
+            ("supports", "partially_supports", "contradicts", "irrelevant", "insufficient", "unlocated"),
+            default="insufficient",
+        )
 
 
 EvidenceStateType = Literal[
@@ -479,6 +527,7 @@ class EvidenceCandidate(BaseModel):
     source_correct: bool = False
     location_correct: bool = False
     claim_supported: bool = False
+    match_type: Literal["literal", "terms", "bm25", "semantic", "ocr_snapped", "none"] = "none"
 
 
 class CanonicalClaimRecord(BaseModel):
@@ -516,8 +565,27 @@ class DossierIndicators(BaseModel):
     not_assessable_claims: int = 0
     total_references: int = 0
     located_references: int = 0
+    literal_references: int = 0
+    grounded_references: int = 0
     verified_references: int = 0
+    directly_supporting_references: int = 0
     directly_supporting_claims: int = 0
+
+
+class VerificationControl(BaseModel):
+    """Applicability ledger entry for one quantitative control.
+
+    ``applicability`` says whether the control *could* be evaluated for this
+    paper; ``status`` says what happened. A control that is not applicable, or
+    impossible to evaluate for lack of data, must never be counted as failed.
+    """
+
+    control_id: str
+    name: str
+    applicability: Literal["applicable", "not_applicable", "cannot_evaluate"] = "cannot_evaluate"
+    status: Literal["passed", "failed", "not_evaluated", "inconclusive"] = "not_evaluated"
+    evidence: str = ""
+    reason: str = ""
 
 
 class DataVerificationLevel(BaseModel):
@@ -541,6 +609,11 @@ class DataVerificationLevel(BaseModel):
     difference: str = ""
     status: str = "not_performed"
     individual_data_available: bool = False
+    # What proves the level ran (deterministic engine output, execution log, ...)
+    # and what it cannot establish. A level without provenance is not complete.
+    provenance: str = ""
+    limitations: str = ""
+    controls: list[VerificationControl] = Field(default_factory=list)
 
 
 class SampleDiscrepancyRecord(BaseModel):
@@ -574,6 +647,43 @@ class InternalContradiction(BaseModel):
     severity: Literal["high", "medium", "low"] = "high"
     resolution_status: Literal["unresolved", "reconciled", "flagged_for_authors"] = "unresolved"
     explanation: str = ""
+
+
+class CorrectionRecord(BaseModel):
+    """One correction/erratum statement found inside the paper folder."""
+
+    correction_id: str
+    correction_file: str
+    location: str = ""
+    statement: str = ""
+    paper_says: str = ""
+    status: Literal["already_applied", "not_applied_in_this_copy", "cannot_map"] = "cannot_map"
+    affected_claim_ids: list[str] = Field(default_factory=list)
+    citation: Citation | None = None
+
+
+class RecommendationDriver(BaseModel):
+    """One reason behind an editorial recommendation, linked to a registered artifact."""
+
+    driver_id: str = ""
+    kind: Literal["finding", "claim", "metric", "internal_contradiction", "audit_limitation"] = "finding"
+    reference: str = ""
+    severity: Literal["high", "medium", "low"] = "medium"
+    category: Literal["scientific", "methodological", "statistical", "editorial", "documentation"] = "editorial"
+    statement: str = ""
+    counted_once: bool = True
+
+
+class RecommendationExplanation(BaseModel):
+    """Structured, reconstructable explanation of why a recommendation was chosen."""
+
+    recommendation: Literal["Accept", "Minor revision", "Major revision", "Reject"] = "Minor revision"
+    confidence: ConfidenceType = "Medium"
+    policy_version: str = "phase17.v1"
+    drivers: list[RecommendationDriver] = Field(default_factory=list)
+    excluded: list[RecommendationDriver] = Field(default_factory=list)
+    severity_summary: dict[str, int] = Field(default_factory=dict)
+    rationale: str = ""
 
 
 class ConfidenceBreakdown(BaseModel):
@@ -615,6 +725,7 @@ class ContextCoverageStats(BaseModel):
     omitted_from_initial_context: int = 0
     later_recovered_chunks: int = 0
     uncovered_claims: int = 0
+    initial_selection_note: str = ""
 
 
 class RunManifest(BaseModel):
@@ -632,7 +743,9 @@ class RunManifest(BaseModel):
 
 
 VerificationCategory = Literal["structural", "quantitative", "methodological", "computational"]
-VerificationStatus = Literal["satisfactory", "discrepancy", "inconclusive", "not_performed", "execution_error"]
+VerificationStatus = Literal[
+    "satisfactory", "discrepancy", "inconclusive", "not_performed", "execution_error", "informational"
+]
 FindingType = Literal[
     "confirmed_error",
     "confirmed_contradiction",
@@ -743,6 +856,9 @@ class VerificationRecord(BaseModel):
     details: str = ""
     metric_comparison_id: str | None = None
     finding_type: FindingType | None = None
+    # Canonical outcome (decision.QUANTITATIVE_OUTCOMES), shared by the
+    # register, findings, indicators and dashboard.
+    outcome: str = ""
 
     @field_validator("category", mode="before")
     @classmethod
@@ -760,7 +876,7 @@ class VerificationRecord(BaseModel):
         return _coerce_choice(
             value,
             _VERIFICATION_STATUS_ALIASES,
-            ("satisfactory", "discrepancy", "inconclusive", "not_performed", "execution_error"),
+            ("satisfactory", "discrepancy", "inconclusive", "not_performed", "execution_error", "informational"),
             default="inconclusive",
         )
 
@@ -795,6 +911,7 @@ class VerificationSummary(BaseModel):
     inconclusive: int = 0
     not_performed: int = 0
     execution_errors: int = 0
+    informational: int = 0
     by_category: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
@@ -890,6 +1007,12 @@ class Finding(BaseModel):
     explanation: str = ""
     recommended_action: str = ""
     origin: Literal["deterministic", "reviewer"] = "reviewer"
+    # Relationships and lifecycle: a merged finding keeps its evidence in the
+    # surviving finding; a related finding stays independent.
+    related_finding_ids: list[str] = Field(default_factory=list)
+    merged_finding_ids: list[str] = Field(default_factory=list)
+    affected_claim_ids: list[str] = Field(default_factory=list)
+    resolution_status: Literal["open", "merged", "related", "resolved"] = "open"
 
     @field_validator("finding_type", mode="before")
     @classmethod
@@ -936,6 +1059,15 @@ class EvidenceRecovery(BaseModel):
     verdict_before: VerdictType = "Cannot be assessed"
     verdict_after: VerdictType = "Cannot be assessed"
     explanation: str = ""
+    # One consolidated record per claim/sub-claim, with its attempt history.
+    subclaim_id: str = ""
+    attempts: list[dict[str, str]] = Field(default_factory=list)
+    candidates_found: int = 0
+    candidates_discarded: int = 0
+    evidences_grounded: int = 0
+    evidences_relevant: int = 0
+    subclaims_supported: int = 0
+    verdict_changed: bool = False
 
     @field_validator("outcome", mode="before")
     @classmethod
@@ -1036,6 +1168,27 @@ class ClaimCheck(BaseModel):
         )
 
 
+class ExecutionRecord(BaseModel):
+    """Structured provenance for one deterministic quantitative operation.
+
+    A record proves *what ran* (operation and parameters), *on which input*
+    (source file and input hash), *producing what* (output), and *with which
+    software* (engine version and timestamp). A dossier result may only claim a
+    recalculation when it references one of these records.
+    """
+
+    execution_id: str
+    source_file: str
+    input_hash: str = ""
+    operation: str
+    parameters: dict[str, object] = Field(default_factory=dict)
+    output: dict[str, object] = Field(default_factory=dict)
+    execution_timestamp: str = ""
+    software_version: str = ""
+    execution_status: Literal["success", "failed", "skipped", "error"] = "success"
+    limitations: str = ""
+
+
 class QuantitativeCheck(BaseModel):
     """Independent deterministic or statistical verification against supplied data."""
 
@@ -1049,6 +1202,10 @@ class QuantitativeCheck(BaseModel):
     status: Literal["verified", "discrepancy", "not_reproducible"] = "verified"
     category: VerificationCategory = "quantitative"
     comparison_id: str | None = None
+    execution_id: str | None = Field(
+        default=None,
+        description="References an ExecutionRecord; required for a real recalculation.",
+    )
     metric_definition: str = ""
     unit: str = ""
     denominator: str = ""
@@ -1100,6 +1257,7 @@ class DataCodeCheck(BaseModel):
     failed: list[str] = Field(default_factory=list)
     could_not_run: list[str] = Field(default_factory=list)
     quantitative_checks: list[QuantitativeCheck] = Field(default_factory=list)
+    execution_records: list[ExecutionRecord] = Field(default_factory=list)
     reproducible_with_available_data: list[str] = Field(default_factory=list)
     missing_for_full_reproduction: list[str] = Field(default_factory=list)
 
@@ -1184,6 +1342,8 @@ class ReviewDossier(BaseModel):
     claim_changelog: ClaimChangeLog | None = None
     recommendation_basis: list[str] = Field(default_factory=list)
     is_assisted_recommendation: bool = True
+    recommendation_explanation: RecommendationExplanation | None = None
+    correction_register: list[CorrectionRecord] = Field(default_factory=list)
     internal_contradictions: list[InternalContradiction] = Field(default_factory=list)
     context_coverage: ContextCoverageStats | None = None
     confidence_breakdown: ConfidenceBreakdown | None = None
