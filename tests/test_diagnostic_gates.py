@@ -124,3 +124,26 @@ def test_citation_claim_relation_accepts_llm_variants():
     assert Citation(**base, claim_relation="support").claim_relation == "supports"
     assert Citation(**base, claim_relation="not_supported").claim_relation == "insufficient"
     assert Citation(**base, claim_relation="partially-support").claim_relation == "partially_supports"
+
+
+def test_simplex_skips_grouped_rows_but_not_frequency_column_names(tmp_path: Path):
+    from data_checker import _generic_csv_checks
+
+    grouped = tmp_path / "grouped.csv"
+    grouped.write_text(
+        "group,people,reported_e4_allele_frequency\nAffected,30,0.50\nControls,91,0.16\n",
+        encoding="utf-8",
+    )
+    executions: list = []
+    _generic_csv_checks(grouped, "grouped.csv", executions=executions)
+    assert not any(e["operation"] == "simplex_sum" for e in executions)
+
+    allele = tmp_path / "allele.csv"
+    allele.write_text(
+        "allele,case_frequency,control_frequency\nE2,0.04,0.10\nE3,0.44,0.73\nE4,0.52,0.16\n",
+        encoding="utf-8",
+    )
+    executions = []
+    findings = _generic_csv_checks(allele, "allele.csv", executions=executions)
+    assert any(e["operation"] == "simplex_sum" for e in executions)
+    assert not any(item.startswith("PROBLEM:") for item in findings)

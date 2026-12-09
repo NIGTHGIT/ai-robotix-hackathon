@@ -341,7 +341,9 @@ def _generic_csv_checks(
     # Only meaningful for one exhaustive set. A table with grouping columns may
     # stack distinct groups (cases + controls), so summing a column would be wrong.
     has_grouping = any(
-        any(k in header.lower() for k in ("group", "case", "control", "status", "cohort"))
+        header.strip().lower()
+        in {"group", "groups", "status", "cohort", "case", "cases", "control", "controls", "class", "category", "arm"}
+        or header.strip().lower().endswith(("_group", "_status", "_cohort", "_arm"))
         for header in headers
     )
     for col in headers:
