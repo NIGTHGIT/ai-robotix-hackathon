@@ -85,7 +85,14 @@ def cleanup_old_sessions(uploads_dir: Path = UPLOADS_DIR, max_age_seconds: int =
 
 
 def _load_json(path: Path) -> dict | list:
-    return json.loads(path.read_text(encoding="utf-8"))
+    """Read a JSON artifact, tolerating empty or partially-written files."""
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+        if not text:
+            return {}
+        return json.loads(text)
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def _load_chunks(path: Path) -> dict[str, dict]:
@@ -746,6 +753,7 @@ def _run_background_audit(
     run_id: str,
 ) -> None:
     """Execute a run while updating its durable history row and per-run snapshots."""
+    _load_dotenv(override=True)
     paper_dirs = discover_paper_dirs(collection_dir)
     started = time.perf_counter()
     prov = resolve_provider(model_name)
@@ -1006,6 +1014,33 @@ def make_handler(out_dir: Path):
                     "metrics": metrics,
                     "available_runs": [{"run_id": r.get("run_id"), "title": r.get("title"), "mode": r.get("mode")} for r in hist_runs if (hist_root / str(r.get("run_id") or "")).is_dir()],
                     "comparison": comparison,
+                })
+                return
+
+            if req_path == "/api/benchmarks":
+                from benchmark import compare_benchmarks
+
+                bench_root = out_dir / ".benchmarks"
+                records: list[dict] = []
+                if bench_root.is_dir():
+                    # Accept both a single benchmark at .benchmarks/benchmark.json
+                    # and one directory per retained benchmark.
+                    bench_files = [bench_root / "benchmark.json"] + sorted(
+                        bench_root.glob("*/benchmark.json"), reverse=True
+                    )
+                    for bench_file in bench_files:
+                        if not bench_file.is_file():
+                            continue
+                        try:
+                            records.append(json.loads(bench_file.read_text(encoding="utf-8")))
+                        except Exception:
+                            continue
+                comparison = compare_benchmarks(records[0], records[1]) if len(records) >= 2 else None
+                self._send_json({
+                    "available": bool(records),
+                    "benchmarks": records[:10],
+                    "comparison": comparison,
+                    "measurement_note": "Tiempo y tokens: medidos. Costo USD: estimado a partir de los tokens y el precio del modelo.",
                 })
                 return
 

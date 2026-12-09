@@ -22,6 +22,7 @@ import {
 import type { Citation, PerPaperStat, ReviewDossier } from "../types";
 import { confidenceKey, type TFunc } from "../i18n";
 import { ConfidenceBadge, ContingencyBadge, StatusBadge, statusKind } from "../components/Badge";
+import { PrecisionPanel } from "../components/PrecisionPanel";
 import { formatCost, safeArray } from "../lib/format";
 import { cn } from "@/lib/utils";
 import { shortTitle } from "./CollectionView";
@@ -185,16 +186,6 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
 
   const title = meta?.title || shortTitle(paper.paper_id);
 
-  const shortLoc = (cit: Citation) => {
-    const file = cit.source_file.split("/").pop() || cit.source_file;
-    if (cit.pdf_page != null) return `${file} · p. ${cit.pdf_page}`;
-    if (cit.line_start != null) {
-      const span = cit.line_end && cit.line_end !== cit.line_start ? `L${cit.line_start}-${cit.line_end}` : `L${cit.line_start}`;
-      return `${file} · ${span}`;
-    }
-    return `${file} · ${cit.location}`;
-  };
-
   const citationChip = (cit: Citation, citations: Citation[], idx: number) => (
     <Button
       key={`${cit.chunk_id}-${idx}`}
@@ -212,8 +203,8 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
     >
       {cit.verified ? <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" /> : <CircleHelp className="size-3.5 shrink-0" aria-hidden="true" />}
       <span className="truncate">
-        {shortLoc(cit)}
-        {cit.evidence_quote ? ` · “${cit.evidence_quote.slice(0, 48).trim()}...”` : ""}
+        {cit.source_file} · {cit.location}
+        {cit.evidence_quote ? ` — “${cit.evidence_quote.slice(0, 48).trim()}...”` : ""}
       </span>
       <span className="shrink-0 font-semibold underline decoration-current/50 underline-offset-2">
         Leer más
@@ -293,8 +284,10 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
         </Alert>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-[250px_1fr]">
-        <aside className="lg:sticky lg:top-20 lg:self-start" aria-label={t("toc_label")}>
+      <PrecisionPanel paper={paper} t={t} onInspect={onInspect} />
+
+      <div className="grid min-w-0 gap-4 lg:grid-cols-[250px_1fr]">
+        <aside className="min-w-0 lg:sticky lg:top-20 lg:self-start" aria-label={t("toc_label")}>
           <Card className="gap-0 overflow-hidden py-2">
             <div className="px-3 pb-2 text-[10px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">{t("toc_label")}</div>
             <nav className="flex gap-1 overflow-x-auto px-2 pb-1 lg:block lg:space-y-0.5 lg:overflow-visible">
@@ -362,7 +355,7 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
                 <MousePointerClick className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" /> {t("inspector_hint")}
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {(["supported", "partial", "not", "cannot"] as const).map((kind) => (
+                {(["supported", "not", "cannot"] as const).map((kind) => (
                   <span key={kind} className="inline-flex items-center gap-1 rounded-full border border-border/60 bg-background/30 px-2 py-0.5 text-[10px] text-muted-foreground">
                     <span className={cn("size-1.5 rounded-full", VERDICT_BAR[kind])} aria-hidden="true" />
                     {t(`verdict_${kind}`)}
@@ -375,11 +368,19 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
               <div className="mb-3 grid gap-2 rounded-xl border border-border/60 bg-muted/20 p-3 text-xs sm:grid-cols-2">
                 <div>
                   <div className="font-semibold">{paper.indicators.total_claims} afirmaciones analizadas</div>
-                  <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+                  <div className="mt-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">Veredictos finales</div>
+                  <div className="flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+                    <span>Verificadas: <strong className="text-foreground">{verdictCounts.supported}</strong></span>
+                    <span>· Contradichas: <strong className="text-foreground">{verdictCounts.not}</strong></span>
+                    <span>· No evaluables: <strong className="text-foreground">{verdictCounts.cannot}</strong></span>
+                  </div>
+                  <div className="mt-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">Estado científico interno</div>
+                  <div className="flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
                     <span>Respaldadas: <strong className="text-foreground">{paper.indicators.supported_claims}</strong></span>
                     <span>· Parciales: <strong className="text-foreground">{paper.indicators.partially_supported_claims}</strong></span>
                     <span>· Contradichas: <strong className="text-foreground">{paper.indicators.contradicted_claims}</strong></span>
-                    <span>· Insuf./No eval.: <strong className="text-foreground">{paper.indicators.insufficient_evidence_claims + paper.indicators.not_assessable_claims}</strong></span>
+                    <span>· Insuficientes: <strong className="text-foreground">{paper.indicators.insufficient_evidence_claims}</strong></span>
+                    <span>· No evaluables: <strong className="text-foreground">{paper.indicators.not_assessable_claims}</strong></span>
                   </div>
                 </div>
                 <div>

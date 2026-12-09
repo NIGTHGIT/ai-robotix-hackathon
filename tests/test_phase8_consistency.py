@@ -123,8 +123,11 @@ def test_topic_aware_question_deduplication_preserves_distinct_topics():
         recommendation_rationale="Base.",
     )
     refine_editorial_recommendation_and_questions(dos)
-    # 2 denominator duplicates merged into 1, plus 1 reproduction + 1 generalization = 3
-    assert len(dos.questions_for_authors) == 3
+    # 2 denominator duplicates merged into 1, plus 1 generalization = 2.
+    # The code question is dropped: the paper does not mention available code,
+    # so it is recorded as an audit limitation instead (Phase 17 rule 4G).
+    assert len(dos.questions_for_authors) == 2
+    assert not any("code" in q.lower() for q in dos.questions_for_authors)
 
 
 @pytest.mark.skipif(not PAPERS_DIR.is_dir(), reason="Sample papers directory not present")

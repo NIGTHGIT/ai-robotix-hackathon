@@ -25,6 +25,7 @@ function normalizeText(text: string): string {
     .replace(/\u00ad/g, "")
     .replace(/[–—−]/g, "-")
     .replace(/\s+/g, " ")
+    .replace(/\s*([=<>])\s*/g, "$1")
     .trim()
     .toLowerCase();
 }
@@ -60,11 +61,28 @@ function normalizeWithMap(text: string): { norm: string; map: number[] } {
     lastWasSpace = false;
     i += 1;
   }
+  // Mirror backend operator typography: "P = 0.01" -> "p=0.01".
+  let compactNorm = "";
+  const compactMap: number[] = [];
+  for (let j = 0; j < norm.length; j += 1) {
+    const ch = norm[j];
+    if (ch === " ") {
+      const prev = compactNorm[compactNorm.length - 1];
+      let k = j + 1;
+      while (k < norm.length && norm[k] === " ") k += 1;
+      const next = norm[k];
+      if (prev === "=" || prev === "<" || prev === ">" || next === "=" || next === "<" || next === ">") {
+        continue;
+      }
+    }
+    compactNorm += ch;
+    compactMap.push(map[j]);
+  }
   let start = 0;
-  let end = norm.length;
-  while (start < end && norm[start] === " ") start += 1;
-  while (end > start && norm[end - 1] === " ") end -= 1;
-  return { norm: norm.slice(start, end), map: map.slice(start, end) };
+  let end = compactNorm.length;
+  while (start < end && compactNorm[start] === " ") start += 1;
+  while (end > start && compactNorm[end - 1] === " ") end -= 1;
+  return { norm: compactNorm.slice(start, end), map: compactMap.slice(start, end) };
 }
 
 function locateQuote(rawText: string, quote: string): { start: number; end: number } | null {
@@ -92,30 +110,39 @@ export function EvidenceInspector({ open, paperId, citations, initialIndex, chun
   const cit = citations[idx];
   const chunk = cit ? chunks[cit.chunk_id] : undefined;
   const rawText = chunk?.text || "";
-  const pdfPage = cit?.pdf_page || chunk?.page || 1;
+  const pdfPage = cit?.pdf_page ?? chunk?.page ?? null;
   const isPdf = (cit?.source_file || "").toLowerCase().endsWith(".pdf");
   const encodedPath = cit ? cit.source_file.split("/").map(encodeURIComponent).join("/") : "";
-  const fileUrl = cit ? `/api/file/${encodeURIComponent(paperId)}/${encodedPath}#page=${pdfPage}` : "";
+  const fileUrl = cit ? `/api/file/${encodeURIComponent(paperId)}/${encodedPath}#page=${pdfPage ?? 1}` : "";
   const go = (next: number) => {
     setIdx(Math.max(0, Math.min(citations.length - 1, next)));
     setShowPdf(false);
   };
 
+  const exactMatch = (() => {
+    if (!cit || cit.quote_char_start == null || cit.quote_char_end == null) return null;
+    const start = cit.quote_char_start;
+    const end = cit.quote_char_end;
+    if (start < 0 || end <= start || end > rawText.length) return null;
+    return { start, end };
+  })();
+  const quoteMatch = cit?.evidence_quote
+    ? exactMatch ?? locateQuote(rawText, cit.evidence_quote)
+    : null;
+
   const highlight = () => {
     if (!rawText) return t("no_data");
-    if (!cit?.evidence_quote) return rawText;
-    const match = locateQuote(rawText, cit.evidence_quote);
-    if (!match) return rawText;
+    if (!quoteMatch) return rawText;
     return (
       <>
-        {rawText.slice(0, match.start)}
-        <mark className="evidence-mark">{rawText.slice(match.start, match.end)}</mark>
-        {rawText.slice(match.end)}
+        {rawText.slice(0, quoteMatch.start)}
+        <mark className="evidence-mark">{rawText.slice(quoteMatch.start, quoteMatch.end)}</mark>
+        {rawText.slice(quoteMatch.end)}
       </>
     );
   };
 
-  const quoteFound = Boolean(rawText && cit?.evidence_quote && locateQuote(rawText, cit.evidence_quote));
+  const quoteFound = Boolean(rawText && cit?.evidence_quote && quoteMatch);
 
   useEffect(() => {
     if (!open) return;
@@ -175,8 +202,12 @@ export function EvidenceInspector({ open, paperId, citations, initialIndex, chun
                 <dd className="min-w-0 break-all">{cit.source_file || t("no_data")}</dd>
                 <dt className="font-semibold">{t("section_label")}</dt>
                 <dd>{chunk?.section || t("no_data")}</dd>
-                <dt className="font-semibold">{t("page_label")}</dt>
-                <dd>PDF {pdfPage}{cit.printed_page ? ` · ${t("printed_page_short")} ${cit.printed_page}` : ""}</dd>
+                {isPdf && (
+                  <>
+                    <dt className="font-semibold">{t("page_label")}</dt>
+                    <dd>PDF {pdfPage ?? 1}{cit.printed_page ? ` · ${t("printed_page_short")} ${cit.printed_page}` : ""}</dd>
+                  </>
+                )}
                 <dt className="font-semibold">{t("figure_label")}</dt>
                 <dd>{cit.figure_table || t("no_data")}</dd>
                 <dt className="font-semibold">{t("lines_label")}</dt>
@@ -185,7 +216,7 @@ export function EvidenceInspector({ open, paperId, citations, initialIndex, chun
 
               <div>
                 <h3 className="mb-1.5 text-xs font-semibold tracking-wider text-muted-foreground uppercase">{t("evidence_label")}</h3>
-                <div ref={evidenceRef} className="max-h-64 overflow-y-auto rounded-lg border bg-muted/30 p-4 text-sm leading-relaxed whitespace-pre-wrap">
+                <div ref={evidenceRef} className="max-h-64 overflow-y-auto rounded-lg border bg-muted/30 p-4 text-sm leading-relaxed break-all whitespace-pre-wrap">
                   {highlight()}
                 </div>
                 {rawText && !quoteFound && cit.evidence_quote && (

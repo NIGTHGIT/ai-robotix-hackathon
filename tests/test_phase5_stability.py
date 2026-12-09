@@ -129,10 +129,10 @@ REGRESSION_CASES = [
     (
         "07_strittmatter_beta_amyloid",
         "03_Strittmatter_1993_APOE_Alzheimers",
-        "README.md",
-        None,
-        "high-avidity binding to beta-amyloid",
-        "Apolipoprotein E showed high-avidity binding to beta-amyloid.",
+        "paper.pdf",
+        3,
+        "Antiserum to ApoE stained amyloid plaques in tissues from Alzheimer disease patients",
+        "ApoE was localized in amyloid plaques of Alzheimer disease patients.",
     ),
     (
         "08_parsons_idh1_12pct",
@@ -163,8 +163,8 @@ REGRESSION_CASES = [
         "05_Mathys_2019_Alzheimers_Single_Cell",
         "data/supplementary_table_02.xlsx",
         None,
-        "differential expression analysis for excitatory neurons",
-        "Differential expression analysis was performed for excitatory neurons across 48 individuals.",
+        "Bulk p-value rank enrichment test for DEGs identified in snRNA data",
+        "A bulk p-value rank enrichment test compared snRNA differential expression with bulk data.",
     ),
     (
         "12_mathys_sex_metadata",

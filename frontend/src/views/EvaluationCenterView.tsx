@@ -98,6 +98,74 @@ export interface StabilityPayload {
   } | null;
 }
 
+export interface BenchmarkVariabilityEntry {
+  mean: number;
+  stdev: number;
+  min: number;
+  max: number;
+}
+
+export interface BenchmarkRecord {
+  benchmark_id: string;
+  created_at: string;
+  engine_version: string;
+  git_commit: string;
+  model: string;
+  provider: string;
+  prompt_version: string;
+  documents_hash: string;
+  run_config?: { repeats?: number; dry_run?: boolean };
+  repetitions: Array<{
+    run_id: string;
+    elapsed_seconds?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+    cost_usd?: number;
+    questions_count?: number;
+    claim_metrics?: { total?: number; verified?: number; cannot_be_assessed?: number };
+  }>;
+  variability: {
+    cost_usd?: BenchmarkVariabilityEntry;
+    elapsed_seconds?: BenchmarkVariabilityEntry;
+    verified_claims?: BenchmarkVariabilityEntry;
+    cannot_be_assessed?: BenchmarkVariabilityEntry;
+    grounding_rate?: BenchmarkVariabilityEntry;
+    questions_count?: BenchmarkVariabilityEntry;
+    verdict_consistency?: number | null;
+    subclaim_stability?: number | null;
+    evidence_stability?: number | null;
+    recommendation_agreement?: number | null;
+    confidence_variance?: number | null;
+  };
+  errors?: Array<{ repetition: number; error: string }>;
+}
+
+export interface BenchmarkComparison {
+  comparable: boolean;
+  blockers: string[];
+  same_documents: boolean;
+  same_configuration: boolean;
+  code_changed: boolean;
+  engine_a?: string;
+  engine_b?: string;
+  deltas: Record<string, {
+    a_mean: number;
+    b_mean: number;
+    delta: number;
+    observed_variability: number;
+    exceeds_variability: boolean;
+    direction: string;
+  }>;
+  interpretation: string;
+}
+
+export interface BenchmarkPayload {
+  available: boolean;
+  benchmarks: BenchmarkRecord[];
+  comparison: BenchmarkComparison | null;
+  measurement_note?: string;
+}
+
 export interface BenchmarkIntegrity {
   version: string;
   date: string;
@@ -130,7 +198,15 @@ interface AuditMetricsPayload {
     papers_count?: number;
     elapsed_seconds?: number;
     cost_usd?: number;
-    claim_metrics?: Record<string, number>;
+    claim_metrics?: {
+      total?: number;
+      verified?: number;
+      partially_supported?: number;
+      contradicted?: number;
+      cannot_be_assessed?: number;
+      verdicts?: Record<string, number>;
+      scientific_status?: Record<string, number>;
+    };
     evidence_validation?: Record<string, number>;
     citation_validation?: Record<string, { numerator: number; denominator: number }>;
     quantitative_validation?: Record<string, { numerator: number; denominator: number }>;
@@ -145,12 +221,46 @@ interface AuditMetricsPayload {
       pre_publication_passed: { numerator: number; denominator: number };
     };
     verification_level_metrics?: Record<string, { papers_with_level: number; performed: number; not_performed: number }>;
+    provenance_metrics?: {
+      executions_total: number;
+      executions_linked: number;
+      quantitative_checks: number;
+      checks_with_execution: number;
+      operations: Record<string, number>;
+    };
+    control_applicability_metrics?: Record<string, number>;
+    evidence_match_metrics?: {
+      literal: number;
+      terms: number;
+      bm25: number;
+      semantic: number;
+      none: number;
+      rejected: number;
+      rejection_reasons: Record<string, number>;
+    };
     per_paper?: Record<string, {
       verified_citations?: number;
       total_citations?: number;
-      claim_metrics?: Record<string, number>;
+      claim_metrics?: {
+        total?: number;
+        verified?: number;
+        partially_supported?: number;
+        contradicted?: number;
+        cannot_be_assessed?: number;
+        verdicts?: Record<string, number>;
+        scientific_status?: Record<string, number>;
+      };
       verification_levels?: Record<string, { performed: boolean; status: string }>;
+      reference_metrics?: {
+        total?: number;
+        located?: number;
+        literal?: number;
+        grounded?: number;
+        direct_support?: number;
+      };
+      quantitative_outcomes?: Record<string, number>;
     }>;
+    quantitative_outcomes?: Record<string, number>;
   };
 }
 
@@ -313,6 +423,7 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [activeCriterionId, setActiveCriterionId] = useState<string>("dossier_quality");
   const [auditMetrics, setAuditMetrics] = useState<AuditMetricsPayload | null>(null);
+  const [benchmarks, setBenchmarks] = useState<BenchmarkPayload | null>(null);
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -373,6 +484,10 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
     fetch("/api/eval/performance")
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => { if (j) setPerfData(j); })
+      .catch(() => {});
+    fetch("/api/benchmarks")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: BenchmarkPayload | null) => { if (j) setBenchmarks(j); })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -540,7 +655,8 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
           <CardContent className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {[
-                [lang === "es" ? "Afirmaciones" : "Claims", `${auditMetrics.metrics.claim_metrics?.total ?? 0}`, `${lang === "es" ? "respaldadas" : "supported"}: ${auditMetrics.metrics.claim_metrics?.verified ?? 0} · ${lang === "es" ? "parciales" : "partial"}: ${auditMetrics.metrics.claim_metrics?.partially_supported ?? 0} · ${lang === "es" ? "contradichas" : "contradicted"}: ${auditMetrics.metrics.claim_metrics?.contradicted ?? 0} · ${lang === "es" ? "no evaluables" : "not assessable"}: ${auditMetrics.metrics.claim_metrics?.cannot_be_assessed ?? 0}`],
+                [lang === "es" ? "Afirmaciones" : "Claims", `${auditMetrics.metrics.claim_metrics?.total ?? 0}`, `${lang === "es" ? "verificadas" : "verified"}: ${auditMetrics.metrics.claim_metrics?.verified ?? 0} · ${lang === "es" ? "contradichas" : "contradicted"}: ${auditMetrics.metrics.claim_metrics?.contradicted ?? 0} · ${lang === "es" ? "no evaluables" : "not assessable"}: ${auditMetrics.metrics.claim_metrics?.cannot_be_assessed ?? 0}`],
+                [lang === "es" ? "Estado científico interno" : "Internal scientific status", `${auditMetrics.metrics.claim_metrics?.scientific_status?.partially_supported ?? auditMetrics.metrics.claim_metrics?.partially_supported ?? 0} ${lang === "es" ? "parciales" : "partial"}`, `${lang === "es" ? "respaldadas" : "supported"}: ${auditMetrics.metrics.claim_metrics?.scientific_status?.supported ?? 0} · ${lang === "es" ? "insuficientes" : "insufficient"}: ${auditMetrics.metrics.claim_metrics?.scientific_status?.insufficient_evidence ?? 0} · ${lang === "es" ? "no evaluables" : "not assessable"}: ${auditMetrics.metrics.claim_metrics?.scientific_status?.not_assessable ?? 0}`],
                 [lang === "es" ? "Citas localizadas literalmente" : "Literally located citations", `${Object.values(auditMetrics.metrics.per_paper || {}).reduce((sum, p) => sum + (p.verified_citations || 0), 0)} / ${Object.values(auditMetrics.metrics.per_paper || {}).reduce((sum, p) => sum + (p.total_citations || 0), 0)}`, lang === "es" ? "ubicación y texto; no equivale a respaldo científico" : "location and text; not scientific support"],
                 [lang === "es" ? "Candidatos de evidencia" : "Evidence candidates", `${auditMetrics.metrics.evidence_validation?.total_candidates ?? 0}`, `${lang === "es" ? "ubicación" : "location"}: ${auditMetrics.metrics.evidence_validation?.location_verified ?? 0} · ${lang === "es" ? "texto" : "text"}: ${auditMetrics.metrics.evidence_validation?.text_verified ?? 0} · ${lang === "es" ? "relación" : "relation"}: ${auditMetrics.metrics.evidence_validation?.relevance_verified ?? 0}`],
                 [lang === "es" ? "Reproducción computacional" : "Computational reproduction", `${auditMetrics.metrics.verification_level_metrics?.computational_reproduction?.performed ?? 0} / ${auditMetrics.metrics.verification_level_metrics?.computational_reproduction?.papers_with_level ?? 0}`, lang === "es" ? "artículos con ejecución de código reportada" : "papers reporting code execution"],
@@ -615,6 +731,85 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
                 </div>
               </div>
             )}
+            {(auditMetrics.metrics.provenance_metrics || auditMetrics.metrics.control_applicability_metrics || auditMetrics.metrics.evidence_match_metrics) && (
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-muted-foreground">
+                  {lang === "es" ? "Procedencia estructurada y aplicabilidad de controles" : "Structured provenance & control applicability"}
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  {auditMetrics.metrics.provenance_metrics && (
+                    <div className="rounded-md border p-2 text-xs">
+                      <div className="text-muted-foreground">{lang === "es" ? "Ejecuciones deterministas" : "Deterministic executions"}</div>
+                      <div className="font-semibold">{auditMetrics.metrics.provenance_metrics.executions_total}</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {lang === "es" ? "vinculadas" : "linked"}: {auditMetrics.metrics.provenance_metrics.executions_linked} · {lang === "es" ? "chequeos" : "checks"}: {auditMetrics.metrics.provenance_metrics.checks_with_execution}/{auditMetrics.metrics.provenance_metrics.quantitative_checks}
+                      </div>
+                    </div>
+                  )}
+                  {auditMetrics.metrics.control_applicability_metrics && (
+                    <div className="rounded-md border p-2 text-xs">
+                      <div className="text-muted-foreground">{lang === "es" ? "Controles Nivel 2" : "Level 2 controls"}</div>
+                      <div className="font-semibold">
+                        {auditMetrics.metrics.control_applicability_metrics.passed ?? 0} / {auditMetrics.metrics.control_applicability_metrics.applicable ?? 0}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {lang === "es" ? "fallidos" : "failed"}: {auditMetrics.metrics.control_applicability_metrics.failed ?? 0} · {lang === "es" ? "no aplicables" : "not applicable"}: {auditMetrics.metrics.control_applicability_metrics.not_applicable ?? 0}
+                      </div>
+                    </div>
+                  )}
+                  {auditMetrics.metrics.evidence_match_metrics && (
+                    <div className="rounded-md border p-2 text-xs">
+                      <div className="text-muted-foreground">{lang === "es" ? "Evidencias por coincidencia" : "Evidence by match type"}</div>
+                      <div className="font-semibold">literal: {auditMetrics.metrics.evidence_match_metrics.literal} · bm25: {auditMetrics.metrics.evidence_match_metrics.bm25}</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {lang === "es" ? "semántica" : "semantic"}: {auditMetrics.metrics.evidence_match_metrics.semantic} · {lang === "es" ? "rechazadas" : "rejected"}: {auditMetrics.metrics.evidence_match_metrics.rejected}
+                      </div>
+                    </div>
+                  )}
+                  {auditMetrics.metrics.verification_level_metrics && (
+                    <div className="rounded-md border p-2 text-xs">
+                      <div className="text-muted-foreground">{lang === "es" ? "Niveles completados" : "Completed levels"}</div>
+                      <div className="font-semibold">
+                        L2 {auditMetrics.metrics.verification_level_metrics.quantitative_consistency?.performed ?? 0} · L3 {auditMetrics.metrics.verification_level_metrics.independent_recalculation?.performed ?? 0} · L4 {auditMetrics.metrics.verification_level_metrics.computational_reproduction?.performed ?? 0}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">{lang === "es" ? "artículos con nivel completado" : "papers with level completed"}</div>
+                    </div>
+                  )}
+                  {auditMetrics.metrics.quantitative_outcomes && (
+                    <div className="rounded-md border p-2 text-xs">
+                      <div className="text-muted-foreground">{lang === "es" ? "Resultados cuantitativos" : "Quantitative outcomes"}</div>
+                      <div className="font-semibold">
+                        {auditMetrics.metrics.quantitative_outcomes.confirmed_discrepancy ?? 0} {lang === "es" ? "discrepancias confirmadas" : "confirmed discrepancies"}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {lang === "es" ? "no comparables" : "not comparable"}: {auditMetrics.metrics.quantitative_outcomes.not_comparable ?? 0} · {lang === "es" ? "insuficientes" : "insufficient"}: {auditMetrics.metrics.quantitative_outcomes.insufficient_information ?? 0} · {lang === "es" ? "no realizadas" : "not performed"}: {auditMetrics.metrics.quantitative_outcomes.not_performed ?? 0} · {lang === "es" ? "errores" : "errors"}: {auditMetrics.metrics.quantitative_outcomes.execution_error ?? 0}
+                      </div>
+                    </div>
+                  )}
+                  {(() => {
+                    const refs = Object.values(auditMetrics.metrics.per_paper || {}).reduce(
+                      (acc, paper) => {
+                        const metrics = paper.reference_metrics || {};
+                        acc.total += metrics.total ?? 0;
+                        acc.located += metrics.located ?? 0;
+                        acc.literal += metrics.literal ?? 0;
+                        acc.grounded += metrics.grounded ?? 0;
+                        acc.direct += metrics.direct_support ?? 0;
+                        return acc;
+                      },
+                      { total: 0, located: 0, literal: 0, grounded: 0, direct: 0 },
+                    );
+                    return (
+                      <div className="rounded-md border p-2 text-xs">
+                        <div className="text-muted-foreground">{lang === "es" ? "Referencias" : "References"}</div>
+                        <div className="font-semibold">{refs.grounded} / {refs.total} {lang === "es" ? "con grounding" : "grounded"}</div>
+                        <div className="text-[11px] text-muted-foreground">{lang === "es" ? "localizadas" : "located"}: {refs.located} · {lang === "es" ? "literales" : "literal"}: {refs.literal} · {lang === "es" ? "respaldo directo" : "direct support"}: {refs.direct}</div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+            )}
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead><tr className="border-b text-left text-muted-foreground"><th className="py-2 pr-3">{lang === "es" ? "Artículo" : "Paper"}</th><th className="py-2 pr-3">{lang === "es" ? "Afirmaciones (total / no evaluables)" : "Claims (total / not assessable)"}</th><th className="py-2 pr-3">{lang === "es" ? "Citas verificadas literalmente / total" : "Literally verified citations / total"}</th></tr></thead>
@@ -626,6 +821,122 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
           </CardContent>
         </Card>
       )}
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">{lang === "es" ? "Benchmark reproducible" : "Reproducible benchmark"}</CardTitle>
+          <CardDescription>
+            {benchmarks?.measurement_note
+              || (lang === "es"
+                ? "Repeticiones controladas sobre los mismos documentos y configuración. Tiempo y tokens medidos; costo estimado."
+                : "Controlled repetitions over the same documents and configuration. Time and tokens measured; cost estimated.")}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {!benchmarks?.available ? (
+            <p className="text-xs text-muted-foreground">
+              {lang === "es"
+                ? "Sin benchmarks registrados. Ejecuta `make benchmark COLLECTION=./collection REPEATS=3` (o añade DRY_RUN=--dry-run)."
+                : "No benchmarks recorded. Run `make benchmark COLLECTION=./collection REPEATS=3` (or add DRY_RUN=--dry-run)."}
+            </p>
+          ) : (
+            <>
+              {benchmarks.benchmarks.slice(0, 1).map((record) => (
+                <div key={record.benchmark_id} className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <Badge variant="outline">{record.engine_version}</Badge>
+                    <Badge variant="outline">{record.model}</Badge>
+                    <Badge variant="outline">{record.run_config?.repeats ?? record.repetitions.length} {lang === "es" ? "repeticiones" : "repetitions"}</Badge>
+                    {record.run_config?.dry_run && <Badge variant="outline">dry-run</Badge>}
+                    <span className="font-mono text-muted-foreground">{record.git_commit?.slice(0, 10) || "no commit"}</span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b text-left text-muted-foreground">
+                          <th className="py-2 pr-3">{lang === "es" ? "Métrica" : "Metric"}</th>
+                          <th className="py-2 pr-3">{lang === "es" ? "Media" : "Mean"}</th>
+                          <th className="py-2 pr-3">{lang === "es" ? "Desv." : "Stdev"}</th>
+                          <th className="py-2 pr-3">Min</th>
+                          <th className="py-2 pr-3">Max</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {([
+                          { label: lang === "es" ? "Costo USD (estimado)" : "Cost USD (estimated)", stats: record.variability.cost_usd },
+                          { label: lang === "es" ? "Tiempo s (medido)" : "Time s (measured)", stats: record.variability.elapsed_seconds },
+                          { label: lang === "es" ? "Afirmaciones verificadas" : "Verified claims", stats: record.variability.verified_claims },
+                          { label: lang === "es" ? "No evaluables" : "Not assessable", stats: record.variability.cannot_be_assessed },
+                          { label: "Grounding", stats: record.variability.grounding_rate },
+                          { label: lang === "es" ? "Preguntas" : "Questions", stats: record.variability.questions_count },
+                        ] as Array<{ label: string; stats?: BenchmarkVariabilityEntry }>).map((row) => (
+                          <tr key={row.label} className="border-b last:border-0">
+                            <td className="py-1.5 pr-3">{row.label}</td>
+                            <td className="py-1.5 pr-3 font-mono">{row.stats?.mean ?? "—"}</td>
+                            <td className="py-1.5 pr-3 font-mono">{row.stats?.stdev ?? "—"}</td>
+                            <td className="py-1.5 pr-3 font-mono">{row.stats?.min ?? "—"}</td>
+                            <td className="py-1.5 pr-3 font-mono">{row.stats?.max ?? "—"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+                    <span>{lang === "es" ? "Consistencia de veredictos" : "Verdict consistency"}: <strong className="text-foreground">{record.variability.verdict_consistency ?? "—"}</strong></span>
+                    <span>{lang === "es" ? "Estabilidad de subafirmaciones" : "Sub-claim stability"}: <strong className="text-foreground">{record.variability.subclaim_stability ?? "—"}</strong></span>
+                    <span>{lang === "es" ? "Estabilidad de evidencias" : "Evidence stability"}: <strong className="text-foreground">{record.variability.evidence_stability ?? "—"}</strong></span>
+                  </div>
+                  {record.errors && record.errors.length > 0 && (
+                    <div className="text-[11px] text-rose-600">{record.errors.map((error) => error.error).join("; ")}</div>
+                  )}
+                </div>
+              ))}
+              {benchmarks.comparison && (
+                <div className="rounded-lg border p-3 text-xs">
+                  <div className="mb-1 flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">{lang === "es" ? "Comparación de versiones" : "Version comparison"}</span>
+                    <Badge
+                      variant="outline"
+                      className={benchmarks.comparison.comparable ? "border-emerald-500/40 text-emerald-700" : "border-amber-500/40 text-amber-700"}
+                    >
+                      {benchmarks.comparison.comparable ? (lang === "es" ? "comparable" : "comparable") : (lang === "es" ? "no comparable" : "not comparable")}
+                    </Badge>
+                    <span className="text-muted-foreground">{benchmarks.comparison.engine_a} → {benchmarks.comparison.engine_b}</span>
+                    {benchmarks.comparison.code_changed && <Badge variant="outline">{lang === "es" ? "código distinto" : "code changed"}</Badge>}
+                  </div>
+                  <p className="text-muted-foreground">{benchmarks.comparison.interpretation}</p>
+                  <div className="mt-2 overflow-x-auto">
+                    <table className="w-full">
+                      <thead>
+                        <tr className="border-b text-left text-muted-foreground">
+                          <th className="py-1 pr-3">{lang === "es" ? "Métrica" : "Metric"}</th>
+                          <th className="py-1 pr-3">A</th>
+                          <th className="py-1 pr-3">B</th>
+                          <th className="py-1 pr-3">Δ</th>
+                          <th className="py-1 pr-3">{lang === "es" ? "Variabilidad" : "Variability"}</th>
+                          <th className="py-1 pr-3">{lang === "es" ? "¿Supera el ruido?" : "Exceeds noise?"}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {Object.entries(benchmarks.comparison.deltas).map(([key, delta]) => (
+                          <tr key={key} className="border-b last:border-0">
+                            <td className="py-1 pr-3">{key}</td>
+                            <td className="py-1 pr-3 font-mono">{delta.a_mean}</td>
+                            <td className="py-1 pr-3 font-mono">{delta.b_mean}</td>
+                            <td className={`py-1 pr-3 font-mono ${delta.direction === "better" ? "text-emerald-600" : delta.direction === "worse" ? "text-rose-600" : ""}`}>{delta.delta}</td>
+                            <td className="py-1 pr-3 font-mono">{delta.observed_variability}</td>
+                            <td className="py-1 pr-3">{delta.exceeds_variability ? (lang === "es" ? "sí" : "yes") : (lang === "es" ? "no (ruido)" : "no (noise)")}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </CardContent>
+      </Card>
 
       {loading && !activeRun ? (
         <Card className="p-8 text-center text-sm text-muted-foreground">Cargando historial de evaluaciones...</Card>

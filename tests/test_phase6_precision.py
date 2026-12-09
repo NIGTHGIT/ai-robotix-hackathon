@@ -13,6 +13,7 @@ from models import (
     ClaimCheck,
     DataCodeCheck,
     EvidenceChunk,
+    ExecutionRecord,
     Finding,
     QuantitativeCheck,
     ReportingGaps,
@@ -213,7 +214,10 @@ def test_4_independent_dossier_indicators_separate_cits_from_claims():
     assert ind.total_claims == 2
     assert ind.supported_claims == 1
     assert ind.not_assessable_claims == 1
-    assert ind.total_references == 1  # only verified citations remain in check.citations
+    # Proposed references include the rejected candidate; only one is verified.
+    assert ind.total_references == 2
+    assert ind.located_references == 2
+    assert ind.verified_references == 1
     assert ind.directly_supporting_claims == 1
 
 
@@ -227,6 +231,19 @@ def test_5_three_level_verification_and_sample_discrepancies():
         ],
         data_and_code_check=DataCodeCheck(
             verified=["data/table_3_model_discrimination.csv"],
+            execution_records=[
+                ExecutionRecord(
+                    execution_id="EX-figure1b0001",
+                    source_file="data/figure_1b.csv",
+                    input_hash="1234abcd",
+                    operation="chi2_contingency_2xn",
+                    parameters={"column": "cases"},
+                    output={"total": 255},
+                    execution_timestamp="2026-12-08T00:00:00+00:00",
+                    software_version="test",
+                    execution_status="success",
+                )
+            ],
             quantitative_checks=[
                 QuantitativeCheck(
                     claim_or_metric="Incident cases",
@@ -240,6 +257,7 @@ def test_5_three_level_verification_and_sample_discrepancies():
                     category="quantitative",
                     population="2434 participants",
                     calculation_method="sum(cases)",
+                    execution_id="EX-figure1b0001",
                 )
             ],
         ),
@@ -254,7 +272,7 @@ def test_5_three_level_verification_and_sample_discrepancies():
             SampleSizeInvestigation(population="Incident cases", sample_size="255", location="Figure 1B", analysis_use="Diabetes events", assessment="different_populations"),
         ],
     )
-    build_three_level_verification(dos, {"csv_checks": ["PASS: data/figure_1b.csv"], "r_and_code_checks": ["No code supplied"]})
+    build_three_level_verification(dos, {"csv_checks": ["PASS: data/figure_1b.csv total cases 255"], "r_and_code_checks": ["No code supplied"]})
     assert len(dos.verification_levels) == 4
     assert [lvl.level for lvl in dos.verification_levels] == [
         "documental_validation",
@@ -267,6 +285,13 @@ def test_5_three_level_verification_and_sample_discrepancies():
     assert dos.verification_levels[3].performed is False
     assert dos.verification_levels[3].status == "not_reproducible"
     assert "no se suministró código ejecutable" in dos.verification_levels[3].method.lower()
+
+    # Without an execution record, the same documented check is not a recalculation.
+    dos.data_and_code_check.execution_records = []
+    dos.data_and_code_check.quantitative_checks[0].execution_id = None
+    build_three_level_verification(dos, {"csv_checks": ["PASS: data/figure_1b.csv"], "r_and_code_checks": ["No code supplied"]})
+    assert dos.verification_levels[2].performed is False
+    assert dos.verification_levels[2].status == "not_performed"
 
     # A supplied table alone is not an independent recalculation.
     no_recalculation = ReviewDossier(

@@ -329,5 +329,9 @@ def test_calibrated_recommendation_does_not_force_major_for_missing_code_and_ded
     )
     refine_editorial_recommendation_and_questions(dos)
     assert dos.recommendation == "Minor revision"
-    assert len(dos.questions_for_authors) == 2
+    # Only the reclassification questions survive (deduplicated): the paper does
+    # not reference a supplementary appendix or available code, so those
+    # questions are audit limitations, not author questions (Phase 17 rule 4G).
+    assert len(dos.questions_for_authors) == 1
+    assert not any("supplement" in q.lower() or "appendix" in q.lower() for q in dos.questions_for_authors)
 

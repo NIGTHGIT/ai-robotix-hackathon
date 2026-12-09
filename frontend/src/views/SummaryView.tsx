@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowUpRight, Database, Download, FileQuestion, FileText, Network, ShieldCheck, Sparkles } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, Database, Download, FileQuestion, FileText, GitCompare, ListChecks, Network, Scale, ShieldCheck, Sparkles } from "lucide-react";
 import type { DashboardData } from "../types";
 import type { TFunc } from "../i18n";
 import { ContingencyBadge, StatusBadge } from "../components/Badge";
@@ -52,6 +52,42 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
   const conflicts = safeArray(cs.conflicting_findings);
   const shared = safeArray(cs.shared_data_studies);
   const further = safeArray(cs.further_evidence_needed);
+  const verification = cs.verification_overview || {};
+  const findingOverview = cs.finding_overview || {};
+  const comparability = safeArray(cs.comparability_notes);
+  const economics = safeArray(cs.economic_analysis_notes);
+  const findingCount = Object.values(findingOverview).reduce((sum, count) => sum + count, 0);
+  const hasPrecision =
+    Object.keys(verification).length > 0 ||
+    Object.keys(findingOverview).length > 0 ||
+    comparability.length > 0 ||
+    economics.length > 0;
+  const precisionKpis = [
+    {
+      label: t("precision_verifications"),
+      value: `${verification.executed ?? 0}/${verification.total ?? 0}`,
+      icon: ShieldCheck,
+      tone: "border-blue-500/25 bg-blue-500/10 text-blue-600 dark:text-blue-300",
+    },
+    {
+      label: t("precision_discrepancies"),
+      value: String(verification.discrepancies ?? 0),
+      icon: AlertTriangle,
+      tone: "border-rose-500/25 bg-rose-500/10 text-rose-600 dark:text-rose-300",
+    },
+    {
+      label: t("precision_inconclusive"),
+      value: String(verification.inconclusive ?? 0),
+      icon: FileQuestion,
+      tone: "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-300",
+    },
+    {
+      label: t("precision_findings"),
+      value: String(findingCount),
+      icon: ListChecks,
+      tone: "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-300",
+    },
+  ];
 
   const contingencyIds = new Set<string>();
   papers.forEach((p) => {
@@ -192,6 +228,83 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
         </Alert>
       )}
 
+      {hasPrecision && (
+        <Card className="gap-3 py-5">
+          <CardHeader className="px-5">
+            <div className="flex items-center gap-3">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary">
+                <ShieldCheck className="size-4" aria-hidden="true" />
+              </span>
+              <div className="flex-1">
+                <CardTitle className="text-base">{t("precision_title")}</CardTitle>
+                <CardDescription>{t("precision_sub")}</CardDescription>
+              </div>
+              <Badge variant="secondary" className="font-mono text-[11px]">{verification.total ?? 0}</Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-4 px-5">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {precisionKpis.map(({ label, value, icon: Icon, tone }) => (
+                <div key={label} className="rounded-xl border border-border/60 bg-background/30 p-3">
+                  <div className="flex items-center gap-1.5 text-[9px] font-semibold tracking-[0.1em] text-muted-foreground uppercase">
+                    <span className={`flex size-5 items-center justify-center rounded-md border ${tone}`}>
+                      <Icon className="size-3" aria-hidden="true" />
+                    </span>
+                    <span className="truncate">{label}</span>
+                  </div>
+                  <div className="mt-1 text-xl font-bold tracking-tight">{value}</div>
+                </div>
+              ))}
+            </div>
+            <div className="grid items-start gap-3 md:grid-cols-2">
+              <div className="rounded-xl border border-border/60 bg-background/30 p-3">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <ListChecks className="size-3.5 text-violet-500" aria-hidden="true" />
+                  {t("precision_findings")}
+                </div>
+                {Object.keys(findingOverview).length > 0 ? (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {Object.entries(findingOverview).sort(([a], [b]) => a.localeCompare(b)).map(([type, count]) => (
+                      <Badge key={type} variant="outline" className="rounded-full text-[10px] font-normal">
+                        {type}: {count}
+                      </Badge>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-2 text-xs text-muted-foreground">{t("precision_empty")}</p>
+                )}
+              </div>
+              <div className="rounded-xl border border-border/60 bg-background/30 p-3">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <GitCompare className="size-3.5 text-cyan-500" aria-hidden="true" />
+                  {t("precision_comparisons")}
+                </div>
+                {comparability.length > 0 ? (
+                  <ul className="mt-2 space-y-1 text-[11px] leading-relaxed text-muted-foreground">
+                    {comparability.slice(0, 5).map((note, idx) => (
+                      <li key={idx} className="line-clamp-3">{note}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-2 text-xs text-muted-foreground">{t("precision_empty")}</p>
+                )}
+              </div>
+            </div>
+            {economics.length > 0 && (
+              <div className="rounded-xl border border-border/60 bg-background/30 p-3">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <Scale className="size-3.5 text-amber-500" aria-hidden="true" />
+                  {t("precision_economics")}
+                </div>
+                <ul className="mt-2 space-y-1 text-[11px] leading-relaxed text-muted-foreground">
+                  {economics.slice(0, 5).map((note, idx) => <li key={idx} className="line-clamp-3">{note}</li>)}
+                </ul>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       {!hasSummary ? (
         <Card className="py-10 text-center">
           <CardContent className="px-6">
@@ -302,6 +415,7 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
             </div>
           </CardHeader>
           <CardContent className="px-5">
+            <div className="overflow-x-auto">
             <Table>
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
@@ -338,6 +452,7 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
                 ))}
               </TableBody>
             </Table>
+            </div>
           </CardContent>
         </Card>
       )}

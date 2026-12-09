@@ -29,17 +29,16 @@ CODE_EXTS = {".r", ".py", ".sh", ".m", ".jl"}
 TEXT_NAMES = {"DESCRIPTION", "LICENSE", "README"}
 
 _PROHIBITED_ASSESSMENT_PARTS = re.compile(
-    r"(?:^|[^a-z0-9])(?:correction|errat(?:um|a)?|retraction|replication|reanalysis|peer[ _-]?review|commentary)(?:$|[^a-z0-9])",
+    r"(?:^|[^a-z0-9])(?:retraction|replication|reanalysis|peer[ _-]?review|commentary)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
 _PROHIBITED_ASSESSMENT_TITLE = re.compile(
-    r"^(?:author\s+correction|correction\s+(?:to|of|for)\b|errat(?:um|a)\b|retraction\b|"
-    r"peer\s+review(?:\s+report)?\b|reviewer\s+(?:report|comments?)\b|response\s+to\s+reviewers\b|"
+    r"^(?:peer\s+review(?:\s+report)?\b|reviewer\s+(?:report|comments?)\b|response\s+to\s+reviewers\b|"
     r"commentary\b|replication\s+(?:study|of)\b|reanalysis\s+(?:of|study)\b)",
     re.IGNORECASE,
 )
 _PROHIBITED_ASSESSMENT_REFERENCE = re.compile(
-    r"(?:correction|errat(?:um|a)?|retraction|replication|reanalysis|peer[ _-]?review|commentary)"
+    r"(?:retraction|replication|reanalysis|peer[ _-]?review|commentary)"
     r"[^\n]{0,160}\.(?:pdf|md|txt|html?)\b",
     re.IGNORECASE,
 )

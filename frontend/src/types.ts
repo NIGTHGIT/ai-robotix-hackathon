@@ -11,6 +11,9 @@ export interface Citation {
   line_start?: number | null;
   line_end?: number | null;
   why_relevant?: string | null;
+  normalized_quote?: string | null;
+  quote_char_start?: number | null;
+  quote_char_end?: number | null;
   verified: boolean;
 }
 
@@ -51,6 +54,114 @@ export interface InconsistencyItem {
   explanation: string;
   severity: "high" | "medium" | "low";
   confidence: "High" | "Medium" | "Low";
+}
+
+export interface VerificationRecord {
+  check_id: string;
+  category: "structural" | "quantitative" | "methodological" | "computational" | string;
+  status: "satisfactory" | "discrepancy" | "inconclusive" | "not_performed" | "execution_error" | string;
+  description: string;
+  method?: string;
+  source?: string;
+  details?: string;
+  metric_comparison_id?: string | null;
+  finding_type?: string | null;
+}
+
+export interface VerificationSummary {
+  total: number;
+  executed: number;
+  satisfactory: number;
+  discrepancies: number;
+  inconclusive: number;
+  not_performed: number;
+  execution_errors: number;
+  by_category?: Record<string, Record<string, number>>;
+}
+
+export interface VerificationRegister {
+  records: VerificationRecord[];
+  summary: VerificationSummary;
+}
+
+export interface MetricSpec {
+  metric_name?: string;
+  value?: string;
+  definition?: string;
+  unit?: string;
+  denominator?: string;
+  population?: string;
+  sample_size?: string;
+  statistical_model?: string;
+  subgroup?: string;
+  follow_up_period?: string;
+  inclusion_criteria?: string;
+  calculation_method?: string;
+  aggregation_level?: string;
+  confidence_interval?: string;
+  document_version?: string;
+  source_location?: string;
+}
+
+export interface MetricComparison {
+  comparison_id?: string;
+  published: MetricSpec;
+  recomputed: MetricSpec;
+  comparability: "equivalent" | "not_equivalent" | "uncertain" | "not_applicable" | string;
+  comparability_reason?: string;
+  difference_category?: string;
+  differences?: string[];
+  status: "consistent" | "discrepancy" | "not_comparable" | "inconclusive" | string;
+  explanation?: string;
+  citations?: Citation[];
+}
+
+export interface SampleSizeInvestigation {
+  investigation_id?: string;
+  population?: string;
+  sample_size?: string;
+  location?: string;
+  analysis_use?: string;
+  exclusions?: string;
+  subcohort?: string;
+  assessment: "consistent" | "different_populations" | "apparent_discrepancy" | "confirmed_contradiction" | "insufficient_info" | string;
+  explanation?: string;
+  citations?: Citation[];
+}
+
+export interface EconomicAnalysisItem {
+  analysis_id?: string;
+  claimed_type: string;
+  evidence_quote?: string;
+  citations?: Citation[];
+  components_present?: string[];
+  assessment: "supported" | "partially_supported" | "not_supported" | "cannot_be_assessed" | string;
+  explanation?: string;
+}
+
+export interface Finding {
+  finding_id?: string;
+  finding_type: string;
+  statement: string;
+  evidence_source?: string;
+  locations?: string[];
+  citations?: Citation[];
+  severity: "high" | "medium" | "low" | string;
+  confidence: "High" | "Medium" | "Low" | string;
+  explanation?: string;
+  recommended_action?: string;
+  origin?: string;
+}
+
+export interface EvidenceRecovery {
+  claim_id?: string;
+  claim_text?: string;
+  outcome: "not_needed" | "evidence_found" | "no_evidence" | "insufficient_evidence" | "not_searched" | string;
+  searched_scope?: string[];
+  candidate_citations?: Citation[];
+  verdict_before: string;
+  verdict_after: string;
+  explanation?: string;
 }
 
 export interface ReviewDossier {
@@ -102,6 +213,12 @@ export interface ReviewDossier {
     status: string;
     individual_data_available: boolean;
   }>;
+  verification_register?: VerificationRegister | null;
+  metric_comparisons?: MetricComparison[];
+  sample_size_investigations?: SampleSizeInvestigation[];
+  economic_analysis?: EconomicAnalysisItem[];
+  findings?: Finding[];
+  evidence_recovery?: EvidenceRecovery[];
 }
 
 export interface EvidenceChunk {
@@ -141,6 +258,8 @@ export interface PerPaperStat {
     partially_supported: number;
     contradicted: number;
     cannot_be_assessed: number;
+    verdicts?: Record<string, number>;
+    scientific_status?: Record<string, number>;
   };
   evidence_validation?: Record<string, number>;
   verification_levels?: Record<string, { performed: boolean; status: string }>;
@@ -172,6 +291,8 @@ export interface RunMetrics {
     partially_supported: number;
     contradicted: number;
     cannot_be_assessed: number;
+    verdicts?: Record<string, number>;
+    scientific_status?: Record<string, number>;
   };
   evidence_validation?: Record<string, number>;
   verification_level_metrics?: Record<string, { papers_with_level: number; performed: number; not_performed: number }>;
@@ -206,6 +327,10 @@ export interface CollectionSummary {
   shared_data_studies?: string[];
   further_evidence_needed?: string[];
   overall_notes?: string;
+  comparability_notes?: string[];
+  verification_overview?: Record<string, number>;
+  finding_overview?: Record<string, number>;
+  economic_analysis_notes?: string[];
 }
 
 export interface DashboardData {

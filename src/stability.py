@@ -10,7 +10,7 @@ import statistics
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from data_checker import inspect_paper_assets
 from indexer import index_paper_folder
@@ -25,7 +25,7 @@ from models import (
     ScientificStatusType,
 )
 from reviewer import build_collection_summary, review_paper_dry_run
-from verifier import verify_dossier_grounding
+from verifier import normalize_quote, verify_dossier_grounding
 
 PROMPT_VERSION = "2026-12-07.phase5.v1"
 
@@ -353,6 +353,7 @@ def compare_two_runs(run_a_dir: Path, run_b_dir: Path, run_a_id: str = "A", run_
     jaccards: list[float] = []
     v_agrees: list[float] = []
     c_agrees: list[float] = []
+    sub_agrees: list[float] = []
     rec_matches = 0
     conf_changes = 0
 
@@ -363,6 +364,11 @@ def compare_two_runs(run_a_dir: Path, run_b_dir: Path, run_a_id: str = "A", run_
             per_paper.append({"paper_id": pid, "status": "missing_in_one_run"})
             continue
         aligned = align_claims_between_runs(da.evidence_check, db.evidence_check, paper_id=pid)
+        subs_a = {normalize_claim_text(s.text) for c in da.evidence_check for s in c.subclaims}
+        subs_b = {normalize_claim_text(s.text) for c in db.evidence_check for s in c.subclaims}
+        sub_union = subs_a | subs_b
+        sub_agreement = len(subs_a & subs_b) / len(sub_union) if sub_union else 1.0
+        sub_agrees.append(sub_agreement)
         rec_same = da.recommendation == db.recommendation
         conf_same = da.confidence == db.confidence
         if rec_same:
@@ -384,6 +390,8 @@ def compare_two_runs(run_a_dir: Path, run_b_dir: Path, run_a_id: str = "A", run_
         })
 
     n_papers = len([p for p in per_paper if "matched" in p])
+    verified_a = sum(1 for d in dos_a.values() for c in d.evidence_check for cit in c.citations if cit.verified)
+    verified_b = sum(1 for d in dos_b.values() for c in d.evidence_check for cit in c.citations if cit.verified)
     return {
         "run_a_id": run_a_id,
         "run_b_id": run_b_id,
@@ -391,8 +399,13 @@ def compare_two_runs(run_a_dir: Path, run_b_dir: Path, run_a_id: str = "A", run_
         "claim_set_jaccard": round(sum(jaccards) / len(jaccards), 4) if jaccards else 0.0,
         "verdict_agreement": round(sum(v_agrees) / len(v_agrees), 4) if v_agrees else 0.0,
         "citation_agreement": round(sum(c_agrees) / len(c_agrees), 4) if c_agrees else 0.0,
+        "subclaim_agreement": round(sum(sub_agrees) / len(sub_agrees), 4) if sub_agrees else 1.0,
         "recommendation_agreement": round(rec_matches / n_papers, 4) if n_papers else 0.0,
         "confidence_changes": conf_changes,
+        "question_count_a": sum(len(d.questions_for_authors) for d in dos_a.values()),
+        "question_count_b": sum(len(d.questions_for_authors) for d in dos_b.values()),
+        "verified_references_a": verified_a,
+        "verified_references_b": verified_b,
         "cost_a": rm_a.get("cost_usd", rm_a.get("total_cost_usd", 0.0)),
         "cost_b": rm_b.get("cost_usd", rm_b.get("total_cost_usd", 0.0)),
         "time_a": rm_a.get("wall_time_seconds", 0.0),
@@ -413,12 +426,14 @@ def compute_stability_metrics(run_dirs: list[Path], run_ids: list[str] | None = 
     pairwise_jaccards: list[float] = []
     pairwise_verdict: list[float] = []
     pairwise_cit: list[float] = []
+    pairwise_sub: list[float] = []
     for i in range(len(loaded)):
         for j in range(i + 1, len(loaded)):
             comp = compare_two_runs(run_dirs[i], run_dirs[j], ids[i], ids[j])
             pairwise_jaccards.append(comp["claim_set_jaccard"])
             pairwise_verdict.append(comp["verdict_agreement"])
             pairwise_cit.append(comp["citation_agreement"])
+            pairwise_sub.append(comp["subclaim_agreement"])
 
     # Evidence location accuracy & recommendation/confidence consistency
     verified_cits = 0
@@ -456,6 +471,7 @@ def compute_stability_metrics(run_dirs: list[Path], run_ids: list[str] | None = 
 
     costs = [float(rm.get("cost_usd", rm.get("total_cost_usd", 0.0)) or 0.0) for _, rm in loaded]
     times = [float(rm.get("wall_time_seconds", 0.0) or 0.0) for _, rm in loaded]
+    question_counts = [sum(len(d.questions_for_authors) for d in dos.values()) for dos, _ in loaded]
     tokens = [
         int(rm.get("input_tokens", rm.get("total_input_tokens", 0)) or 0)
         + int(rm.get("output_tokens", rm.get("total_output_tokens", 0)) or 0)
@@ -469,7 +485,10 @@ def compute_stability_metrics(run_dirs: list[Path], run_ids: list[str] | None = 
         "papers": all_papers,
         "claim_set_jaccard": round(sum(pairwise_jaccards) / len(pairwise_jaccards), 4) if pairwise_jaccards else 1.0,
         "verdict_agreement": round(sum(pairwise_verdict) / len(pairwise_verdict), 4) if pairwise_verdict else 1.0,
+        "verdict_consistency": round(sum(pairwise_verdict) / len(pairwise_verdict), 4) if pairwise_verdict else 1.0,
         "citation_agreement": round(sum(pairwise_cit) / len(pairwise_cit), 4) if pairwise_cit else 1.0,
+        "evidence_stability": round(sum(pairwise_cit) / len(pairwise_cit), 4) if pairwise_cit else 1.0,
+        "subclaim_stability": round(sum(pairwise_sub) / len(pairwise_sub), 4) if pairwise_sub else 1.0,
         "evidence_location_accuracy": round(verified_cits / total_cits, 4) if total_cits else 1.0,
         "recommendation_agreement": round(sum(rec_agrees) / len(rec_agrees), 4) if rec_agrees else 1.0,
         "confidence_variance": round(sum(conf_variances) / len(conf_variances), 4) if conf_variances else 0.0,
@@ -489,6 +508,12 @@ def compute_stability_metrics(run_dirs: list[Path], run_ids: list[str] | None = 
             "min": min(tokens) if tokens else 0,
             "max": max(tokens) if tokens else 0,
             "mean": round(statistics.mean(tokens), 1) if tokens else 0.0,
+        },
+        "question_count_variation": {
+            "min": min(question_counts) if question_counts else 0,
+            "max": max(question_counts) if question_counts else 0,
+            "mean": round(statistics.mean(question_counts), 1) if question_counts else 0.0,
+            "stdev": round(statistics.pstdev(question_counts), 2) if len(question_counts) > 1 else 0.0,
         },
         "recurring_errors": recurring_errors,
     }
@@ -554,6 +579,99 @@ def run_stability_benchmark(collection_dir: Path, repeats: int = 5) -> dict[str,
     }
 
 
+FINAL_CLAIM_VERDICTS = ("Verified", "Contradicted", "Cannot be assessed")
+SCIENTIFIC_STATUS_ORDER = (
+    "SUPPORTED",
+    "PARTIALLY_SUPPORTED",
+    "CONTRADICTED",
+    "INSUFFICIENT_EVIDENCE",
+    "NOT_ASSESSABLE",
+)
+
+_VERDICT_TO_METRIC = {
+    "Verified": "verified",
+    "Contradicted": "contradicted",
+    "Cannot be assessed": "cannot_be_assessed",
+}
+
+_STATUS_TO_METRIC = {
+    "SUPPORTED": "supported",
+    "PARTIALLY_SUPPORTED": "partially_supported",
+    "CONTRADICTED": "contradicted",
+    "INSUFFICIENT_EVIDENCE": "insufficient_evidence",
+    "NOT_ASSESSABLE": "not_assessable",
+}
+
+
+def canonical_scientific_status(check: ClaimCheck) -> ScientificStatusType:
+    """Return one internal status per claim, reconciled with its final verdict.
+
+    The final verdict is never changed here. A claim whose verdict is not
+    ``Verified`` cannot be reported as scientifically supported, so a
+    ``SUPPORTED`` status under a non-verified verdict is reclassified as
+    ``PARTIALLY_SUPPORTED``. A contradicted verdict always maps to the
+    contradicted status.
+    """
+    verdict = check.verdict if check.verdict in FINAL_CLAIM_VERDICTS else "Cannot be assessed"
+    status = check.scientific_status if check.scientific_status in SCIENTIFIC_STATUS_ORDER else "NOT_ASSESSABLE"
+    if verdict == "Contradicted" or status == "CONTRADICTED":
+        return "CONTRADICTED"  # type: ignore[return-value]
+    if verdict == "Verified":
+        return ("SUPPORTED" if status in {"SUPPORTED", "NOT_ASSESSABLE"} else status)  # type: ignore[return-value]
+    if status == "SUPPORTED":
+        return "PARTIALLY_SUPPORTED"
+    return status  # type: ignore[return-value]
+
+
+def claim_outcome_bucket(check: ClaimCheck) -> str:
+    """Map one claim to a single indicator bucket (the buckets partition claims)."""
+    return {
+        "SUPPORTED": "supported",
+        "PARTIALLY_SUPPORTED": "partial",
+        "CONTRADICTED": "contradicted",
+        "INSUFFICIENT_EVIDENCE": "insufficient",
+        "NOT_ASSESSABLE": "not_assessable",
+    }[canonical_scientific_status(check)]
+
+
+def summarize_claim_outcomes(checks: Iterable[ClaimCheck]) -> dict[str, object]:
+    """Count claims once per view: final verdicts (3) and internal status (5).
+
+    Both distributions are partitions of the same claim set: each sums to
+    ``total``. The partially-supported count belongs to the scientific-status
+    view only; it must never be added to the verdict counts.
+    """
+    claim_list = list(checks)
+    verdicts = {"verified": 0, "contradicted": 0, "cannot_be_assessed": 0}
+    statuses = {name: 0 for name in _STATUS_TO_METRIC.values()}
+    for check in claim_list:
+        verdict = check.verdict if check.verdict in FINAL_CLAIM_VERDICTS else "Cannot be assessed"
+        verdicts[_VERDICT_TO_METRIC[verdict]] += 1
+        statuses[_STATUS_TO_METRIC[canonical_scientific_status(check)]] += 1
+    return {"total": len(claim_list), "verdicts": verdicts, "scientific_status": statuses}
+
+
+def claim_metrics_payload(outcome_summary: dict[str, object]) -> dict[str, object]:
+    """Flatten an outcome summary into the run-metrics payload the UI reads.
+
+    ``verified + contradicted + cannot_be_assessed == total`` and
+    ``sum(scientific_status.values()) == total``. ``partially_supported`` is a
+    status-view field, deliberately not additive to the verdict counts.
+    """
+    verdicts = outcome_summary["verdicts"]
+    statuses = outcome_summary["scientific_status"]
+    assert isinstance(verdicts, dict) and isinstance(statuses, dict)
+    return {
+        "total": outcome_summary["total"],
+        "verified": verdicts["verified"],
+        "partially_supported": statuses["partially_supported"],
+        "contradicted": verdicts["contradicted"],
+        "cannot_be_assessed": verdicts["cannot_be_assessed"],
+        "verdicts": dict(verdicts),
+        "scientific_status": dict(statuses),
+    }
+
+
 def deduplicate_semantic_claims(dossier: ReviewDossier, threshold: float = 0.72) -> ReviewDossier:
     """Merge semantically redundant claims that evaluate the same conclusion, logging every merge."""
     if len(dossier.evidence_check) <= 1:
@@ -596,6 +714,27 @@ def deduplicate_semantic_claims(dossier: ReviewDossier, threshold: float = 0.72)
                 target.citations.append(cit)
                 seen_cids.add(key)
 
+        # Preserve the merged claim's sub-claims and their evidence: a merge
+        # must never silently drop a sub-claim's citations.
+        known_sub_ids = {sub.subclaim_id for sub in target.subclaims}
+        for sub in chk.subclaims:
+            if sub.subclaim_id in known_sub_ids:
+                kept_sub = next(s for s in target.subclaims if s.subclaim_id == sub.subclaim_id)
+                seen_sub = {(c.chunk_id, c.normalized_snippet or c.evidence_quote) for c in kept_sub.citations}
+                for cit in sub.citations:
+                    key = (cit.chunk_id, cit.normalized_snippet or cit.evidence_quote)
+                    if key not in seen_sub:
+                        kept_sub.citations.append(cit)
+                        seen_sub.add(key)
+            else:
+                target.subclaims.append(sub)
+                known_sub_ids.add(sub.subclaim_id)
+        known_candidates = {cand.evidence_id for cand in target.candidate_evidences if cand.evidence_id}
+        for cand in chk.candidate_evidences:
+            if cand.evidence_id not in known_candidates:
+                target.candidate_evidences.append(cand)
+                known_candidates.add(cand.evidence_id)
+
         # Conservative scientific status rollup
         if status_rank.get(chk.scientific_status, 0) > status_rank.get(target.scientific_status, 0):
             target.scientific_status = chk.scientific_status
@@ -619,34 +758,135 @@ def deduplicate_semantic_claims(dossier: ReviewDossier, threshold: float = 0.72)
     return dossier
 
 
-def compute_dossier_indicators(dossier: ReviewDossier) -> DossierIndicators:
-    """Compute independent claim-level and reference-level indicators from real dossier state."""
-    checks = dossier.evidence_check or []
-    supported = sum(1 for c in checks if c.scientific_status == "SUPPORTED" or (c.scientific_status == "NOT_ASSESSABLE" and c.verdict == "Verified"))
-    partial = sum(1 for c in checks if c.scientific_status == "PARTIALLY_SUPPORTED")
-    contradicted = sum(1 for c in checks if c.scientific_status == "CONTRADICTED" or c.verdict == "Contradicted")
-    insufficient = sum(1 for c in checks if c.scientific_status == "INSUFFICIENT_EVIDENCE")
-    not_assessable = max(0, len(checks) - supported - partial - contradicted - insufficient)
+def iter_dossier_citations(dossier: ReviewDossier) -> Iterable[Any]:
+    """Yield every citation once, including citations attached to sub-claims."""
+    for check in dossier.evidence_check or []:
+        for citation in check.citations or []:
+            yield citation
+        for sub in check.subclaims or []:
+            for citation in sub.citations or []:
+                yield citation
 
-    all_cits = [cit for c in checks for cit in (c.citations or [])]
-    located = sum(1 for cit in all_cits if cit.validation_result not in (None, "missing_citation"))
-    verified = sum(1 for cit in all_cits if cit.verified)
+
+def citation_identity(citation: Any) -> str:
+    """Stable identity for one proposed reference (chunk + normalized quote)."""
+    quote = str(getattr(citation, "normalized_snippet", "") or getattr(citation, "evidence_quote", "") or "")
+    return f"{getattr(citation, 'chunk_id', '')}|{normalize_quote(quote)}"
+
+
+def collect_unique_citations(dossier: ReviewDossier) -> list[Any]:
+    """Return every accepted reference exactly once, preserving first-seen order."""
+    seen: set[str] = set()
+    unique: list[Any] = []
+    for citation in iter_dossier_citations(dossier):
+        key = citation_identity(citation)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(citation)
+    return unique
+
+
+def collect_reference_records(dossier: ReviewDossier) -> list[dict[str, Any]]:
+    """One record per proposed reference, combining accepted citations and candidates.
+
+    The same reference can appear as a surviving citation (accepted) and as a
+    candidate evidence record (with the full lifecycle). Records are merged by
+    chunk + normalized quote so the counters never count one reference twice
+    and never lose a rejected candidate that the user can still inspect.
+    Each record keeps the stages separate: located, literal, grounded (literal
+    + relevance) and direct support.
+    """
+    records: dict[str, dict[str, Any]] = {}
+
+    def add(key: str, *, located: bool, literal: bool, grounded: bool, direct: bool) -> None:
+        record = records.setdefault(
+            key,
+            {"identity": key, "located": False, "literal": False, "grounded": False, "direct": False},
+        )
+        record["located"] = bool(record["located"] or located)
+        record["literal"] = bool(record["literal"] or literal)
+        record["grounded"] = bool(record["grounded"] or grounded)
+        record["direct"] = bool(record["direct"] or direct)
+
+    for citation in iter_dossier_citations(dossier):
+        add(
+            citation_identity(citation),
+            located=bool(getattr(citation, "chunk_id", "")) and getattr(citation, "validation_result", None) != "missing_citation",
+            literal=bool(getattr(citation, "text_exists", False)),
+            grounded=bool(getattr(citation, "text_exists", False) and getattr(citation, "claim_relevant", False)),
+            direct=bool(getattr(citation, "claim_supported", False)),
+        )
+    for check in dossier.evidence_check or []:
+        for candidate in check.candidate_evidences or []:
+            quote = str(getattr(candidate, "quote", "") or "")
+            key = f"{getattr(candidate, 'chunk_id', '')}|{normalize_quote(quote)}"
+            add(
+                key,
+                located=bool(getattr(candidate, "location_verified", False)),
+                literal=bool(getattr(candidate, "text_verified", False)),
+                grounded=bool(getattr(candidate, "text_verified", False) and getattr(candidate, "relevance_verified", False)),
+                direct=bool(getattr(candidate, "supports_claim", False)),
+            )
+    return list(records.values())
+
+
+def compute_grounding_stats(dossier: ReviewDossier) -> dict[str, float | None]:
+    """Citation grounding from all proposed references (single source of truth).
+
+    The numerator is the number of references that passed literal matching and
+    relevance; the denominator is every proposed reference, including rejected
+    candidates, so the rate measures grounding quality instead of being
+    trivially 100% after unverified citations are dropped. A dossier with no
+    references has an unknown rate, not a perfect one.
+    """
+    records = collect_reference_records(dossier)
+    total = len(records)
+    grounded = sum(1 for record in records if record["grounded"])
+    return {
+        "total_citations": float(total),
+        "verified_citations": float(grounded),
+        "grounding_rate": (grounded / total) if total else None,
+    }
+
+
+def compute_dossier_indicators(dossier: ReviewDossier) -> DossierIndicators:
+    """Compute independent claim-level and reference-level indicators from real dossier state.
+
+    Claim buckets come from :func:`summarize_claim_outcomes`, so they always
+    partition the claims. References include sub-claim citations and are
+    deduplicated, so the count matches the grounding rate denominator.
+    """
+    checks = dossier.evidence_check or []
+    outcome = summarize_claim_outcomes(checks)
+    statuses = outcome["scientific_status"]
+    assert isinstance(statuses, dict)
+
+    reference_records = collect_reference_records(dossier)
+    located = sum(1 for record in reference_records if record["located"])
+    literal = sum(1 for record in reference_records if record["literal"])
+    grounded = sum(1 for record in reference_records if record["grounded"])
+    direct = sum(1 for record in reference_records if record["direct"])
     direct_claims = sum(
         1
         for c in checks
-        if c.verdict == "Verified" and any(cit.verified and cit.support_relation == "direct_support" for cit in (c.citations or []))
+        if c.verdict == "Verified"
+        and any(cit.verified and cit.claim_supported for cit in (c.citations or []))
     )
 
     ind = DossierIndicators(
         total_claims=len(checks),
-        supported_claims=supported,
-        partially_supported_claims=partial,
-        contradicted_claims=contradicted,
-        insufficient_evidence_claims=insufficient,
-        not_assessable_claims=not_assessable,
-        total_references=len(all_cits),
+        supported_claims=statuses["supported"],
+        partially_supported_claims=statuses["partially_supported"],
+        contradicted_claims=statuses["contradicted"],
+        insufficient_evidence_claims=statuses["insufficient_evidence"],
+        not_assessable_claims=statuses["not_assessable"],
+        total_references=len(reference_records),
         located_references=located,
-        verified_references=verified,
+        literal_references=literal,
+        grounded_references=grounded,
+        verified_references=grounded,
+        directly_supporting_references=direct,
         directly_supporting_claims=direct_claims,
     )
     dossier.indicators = ind

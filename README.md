@@ -131,6 +131,8 @@ pip install -r requirements.txt && export OPENAI_API_KEY="tu_clave" && make run 
 
 > Para usar Google Gemini en su lugar: `export GEMINI_API_KEY="tu_clave" PAPERAUDIT_MODEL="gemini-3.5-flash-lite"`.
 
+> El mismo comando sirve para un solo artículo: `make run COLLECTION=./data/AI_Robotix_Hackathon_Papers/01_Meigs_2008_Type_2_Diabetes`. `COLLECTION` puede apuntar a una carpeta de paper individual o a una colección completa; el pipeline detecta la estructura.
+
 ### Otros comandos útiles
 ```bash
 # Modo offline (--dry-run, sin API key)
@@ -139,12 +141,24 @@ make run COLLECTION=./collection DRY_RUN=--dry-run
 # Benchmark secuencial sin caché (actualiza RUN_DETAILS.md con tabla medida)
 make bench COLLECTION=./collection
 
+# Benchmark reproducible: 3 repeticiones del mismo conjunto y configuración
+make benchmark COLLECTION=./collection REPEATS=3
+make benchmark COLLECTION=./collection REPEATS=3 DRY_RUN=--dry-run
+
+# Comparar dos registros de benchmark (mismos documentos y configuración)
+python src/benchmark.py --compare outputs/.benchmarks/v1/benchmark.json outputs/.benchmarks/v2/benchmark.json
+
 # Dashboard Web
 python src/web.py --out outputs --port 8765
 
 # Tests (pasan en clon limpio sin datos de la competición)
 pytest -v
+
+# Validar invariantes de los dossiers generados (falla con código != 0)
+python src/validate_outputs.py --out outputs
 ```
+
+Cada corrida escribe además `outputs/paper_metrics.json` con tiempo, tokens y costo por paper (tiempo y tokens medidos; costo estimado a partir de tokens y precio del modelo).
 
 ---
 
@@ -166,4 +180,41 @@ pytest -v
 ## 6. Documentación adicional
 
 - **Tests (`pytest -v`)**: la suite está en `tests/`; ejecutar localmente después de instalar `requirements.txt`.
-- Ver [`RUN_DETAILS.md`](RUN_DETAILS.md) (tabla medida por paper), [`FAILURE.md`](FAILURE.md) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).
+- Ver [`RUN_DETAILS.md`](RUN_DETAILS.md) (tabla medida por paper), [`FAILURE.md`](FAILURE.md), [`docs/DOCUMENTED_FAILURE.md`](docs/DOCUMENTED_FAILURE.md) (fallo real documentado), [`docs/FASE_15_AUDITORIA_VERIFICACION.md`](docs/FASE_15_AUDITORIA_VERIFICACION.md) (auditoría de grounding y consistencia de métricas), [`docs/FASE_16_PROCEDENCIA_BENCHMARK.md`](docs/FASE_16_PROCEDENCIA_BENCHMARK.md) (procedencia estructurada y benchmark reproducible), [`docs/FASE_17_AUDITORIA.md`](docs/FASE_17_AUDITORIA.md) (motor de decisión y consistencia de evidencias) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).
+
+---
+
+## 7. Reglas de decisión
+
+### Veredictos de afirmaciones (3 valores finales)
+
+`Verified`, `Contradicted`, `Cannot be assessed`.
+
+- Una afirmación compuesta se agrega con **una sola política** (`src/decision.py`): todas sus subafirmaciones verificadas → `Verified`; alguna contradicha → `Contradicted`; algunas verificadas y otras pendientes → `Cannot be assessed` (estado interno `PARTIALLY_SUPPORTED`); ninguna verificada → `Cannot be assessed` (`INSUFFICIENT_EVIDENCE`).
+- Una subafirmación solo es `Verified` si al menos una cita superó coincidencia literal, ubicación, relevancia y respaldo.
+- Una afirmación hipotética o interpretativa (`puede`, `sugiere`, `podría`) no es `Verified` solo porque el artículo lo afirme; sin datos que la respalden queda `Cannot be assessed`.
+- Si todas las citas de una afirmación provienen del Abstract, el máximo es `Cannot be assessed`: el resumen del artículo no es evidencia de sus resultados.
+- Las cifras estadísticas de una afirmación (decimales, porcentajes, p-valores, n) deben aparecer en alguna cita validada.
+- Las citas deben ser literales, completas (no cortadas a mitad de palabra) y del mismo constructo estadístico que la afirmación. Un README o una hoja "Summary" no son evidencia de un resultado.
+
+Estado interno (no es veredicto): `SUPPORTED`, `PARTIALLY_SUPPORTED`, `CONTRADICTED`, `INSUFFICIENT_EVIDENCE`, `NOT_ASSESSABLE`.
+
+### Recomendación editorial (regla explícita)
+
+- **Reject**: ≥2 afirmaciones contradichas **o** ≥2 hallazgos confirmados de severidad alta.
+- **Major revision**: ≥1 afirmación contradicha, ≥1 hallazgo confirmado de severidad alta, o ≥1 contradicción interna de severidad alta.
+- **Accept**: todas las afirmaciones verificadas, sin hallazgos abiertos de severidad alta/media, sin contradicciones internas pendientes, sin problemas documentados ni información faltante.
+- **Minor revision**: todo lo demás con problemas pendientes (parciales, no evaluables, discrepancias aparentes, documentación).
+
+Solo un hallazgo **confirmado** cuenta para la severidad: una `apparent_discrepancy` con denominador no declarado es una pregunta pendiente, no una contradicción. La falta de código o de datos de acceso controlado baja la confianza, pero no sube la severidad de la recomendación.
+
+### Niveles de verificación
+
+1. **Documental**: cita indexada con ubicación + comparación literal.
+2. **Consistencia cuantitativa**: controles aplicables efectivamente evaluados (IC, totales, unidades, métricas). Un control no aplicable no penaliza.
+3. **Recalculación independiente**: solo con `ExecutionRecord` real del motor determinista, vinculado por `execution_id`.
+4. **Reproducción computacional**: solo con ejecución aislada del código original (no disponible en este entorno).
+
+### Tiempo y costo por paper (medidos)
+
+Corrida real de 5 artículos con `gpt-4.1-mini`: **502 s** y **$0.094** en total (≈100 s y ≈$0.019 por paper). Benchmark de 3 repeticiones sobre Meigs: **$0.0195 ± 0.0006** y **259 s ± 173 s** de pared. Los tokens son medidos de la respuesta del proveedor; el costo USD es estimado con el precio del modelo ($0.40/1M entrada, $1.60/1M salida).

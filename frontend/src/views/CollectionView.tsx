@@ -39,13 +39,12 @@ export function shortTitle(paperId: string): string {
 
 const VERDICT_SEGMENTS = [
   { key: "supported", labelKey: "verdict_supported", bar: "bg-verdict-supported", dot: "bg-verdict-supported" },
-  { key: "partial", labelKey: "verdict_partial", bar: "bg-verdict-partial", dot: "bg-verdict-partial" },
   { key: "not", labelKey: "verdict_not", bar: "bg-verdict-not", dot: "bg-verdict-not" },
   { key: "cannot", labelKey: "verdict_cannot", bar: "bg-verdict-cannot", dot: "bg-verdict-cannot" },
 ] as const;
 
 function VerdictBar({ checks }: { checks: { verdict: string }[] }) {
-  const counts = { supported: 0, partial: 0, not: 0, cannot: 0 };
+  const counts: Record<string, number> = { supported: 0, partial: 0, not: 0, cannot: 0 };
   checks.forEach((c) => { counts[statusKind(c.verdict)]++; });
   const tot = Math.max(checks.length, 1);
   return (
@@ -98,7 +97,7 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
   let totalClaims = 0;
   let totalCit = 0;
   let verCit = 0;
-  const verdictCounts = { supported: 0, partial: 0, not: 0, cannot: 0 };
+  const verdictCounts: Record<string, number> = { supported: 0, partial: 0, not: 0, cannot: 0 };
   papers.forEach((p) => {
     const checks = safeArray(p.evidence_check);
     totalClaims += checks.length;
@@ -110,7 +109,7 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
   });
   const groundingRate = totalCit ? verCit / totalCit : 0;
   const grounding = totalCit ? `${(groundingRate * 100).toFixed(1)}%` : t("no_data");
-  const totalVerdicts = Object.values(verdictCounts).reduce((a, b) => a + b, 0);
+  const totalVerdicts = VERDICT_SEGMENTS.reduce((sum, segment) => sum + verdictCounts[segment.key], 0);
 
   const filtered = papers.filter((p) => {
     if (q && !p.paper_id.toLowerCase().includes(q.toLowerCase())) return false;
