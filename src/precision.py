@@ -15,7 +15,9 @@ inspection and the reviewer's structured output into an auditable record of:
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import re
 from collections import Counter
@@ -1657,6 +1659,217 @@ def _reapply_evidence_floor(dossier: ReviewDossier, chunks_by_id: dict[str, Any]
                 changed_sub = changed_sub or entry is not check
         if changed_sub and check.subclaims:
             _rollup_composite_verdict(check)
+    return dossier
+
+
+_TABLE_LABEL_RE = re.compile(r"\b(?:table|tabla)\s+([0-9]+[A-Za-z]?)\b", re.IGNORECASE)
+_CAPTION_COUNT_RE = re.compile(
+    r"\b(\d+)\s+(patients|subjects|participants|cases|individuals)\b", re.IGNORECASE
+)
+_CAPTION_FAMILY_RE = re.compile(r"\b(\d+)\s+families\b", re.IGNORECASE)
+_CHROMOSOME_HEADER_RE = re.compile(r"(?:^|_)(?:chromosomes?|n|count)$", re.IGNORECASE)
+
+
+def _table_label_for_check(check: QuantitativeCheck) -> str:
+    """Human-readable table label declared by a deterministic check."""
+    label = (check.associated_table_or_figure or "").strip()
+    if not label:
+        match = _TABLE_LABEL_RE.search(check.claim_or_metric or "")
+        if match:
+            label = f"Table {match.group(1)}"
+    if not label:
+        return ""
+    match = _TABLE_LABEL_RE.search(label)
+    return f"Table {match.group(1)}" if match else label
+
+
+def _table_chunk_for_check(check: QuantitativeCheck, chunks: list[Any]) -> Any | None:
+    """Find the supplied data chunk the check used, never a free-text guess."""
+    data_used = (check.data_used or "").strip()
+    if not data_used:
+        return None
+    wanted = Path(data_used.replace("\\", "/")).name
+    for chunk in chunks:
+        if getattr(chunk, "source_type", "") not in {"csv", "excel"}:
+            continue
+        if Path(str(getattr(chunk, "source_file", "")).replace("\\", "/")).name == wanted:
+            return chunk
+    return None
+
+
+def _table_caption(
+    label: str, chunks: list[Any]
+) -> tuple[Any | None, str, str]:
+    """Locate a literal caption that states the table's patient/family counts."""
+    for chunk in chunks:
+        if not getattr(chunk, "page", None):
+            continue
+        lines = (chunk.text or "").splitlines()
+        label_index = next(
+            (index for index, line in enumerate(lines) if re.search(rf"\b{re.escape(label)}\b", line, re.IGNORECASE)),
+            None,
+        )
+        if label_index is None:
+            continue
+        for end in range(label_index, min(label_index + 5, len(lines))):
+            quote = "\n".join(lines[label_index : end + 1])
+            patients = _CAPTION_COUNT_RE.search(quote)
+            families = _CAPTION_FAMILY_RE.search(quote)
+            if patients and families and verify_quote_in_chunk(quote, chunk):
+                return chunk, quote, f"{patients.group(1)} {patients.group(2)} from {families.group(1)} families"
+        # A PDF caption may not repeat the table label on the same line as the
+        # counts; accept a literal nearby line, never a distant table.
+        for index in range(max(0, label_index - 2), min(len(lines), label_index + 8)):
+            line = lines[index]
+            patients = _CAPTION_COUNT_RE.search(line)
+            families = _CAPTION_FAMILY_RE.search(line)
+            if patients and families and verify_quote_in_chunk(line, chunk):
+                return chunk, line, f"{patients.group(1)} {patients.group(2)} from {families.group(1)} families"
+    return None, "", ""
+
+
+def _table_groups(header: list[str]) -> list[tuple[str, int, int | None]]:
+    """Pair frequency columns with their chromosome/count columns."""
+    groups: list[tuple[str, int, int | None]] = []
+    lower = [name.strip().lower() for name in header]
+    for index, name in enumerate(lower):
+        match = re.match(r"(.+?)(?:_frequency| frequency)$", name)
+        if not match:
+            continue
+        base = match.group(1).strip(" _")
+        if not base:
+            continue
+        count_index = next(
+            (
+                other
+                for other, candidate in enumerate(lower)
+                if other != index
+                and candidate.startswith(base)
+                and _CHROMOSOME_HEADER_RE.search(candidate)
+            ),
+            None,
+        )
+        if count_index is None:
+            count_index = next(
+                (
+                    other
+                    for other, candidate in enumerate(lower)
+                    if other != index and candidate == f"{base}_chromosomes"
+                ),
+                None,
+            )
+        groups.append((base.replace("_", " "), index, count_index))
+    return groups
+
+
+def _table_claim_text(
+    label: str, table_text: str, caption_phrase: str
+) -> tuple[str, bool]:
+    """Build a faithful, readable summary of a supplied tabular chunk."""
+    rows = [row for row in csv.reader(io.StringIO(table_text or "")) if any(cell.strip() for cell in row)]
+    if len(rows) < 2:
+        return "", False
+    header, data = rows[0], rows[1:]
+    groups = _table_groups(header)
+    parts: list[str] = []
+    for group_label, frequency_index, count_index in groups:
+        values: list[tuple[str, str, str]] = []
+        for row in data:
+            if len(row) <= frequency_index:
+                continue
+            row_label = (row[0] or "").strip()
+            frequency = (row[frequency_index] or "").strip()
+            if not frequency:
+                continue
+            count = (row[count_index] or "").strip() if count_index is not None and len(row) > count_index else ""
+            values.append((row_label, frequency, count))
+        if not values:
+            continue
+        counts = {count for _, _, count in values if count}
+        if len(counts) == 1:
+            body = ", ".join(f"{row_label} {frequency}" for row_label, frequency, _ in values)
+            body += f" (n = {next(iter(counts))} chromosomes)"
+        else:
+            body = ", ".join(
+                f"{row_label} {frequency}" + (f" (n = {count} chromosomes)" if count else "")
+                for row_label, frequency, count in values
+            )
+        parts.append(f"{group_label}: {body}")
+    if parts:
+        text = f"{label}{f' ({caption_phrase})' if caption_phrase else ''} reports " + "; ".join(parts) + "."
+        return text, True
+    # Generic fallback for a table without frequency/chromosome pairs: list the
+    # literal cells so the claim never invents a relationship between columns.
+    body = "; ".join(", ".join(cell.strip() for cell in row if cell.strip()) for row in data)
+    fields = ", ".join(name.strip().replace("_", " ") for name in header if name.strip())
+    text = f"{label}{f' ({caption_phrase})' if caption_phrase else ''} reports {fields}: {body}."
+    return text, True
+
+
+def add_main_table_claims(dossier: ReviewDossier, chunks: Iterable[Any]) -> ReviewDossier:
+    """Add one verified descriptive claim for each main data table.
+
+    The reviewer is asked to cover main tables, but a table can be left only in
+    the deterministic checks. This pass turns a supplied CSV/Excel table that a
+    verified structural check already used into a claim whose text is a faithful
+    transcription of that table, with literal citations. It never infers a
+    result the table does not contain and skips tables a claim already cites.
+    """
+    chunk_list = list(chunks)
+    cited_chunk_ids = {
+        citation.chunk_id
+        for claim in dossier.evidence_check or []
+        for citation in claim.citations or []
+    }
+    next_number = max((claim.claim_number for claim in dossier.evidence_check or []), default=0) + 1
+    for check in dossier.data_and_code_check.quantitative_checks or []:
+        if check.status != "verified":
+            continue
+        label = _table_label_for_check(check)
+        if not label:
+            continue
+        table_chunk = _table_chunk_for_check(check, chunk_list)
+        if table_chunk is None or table_chunk.chunk_id in cited_chunk_ids:
+            continue
+        table_text = table_chunk.text or ""
+        caption_chunk, caption_quote, caption_phrase = _table_caption(label, chunk_list)
+        if caption_chunk is not None and caption_chunk.chunk_id in cited_chunk_ids:
+            continue
+        claim_text, ok = _table_claim_text(label, table_text, caption_phrase)
+        if not ok or not verify_quote_in_chunk(table_text, table_chunk):
+            continue
+        citations = [
+            _citation_for_quote(
+                table_chunk,
+                table_text,
+                "Tabla de resultados suministrada; los valores se citan literalmente.",
+            )
+        ]
+        if caption_chunk is not None and caption_quote:
+            citations.append(
+                _citation_for_quote(caption_chunk, caption_quote, "Pie de tabla con el tamaño de la serie.")
+            )
+        citations = [citation for citation in citations if citation.verified]
+        if not citations:
+            continue
+        claim = ClaimCheck(
+            claim_id=f"C{next_number}",
+            claim_number=next_number,
+            claim_text=claim_text,
+            verdict="Verified",
+            scientific_status="SUPPORTED",
+            citation_verification_status="verified",
+            rationale=(
+                "Transcripción determinista de la tabla suministrada; el claim no añade "
+                "ninguna inferencia y cada valor está respaldado por una cita literal."
+            ),
+            citations=citations,
+        )
+        dossier.evidence_check.append(claim)
+        if claim_text not in (dossier.main_claims or []):
+            dossier.main_claims.append(claim_text)
+        cited_chunk_ids.add(table_chunk.chunk_id)
+        next_number += 1
     return dossier
 
 
@@ -5153,6 +5366,7 @@ def finalize_dossier(
     audit_supplement_references(dossier, chunk_list)
     _recovery_fallback(dossier, chunk_list)
     deduplicate_semantic_claims(dossier)
+    add_main_table_claims(dossier, chunk_list)
     validate_dossier_consistency(dossier, chunk_list)
     recover_from_omitted_chunks(dossier, chunk_list, initial_chunk_ids=initial_chunk_ids)
     recover_subclaim_evidence(dossier, chunk_list)

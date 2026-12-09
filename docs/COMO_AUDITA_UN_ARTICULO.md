@@ -126,6 +126,8 @@ El contexto se selecciona equilibrando tablas, páginas iniciales y secciones de
 
 En modo híbrido, el modelo puede transcribir cifras declaradas (frecuencias, n o errores estándar, estadístico publicado y estimador) en `reported_statistics`; el motor determinista es quien recalcula. Si el paper da `media ± EE` y no da denominadores, el motor usa `Z = (a-b)/sqrt(se_a²+se_b²)` y nunca inventa un conteo; un Z que no se reproduce queda como discrepancia aparente (severidad media, no error confirmado) porque el método de varianza puede no estar declarado.
 
+Si el modelo deja una tabla principal solo en los chequeos, `add_main_table_claims` añade un claim descriptivo `Verified` a partir de la tabla suministrada ya usada por un chequeo verificado: cita literalmente el CSV y el pie de tabla (tamaño de la serie), y no infiere ningún resultado que la tabla no contenga. Si ya hay un claim que cita esa tabla, no la duplica.
+
 Cuando un claim compuesto mezcla mediciones verificadas con una afirmación de significación que un chequeo determinista enlazado no reproduce, `split_measurement_and_significance` separa la afirmación en un claim propio con su veredicto pendiente y reconstruye el claim descriptivo solo con las mediciones verificadas. Es una descomposición: la afirmación pendiente no se eleva ni se oculta, y el claim compuesto nunca queda `Verified` con una subafirmación obligatoria sin resolver.
 
 ---

@@ -153,7 +153,7 @@ Regla de diseño: `decision.py` importa **solo** `models.py`, así que no crea c
 
 - **Rol:** capa de precisión científica y post-proceso final del dossier (el módulo más grande).
 - **Comparabilidad:** `compare_metric_specs`, `apply_metric_comparability`, `_classify_difference_category`, `_comparison_status`, `_is_rounding_difference`.
-- **Claims y evidencia:** recuperación de subclaims, consolidación del registro de recuperación, `_reapply_evidence_floor`, `_rollup_composite_verdict`, `split_measurement_and_significance` (separa una afirmación de significación no reproducida de las mediciones verificadas), `deduplicate_semantic_claims` (vía `stability`).
+- **Claims y evidencia:** recuperación de subclaims, consolidación del registro de recuperación, `_reapply_evidence_floor`, `_rollup_composite_verdict`, `split_measurement_and_significance` (separa una afirmación de significación no reproducida de las mediciones verificadas), `add_main_table_claims` (claim descriptivo y verificado para una tabla principal ya usada por un chequeo), `deduplicate_semantic_claims` (vía `stability`).
 - **Hallazgos:** `classify_findings`, `_finding_from_metric`, `_finding_from_quantitative`, `_finding_from_inconsistency`, `_finding_from_sample`, `_finding_from_economic`, `_finding_from_recovery`, deduplicación y merge.
 - **Preguntas:** `derive_questions_from_findings`, `deduplicate_author_questions`, `sanitize_author_questions`, `refine_editorial_recommendation_and_questions`.
 - **Tamaños de muestra:** `find_sample_size_mentions`, `validate_sample_size_investigations`, `classify_sample_discrepancies`.
