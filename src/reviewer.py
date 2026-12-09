@@ -708,6 +708,7 @@ Requirements:
 12. `recommendation` ("Accept", "Minor revision", "Major revision", "Reject"), `confidence` ("High", "Medium", "Low" based on evidence strength), `recommendation_rationale`, `strengths`, `weaknesses`, and `audit_limitations`.
 13. {"A previous citation attempt failed deterministic grounding; repair citations using exact source substrings only. Reassess any claim for which recovered evidence is provided." if repair_invalid_citations else "Do not cite text outside the indexed chunks."}
 14. `reported_statistics`: ONLY when the paper explicitly gives two group frequencies with a test statistic (Z, chi-square or Fisher), transcribe `frequencies`, `denominators` (or `standard_errors` when the paper reports mean ± SE and no denominator), `statistic`, `published_value`, `published_p`, `estimator_declared` and a literal `evidence_quote`. NEVER compute the statistic yourself and never invent a denominator; leave the list empty otherwise. The engine will recompute it and may ask the authors about an undeclared estimator.
+15. `main_claims` and `evidence_check`: when the paper supplies a main results table (CSV, Excel or a PDF table) and the text discusses its values, add one claim that summarizes the table's principal result and cite the exact table chunk with a literal row or cell quote. Do not enumerate every table or every cell, and never introduce a value that is not in the supplied file or PDF.
 
 Indexed Evidence Chunks:
 {context_text}

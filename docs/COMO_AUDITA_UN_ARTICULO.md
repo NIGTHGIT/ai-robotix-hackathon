@@ -117,6 +117,7 @@ Reglas clave:
 `src/reviewer.py` construye el prompt con los chunks seleccionados y los resultados deterministas, y pide un `ReviewDossier` estructurado (JSON validado con Pydantic). El modelo:
 
 - identifica claims principales y subafirmaciones;
+- cuando el paper incluye una tabla de resultados principal, añade un claim que resuma su resultado con una cita literal de la fila o celda de la tabla, sin enumerar todas las tablas ni introducir valores ausentes;
 - propone citas literales de chunks concretos;
 - redacta el dossier y las preguntas;
 - pasa por un crítico adversarial que añade sesgos metodológicos o preguntas extra.
