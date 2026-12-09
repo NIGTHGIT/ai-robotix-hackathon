@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import openpyxl
 import xlrd
 
 from indexer import extract_pdf_pages, is_prohibited_assessment_file
+from decision import contexts_comparable
+from dispatch import collect as collect_dispatch
+from dispatch import dispatch_table, dispatch_text
+from models import ExecutionRecord
+from version import ENGINE_VERSION
 
 CI_PATTERN = re.compile(
     r"(-?\d+\.\d+)\s*\(\s*(?:95%\s*CI[,:\s]+)?(-?\d+\.\d+)\s*(?:to|[-–,])\s*(-?\d+\.\d+)\s*\)",
@@ -86,15 +94,74 @@ def _metric_comparison(
     )
 
 
+def _hash_file(path: Path) -> str:
+    """Stream a file through SHA-256 so large supplements are hashed without loading them."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()[:16]
+
+
+def _record_execution(
+    executions: list[dict] | None,
+    *,
+    source_file: str,
+    file_bytes: bytes | None = None,
+    input_hash: str | None = None,
+    operation: str,
+    parameters: dict | None = None,
+    output: dict | None = None,
+    status: str = "success",
+    limitations: str = "",
+) -> str:
+    """Register one deterministic operation and return its stable execution ID.
+
+    The ID is derived from file, operation, parameters and output, so the same
+    computation on the same input always yields the same ID and can be linked
+    from a dossier check. The timestamp and engine version are recorded but do
+    not affect the ID.
+    """
+    if executions is None:
+        return ""
+    if input_hash is None:
+        input_hash = hashlib.sha256(file_bytes or b"").hexdigest()[:16]
+    canonical = json.dumps(
+        {"file": source_file, "input": input_hash, "op": operation, "params": parameters or {}, "out": output or {}},
+        sort_keys=True,
+        default=str,
+    )
+    execution_id = "EX-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:10]
+    if any(record.get("execution_id") == execution_id for record in executions):
+        return execution_id
+    executions.append(
+        ExecutionRecord(
+            execution_id=execution_id,
+            source_file=source_file,
+            input_hash=input_hash,
+            operation=operation,
+            parameters=parameters or {},
+            output=output or {},
+            execution_timestamp=datetime.now(timezone.utc).isoformat(),
+            software_version=ENGINE_VERSION,
+            execution_status=status,  # type: ignore[arg-type]
+            limitations=limitations,
+        ).model_dump()
+    )
+    return execution_id
+
+
 def _generic_csv_checks(
     csv_path: Path,
     rel: str,
     delimiter: str = ",",
     comparisons: list[dict] | None = None,
+    executions: list[dict] | None = None,
 ) -> list[str]:
     """Run domain-agnostic arithmetic, range, CI, simplex, likelihood-ratio, and chi2 checks."""
     findings: list[str] = []
     comparisons = comparisons if comparisons is not None else []
+    source_bytes = csv_path.read_bytes() if executions is not None else b""
     with csv_path.open(newline="", encoding="utf-8-sig", errors="replace") as f:
         rows = list(csv.DictReader(f, delimiter=delimiter))
     if not rows:
@@ -144,6 +211,17 @@ def _generic_csv_checks(
                     if not (lo <= est <= hi):
                         ci_failed += 1
                         findings.append(f"FAIL: {rel}:L{idx} estimate {ec}={est} outside CI [{lo}, {hi}].")
+    if ci_checked > 0:
+        _record_execution(
+            executions,
+            source_file=rel,
+            file_bytes=source_bytes,
+            operation="ci_bounds_consistency",
+            parameters={"lower_columns": lower_cols, "rows_checked": ci_checked},
+            output={"checked": ci_checked, "failed": ci_failed},
+            status="success",
+            limitations="Comprueba que el estimador esté dentro del IC publicado; no reproduce el intervalo.",
+        )
     if ci_checked > 0 and ci_failed == 0:
         findings.append(f"PASS: {rel}:L2-L{len(rows)+1} all {ci_checked} estimates fall within reported confidence intervals.")
 
@@ -245,19 +323,49 @@ def _generic_csv_checks(
                             findings.append(
                                 f"{prefix}: {rel}:L{idx} {col}={r[col]} ({calc:.1f}%) disagrees with {pct_col}={pct_v}%."
                             )
+                if checked > 0:
+                    _record_execution(
+                        executions,
+                        source_file=rel,
+                        file_bytes=source_bytes,
+                        operation="fraction_vs_percentage",
+                        parameters={"count_column": col, "percentage_column": pct_col},
+                        output={"checked": checked, "mismatches": mismatches},
+                        status="success",
+                        limitations="Solo declara discrepancia confirmada cuando el denominador está documentado.",
+                    )
                 if checked > 0 and mismatches == 0:
                     findings.append(f"PASS: {rel} reproduced {checked} '{col}' fractions against '{pct_col}'.")
 
     # 4. Generic frequency / proportion simplex check (sum ~ 1.0)
+    # Only meaningful for one exhaustive set. A table with grouping columns may
+    # stack distinct groups (cases + controls), so summing a column would be wrong.
+    has_grouping = any(
+        any(k in header.lower() for k in ("group", "case", "control", "status", "cohort"))
+        for header in headers
+    )
     for col in headers:
+        if has_grouping:
+            continue
         if any(k in col.lower() for k in ("frequency", "proportion", "share")):
             vals = [_try_float(r.get(col, "")) for r in rows]
             clean_vals = [v for v in vals if v is not None]
             if len(clean_vals) >= 2 and all(0.0 <= v <= 1.0 for v in clean_vals):
                 total = sum(clean_vals)
-                if 0.995 <= total <= 1.005:
-                    findings.append(f"PASS: {rel} column '{col}' sums to {total:.3f} (consistent simplex).")
-                elif 0.95 <= total <= 1.05:
+                _record_execution(
+                    executions,
+                    source_file=rel,
+                    file_bytes=source_bytes,
+                    operation="simplex_sum",
+                    parameters={"column": col, "rows": len(clean_vals)},
+                    output={"sum": round(total, 4)},
+                    status="success",
+                    limitations="Una suma cercana a 1 es consistente con una distribución de proporciones, no prueba la definición de las categorías.",
+                )
+                if abs(total - 1.0) <= 0.02:
+                    note = f" (within rounding, |1-sum|={abs(total - 1.0):.3f})" if total != 1.0 else ""
+                    findings.append(f"PASS: {rel} column '{col}' sums to {total:.3f}{note}.")
+                elif 0.9 <= total <= 1.1:
                     findings.append(f"PROBLEM: {rel} column '{col}' sums to {total:.3f} (rounding/sum discrepancy from 1.00).")
 
     # 5. Generic 2xN count/total chi-square + positive likelihood ratios
@@ -277,16 +385,47 @@ def _generic_csv_checks(
             if sum_t > sum_c > 0:
                 lrs = [round((c / sum_c) / ((n - c) / (sum_t - sum_c)), 2) for c, n in pairs if n > c]
                 lr_str = f"; positive_LRs={lrs}" if len(lrs) == len(pairs) else ""
+                chi2_value: float | None = None
+                pval_value: float | None = None
+                test_used = "chi2"
                 try:
-                    from scipy.stats import chi2_contingency
+                    from recompute import contingency
+
                     table = [[c, t - c] for c, t in pairs]
-                    chi2, pval, _, _ = chi2_contingency(table)
-                    findings.append(
-                        f"PASS: {rel}:L2-L{len(rows)+1} totals {cc}={sum_c}, {tc}={sum_t}; "
-                        f"chi2={chi2:.3f}, p={pval:.4g}{lr_str}."
-                    )
+                    result = contingency(table)
+                    chi2_value = float(result["chi2"]) if result.get("chi2") is not None else None
+                    if result.get("expected_below_5") and result.get("p_fisher") is not None:
+                        test_used = "fisher"
+                        pval_value = float(result["p_fisher"])
+                        findings.append(
+                            f"PASS: {rel}:L2-L{len(rows)+1} totals {cc}={sum_c}, {tc}={sum_t}; "
+                            f"Fisher exact p={pval_value:.4g}{lr_str}."
+                        )
+                    elif result.get("p_chi") is not None:
+                        pval_value = float(result["p_chi"])
+                        findings.append(
+                            f"PASS: {rel}:L2-L{len(rows)+1} totals {cc}={sum_c}, {tc}={sum_t}; "
+                            f"chi2={chi2_value:.3f}, p={pval_value:.4g}{lr_str}."
+                        )
+                    else:
+                        findings.append(f"PASS: {rel}:L2-L{len(rows)+1} totals {cc}={sum_c}, {tc}={sum_t}{lr_str}.")
                 except Exception:
                     findings.append(f"PASS: {rel}:L2-L{len(rows)+1} totals {cc}={sum_c}, {tc}={sum_t}{lr_str}.")
+                exec_output: dict = {"cases": sum_c, "at_risk": sum_t, "positive_lrs": lrs, "test": test_used}
+                if chi2_value is not None:
+                    exec_output["chi2"] = chi2_value
+                if pval_value is not None:
+                    exec_output["p"] = float(f"{pval_value:.6g}")
+                _record_execution(
+                    executions,
+                    source_file=rel,
+                    file_bytes=source_bytes,
+                    operation="chi2_contingency_2xn",
+                    parameters={"case_column": cc, "total_column": tc, "groups": len(pairs)},
+                    output=exec_output,
+                    status="success",
+                    limitations="Tabla 2xN de conteos agregados; asume observaciones independientes y no ajusta por covariables.",
+                )
     return findings
 
 
@@ -294,23 +433,30 @@ def _generic_pdf_checks(
     pages: list[str],
     rel: str,
     comparisons: list[dict] | None = None,
+    executions: list[dict] | None = None,
 ) -> list[str]:
     """Pattern-based checks across PDF pages: CIs, >100%, count(pct), rounding, ranges, N shifts."""
     findings: list[str] = []
     comparisons = comparisons if comparisons is not None else []
     joined = "\n".join(pages)
+    ci_checked = ci_failed = 0
+    over_100_flagged = 0
 
     for p_idx, text in enumerate(pages, start=1):
         for match in CI_PATTERN.finditer(text):
             est, lo, hi = float(match.group(1)), float(match.group(2)), float(match.group(3))
-            if lo < hi and not (lo <= est <= hi):
-                findings.append(f"FAIL: {rel} PDF p. {p_idx}: estimate {est} outside reported CI ({lo}–{hi}).")
+            if lo < hi:
+                ci_checked += 1
+                if not (lo <= est <= hi):
+                    ci_failed += 1
+                    findings.append(f"FAIL: {rel} PDF p. {p_idx}: estimate {est} outside reported CI ({lo}–{hi}).")
 
         for match in PCT_OVER_100_RE.finditer(text):
             val = float(match.group(1))
             if val > 100.0 and len(findings) < 12:
                 ctx = text[max(0, match.start() - 35) : min(len(text), match.end() + 35)].replace("\n", " ")
                 if not any(w in ctx.lower() for w in ("increase", "fold", "higher", "more than", "relative")):
+                    over_100_flagged += 1
                     findings.append(f"PROBLEM: {rel} PDF p. {p_idx}: percentage >100% ({val}%) near '{ctx.strip()}'.")
 
         # Pattern-based count (pct) table consistency check (cluster column denominators N)
@@ -326,9 +472,6 @@ def _generic_pdf_checks(
             if clusters:
                 for c, p in pairs:
                     if p > 10.0 and all(abs((c / cl) * 100.0 - p) > 15.0 for cl in clusters):
-                        implied = c / (p / 100.0) if p else 0.0
-                        closest = min(clusters, key=lambda cl: abs(cl - implied))
-                        recalculated = c / closest * 100.0
                         _metric_comparison(
                             comparisons,
                             _metric_spec(
@@ -344,24 +487,47 @@ def _generic_pdf_checks(
                             ),
                             _metric_spec(
                                 "percentage in table",
-                                f"{recalculated:.1f}",
-                                definition="percentage recalculated with the inferred table denominator",
+                                "not computed",
+                                definition="not recomputed because the cell denominator is not declared",
                                 unit="%",
-                                denominator=f"{closest:.0f} (inferred cluster)",
+                                denominator="not documented",
                                 population=f"PDF page {p_idx} table",
-                                calculation_method="count / denominator * 100",
+                                calculation_method="not applied without a declared denominator",
                                 aggregation_level="table cell",
                                 source_location=f"{rel} PDF p. {p_idx}",
                             ),
                             comparability="uncertain",
-                            reason="El denominador de la celda no está documentado; solo se infiere de otras filas.",
-                            differences=[f"publicado {p:g}% frente a recalculado {recalculated:.1f}%"],
+                            reason="El denominador de la celda no está documentado; no se infiere a partir de otras filas.",
+                            differences=[f"publicado {p:g}%; no recalculado sin denominador declarado"],
                             status="inconclusive",
-                            explanation="Diferencia aparente; no se declara discrepancia sin el denominador explícito de la celda.",
+                            explanation="No comparable: denominador no declarado. No se declara discrepancia.",
                         )
-                        findings.append(
-                            f"PROBLEM: {rel} PDF p. {p_idx}: '{c} ({p})' is inconsistent with table denominators {[round(cl) for cl in clusters[:3]]}; denominator for this cell is not explicit, so this is an apparent discrepancy."
-                        )
+                        # The inferred-denominator difference is recorded once, as an
+                        # uncertain metric comparison; it is not repeated as a problem.
+
+    pdf_input_hash = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
+    if ci_checked:
+        _record_execution(
+            executions,
+            source_file=rel,
+            input_hash=pdf_input_hash,
+            operation="pdf_ci_bounds",
+            parameters={"pages": len(pages)},
+            output={"checked": ci_checked, "failed": ci_failed},
+            status="success",
+            limitations="Detección por patrón textual; formatos de IC no reconocidos no se cuentan.",
+        )
+    if over_100_flagged:
+        _record_execution(
+            executions,
+            source_file=rel,
+            input_hash=pdf_input_hash,
+            operation="pdf_percentage_range",
+            parameters={"pages": len(pages)},
+            output={"flagged": over_100_flagged},
+            status="success",
+            limitations="Un porcentaje >100 puede ser válido si el contexto indica aumento relativo; se excluyen esos casos.",
+        )
 
     # Rounding / upper-bound consistency ("at most 4%" vs "4.1%" or "5.2%")
     if pages:
@@ -369,16 +535,29 @@ def _generic_pdf_checks(
         rest = "\n".join(pages[1:])
         for m in AT_MOST_PCT_RE.finditer(early):
             bound = float(m.group(1))
+            bound_context = early[max(0, m.start() - 140) : m.end() + 140]
             seen_vals: set[float] = set()
             for pm in re.finditer(r"\b(\d+(?:\.\d+)?)\s*%", rest):
                 val = float(pm.group(1))
-                if bound < val <= bound + 5.0 and val not in seen_vals:
-                    seen_vals.add(val)
-                    findings.append(
-                        f"PROBLEM: {rel} PDF p. 1 states 'at most {bound}%' while later text/tables report {val}%."
-                    )
-                    if len(seen_vals) >= 3:
-                        break
+                if not (bound < val <= bound + 5.0) or val in seen_vals:
+                    continue
+                # Same-magnitude gate: an introductory bound is not compared with
+                # an unrelated result merely because both are percentages.
+                value_context = rest[max(0, pm.start() - 140) : pm.end() + 140]
+                if not contexts_comparable(
+                    bound_context,
+                    value_context,
+                    require_two_topics=True,
+                    require_specific_role=True,
+                    strict_same_role=True,
+                ):
+                    continue
+                seen_vals.add(val)
+                findings.append(
+                    f"PROBLEM: {rel} PDF p. 1 states 'at most {bound}%' while later text/tables report {val}%."
+                )
+                if len(seen_vals) >= 3:
+                    break
 
     # Theoretical vs observed range consistency (check min and max independently)
     tr = THEO_RANGE_RE.search(joined)
@@ -421,6 +600,9 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
         "unreadable_or_binary": [],
         "generic_checks": [],
         "metric_comparisons": [],
+        "executions": [],
+        "quantitative_checks": [],
+        "author_questions": [],
     }
 
     for path in sorted(paper_dir.rglob("*")):
@@ -439,7 +621,22 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                 header = rows[0] if rows else []
                 report["csv_checks"].append(f"{rel}: {max(len(rows) - 1, 0)} data rows, columns={header}")
                 report["generic_checks"].extend(
-                    _generic_csv_checks(path, rel, delimiter=delim, comparisons=report["metric_comparisons"])
+                    _generic_csv_checks(
+                        path,
+                        rel,
+                        delimiter=delim,
+                        comparisons=report["metric_comparisons"],
+                        executions=report["executions"],
+                    )
+                )
+                collect_dispatch(
+                    report,
+                    dispatch_table(
+                        header,
+                        rows[1:],
+                        source=rel,
+                        input_hash=_hash_file(path),
+                    ),
                 )
             except Exception as exc:
                 report["unreadable_or_binary"].append(f"presente pero no legible: {rel} ({exc}); las afirmaciones que dependen de él quedan como Cannot be assessed.")
@@ -448,6 +645,7 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
             try:
                 wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
                 sheets = wb.sheetnames
+                xlsx_hash = _hash_file(path)
                 report["excel_checks"].append(f"{rel}: {len(sheets)} sheets {sheets}")
                 is_huge = path.stat().st_size >= 5 * 1024 * 1024
                 row_cap = 150 if is_huge else 400
@@ -486,6 +684,15 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
 
                     # Generic quantitative cross-checks on structured Excel sheets
                     if header_row and data_rows:
+                        collect_dispatch(
+                            report,
+                            dispatch_table(
+                                header_row,
+                                data_rows,
+                                source=f"{rel} [{s_name}]",
+                                input_hash=xlsx_hash,
+                            ),
+                        )
                         low_hdrs = [h.lower() for h in header_row]
                         # A. Cohort / group / stage breakdown
                         grp_idx = next((i for i, h in enumerate(low_hdrs) if any(k in h for k in ("tumor type", "group", "cohort", "diagnosis"))), None)
@@ -538,6 +745,24 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                                 report["generic_checks"].append(
                                     f"PASS: {rel} [{s_name}] recomputed top-1 argmax classification accuracy = {ok_cnt}/{tot_cnt} ({ok_cnt / tot_cnt * 100:.2f}%)."
                                 )
+                                _record_execution(
+                                    report["executions"],
+                                    source_file=rel,
+                                    input_hash=xlsx_hash,
+                                    operation="top1_argmax_accuracy",
+                                    parameters={
+                                        "sheet": s_name,
+                                        "group_column": header_row[grp_idx] if grp_idx is not None and grp_idx < len(header_row) else "",
+                                        "probability_columns": [label for _, label in prob_cols],
+                                    },
+                                    output={
+                                        "correct": ok_cnt,
+                                        "total": tot_cnt,
+                                        "accuracy_pct": round(ok_cnt / tot_cnt * 100.0, 2),
+                                    },
+                                    status="success",
+                                    limitations="Reproduce la clase más probable por fila; no valida el modelo ni el entrenamiento.",
+                                )
 
                         # C. Regression / model coefficient completeness
                         coef_idx = next((i for i, h in enumerate(low_hdrs) if "coefficient" in h or "weight" in h), None)
@@ -578,6 +803,24 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                                 elif p_val is not None:
                                     sub_rows.append((int(n_val), p_val))
                             if checked_groups > 0:
+                                _record_execution(
+                                    report["executions"],
+                                    source_file=rel,
+                                    input_hash=xlsx_hash,
+                                    operation="group_subtotal_proportions",
+                                    parameters={
+                                        "sheet": s_name,
+                                        "n_column": header_row[n_idx] if n_idx < len(header_row) else "",
+                                        "percentage_column": header_row[pct_idx] if pct_idx < len(header_row) else "",
+                                    },
+                                    output={
+                                        "groups": checked_groups,
+                                        "total_n": total_patients,
+                                        "mismatches": mismatches,
+                                    },
+                                    status="success",
+                                    limitations="Depende de totales de grupo documentados; un desajuste puede ser aritmético o de denominador.",
+                                )
                                 if mismatches == 0:
                                     report["generic_checks"].append(
                                         f"PASS: {rel} [{s_name}] verified {checked_groups} group subtotals (total n={total_patients}) and all stage proportions within 0.5%."
@@ -621,12 +864,31 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                         if len(data_rows) >= 3 and len(header_row) >= 4:
                             num_cols: list[list[float]] = []
                             for ci in range(len(header_row)):
+                                header_low = (header_row[ci] or "").lower()
+                                probability_like = any(
+                                    k in header_low for k in ("probab", "prob", "freq", "proportion", "share", "rate", "p_")
+                                ) or any(k in s_name.lower() for k in ("confusion", "probability"))
+                                if not probability_like:
+                                    continue  # never sum arbitrary numeric columns (genes, groups, cases+controls)
                                 col_vals = [_try_float(r[ci]) for r in data_rows if ci < len(r)]
                                 floats = [v for v in col_vals if v is not None and 0.0 <= v <= 1.0]
                                 if len(floats) >= 3 and len(floats) >= len(data_rows) // 2:
                                     num_cols.append(floats)
                             if len(num_cols) >= 3:
                                 simplex_ok = sum(1 for col in num_cols if abs(sum(col) - 1.0) <= 0.02)
+                                _record_execution(
+                                    report["executions"],
+                                    source_file=rel,
+                                    input_hash=xlsx_hash,
+                                    operation="excel_simplex_columns",
+                                    parameters={"sheet": s_name, "numeric_columns": len(num_cols)},
+                                    output={
+                                        "columns_summing_to_one": simplex_ok,
+                                        "columns_checked": len(num_cols),
+                                    },
+                                    status="success" if simplex_ok > 0 else "skipped",
+                                    limitations="Columnas que suman 1 son consistentes con probabilidades; no prueba su calibración.",
+                                )
                                 if simplex_ok > 0:
                                     report["generic_checks"].append(
                                         f"PASS: {rel} [{s_name}] probability/confusion matrix has {simplex_ok}/{len(num_cols)} columns summing to 1.00 (±0.02)."
@@ -692,8 +954,17 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                     pages,
                     main_pdf.relative_to(paper_dir).as_posix(),
                     comparisons=report["metric_comparisons"],
+                    executions=report["executions"],
                 )
             )
+            for page_idx, page_text in enumerate(pages, start=1):
+                collect_dispatch(
+                    report,
+                    dispatch_text(
+                        page_text,
+                        source=f"{main_pdf.relative_to(paper_dir).as_posix()} PDF p. {page_idx}",
+                    ),
+                )
         except Exception as exc:
             report["unreadable_or_binary"].append(f"presente pero no legible: {main_pdf.name} ({exc}); las afirmaciones que dependen de él quedan como Cannot be assessed.")
 
@@ -703,7 +974,16 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
         report["generic_checks"].append("UNASSESSED: Individual-level data are under controlled access; complete participant-level reproduction is not possible.")
 
     supplement_pdfs = [p for p in pdf_files if "supplement" in p.name.lower() or "appendix" in p.name.lower()]
-    if not supplement_pdfs:
+    mentions_supplement = (
+        "supplement" in readme_text
+        or "appendix" in readme_text
+        or any(
+            "supplement" in p.name.lower() or "appendix" in p.name.lower()
+            for p in paper_dir.rglob("*")
+            if p.is_file()
+        )
+    )
+    if not supplement_pdfs and mentions_supplement:
         report["generic_checks"].append("UNASSESSED: Supplementary appendix PDF is unavailable; its contents cannot be evaluated.")
 
     if not any(p.suffix.lower() in {".r", ".py", ".sh", ".ipynb", ".m", ".jl"} for p in paper_dir.rglob("*")):

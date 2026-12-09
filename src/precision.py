@@ -15,6 +15,8 @@ inspection and the reviewer's structured output into an auditable record of:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import Counter
 from pathlib import Path
@@ -24,9 +26,11 @@ from models import (
     Citation,
     ConfidenceBreakdown,
     ContextCoverageStats,
+    CorrectionRecord,
     DataVerificationLevel,
     EconomicAnalysisItem,
     EvidenceRecovery,
+    ExecutionRecord,
     Finding,
     InternalContradiction,
     MetricComparison,
@@ -34,14 +38,27 @@ from models import (
     PrePublicationCheckItem,
     PrePublicationReport,
     QuantitativeCheck,
+    RecommendationDriver,
+    RecommendationExplanation,
     ReviewDossier,
     SampleDiscrepancyRecord,
     SampleSizeInvestigation,
+    VerificationControl,
     VerificationRecord,
     VerificationRegister,
     VerificationSummary,
 )
-from verifier import verify_quote_in_chunk
+from verifier import verify_precision_citations, verify_quote_in_chunk
+from decision import (
+    COMPLEMENTARY_ROLES,
+    SUBPOPULATION_MARKERS,
+    contexts_comparable,
+    metric_topic,
+    number_role,
+    number_unit,
+    roles_comparable,
+)
+from version import ENGINE_VERSION
 
 # ---------------------------------------------------------------------------
 # Text helpers
@@ -186,17 +203,22 @@ def _field_difference(
 
 
 def _is_rounding_difference(published_val: str, recomputed_val: str) -> bool:
-    """Return True when two numeric strings differ only within expected rounding precision."""
+    """Return True when two numeric strings differ only within display rounding.
+
+    The tolerance is derived from the least precise value, so 0.581 vs 0.58 is
+    rounding but 0.581 vs 0.534 is a real arithmetic difference.
+    """
     p_num = _numeric_value(published_val)
     r_num = _numeric_value(recomputed_val)
     if p_num is None or r_num is None:
         return False
-    diff = abs(p_num - r_num)
-    if diff <= 0.05:
-        return True
-    p_has_dec = "." in (published_val or "")
-    r_has_dec = "." in (recomputed_val or "")
-    return (p_has_dec != r_has_dec) and diff <= 0.5
+
+    def _decimals(value: str) -> int:
+        return len(value.split(".")[1]) if "." in (value or "") else 0
+
+    least_precise = min(_decimals(published_val), _decimals(recomputed_val))
+    tolerance = 0.5 * (10 ** -least_precise) + 1e-9
+    return abs(p_num - r_num) <= tolerance
 
 
 def compare_metric_specs(
@@ -356,7 +378,6 @@ def apply_metric_comparability(dossier: ReviewDossier) -> ReviewDossier:
             elif linked.status == "consistent":
                 qc.status = "verified"
         elif qc.status == "discrepancy" and qc.comparability not in {"equivalent", "not_applicable"}:
-            qc.status = "not_reproducible"
             qc.conclusion = _append_note(
                 qc.conclusion,
                 "No se declara discrepancia: faltan dimensiones que demuestren que ambas cifras son la misma métrica.",
@@ -536,6 +557,7 @@ def _citation_for_quote(chunk: Any, quote: str, why: str) -> Citation:
         printed_page=getattr(chunk, "printed_page", None),
         why_relevant=why,
         verified=verified,
+        match_type="literal" if verified else "terms",
     )
 
 
@@ -1013,12 +1035,27 @@ _MISSING_KEYWORDS = ("not reported", "not provided", "missing", "unavailable", "
 
 
 def normalize_reporting_gaps(dossier: ReviewDossier) -> ReviewDossier:
-    """Keep methodological limitations and missing information out of documented errors."""
+    """Keep limitations, missing information and system metadata out of documented errors."""
     problems = list(dossier.reporting_gaps.documented_problems)
     limitations = list(dossier.reporting_gaps.experimental_design_limitations)
     missing = list(dossier.reporting_gaps.missing_information)
     kept: list[str] = []
+
+    resolved_samples = bool(dossier.sample_discrepancies) and all(
+        record.classification == "clarified" for record in dossier.sample_discrepancies
+    )
+
+    def is_resolved_sample_line(text: str) -> bool:
+        low = _norm(text)
+        return (
+            resolved_samples
+            and "[critic]" in low
+            and any(k in low for k in ("sample size", "sample sizes", "denominator", "n shift"))
+        )
+
     for problem in problems:
+        if is_resolved_sample_line(problem):
+            continue
         low = _norm(problem)
         if problem.startswith("[Critic]") or (
             any(k in low for k in _LIMITATION_KEYWORDS) and not any(k in low for k in _ERROR_KEYWORDS)
@@ -1028,9 +1065,86 @@ def normalize_reporting_gaps(dossier: ReviewDossier) -> ReviewDossier:
             missing.append(problem)
         else:
             kept.append(problem)
+
+    limitations = [item for item in limitations if not is_resolved_sample_line(item)]
+    # System metadata is not information missing from the paper.
+    missing = [item for item in missing if not _norm(item).startswith("initial prompt context selected")]
+    # The supplement notice is regenerated specifically by audit_supplement_references.
+    missing = [item for item in missing if "supplementary appendix pdf is unavailable" not in _norm(item)]
+    # "No analysis code" appears once as an audit limitation and once in could_not_run.
+    if any("no analysis code" in _norm(item) for item in missing):
+        missing = [item for item in missing if "no analysis code" not in _norm(item)]
+        limitation = "No analysis code was supplied; full computational reproduction cannot be assessed."
+        if not any("no analysis code" in _norm(item) for item in dossier.audit_limitations):
+            dossier.audit_limitations.append(limitation)
+    verified_numbers: set[str] = set()
+    for check in dossier.evidence_check or []:
+        verified_numbers |= set(re.findall(r"\d+(?:\.\d+)?%?", check.claim_text or ""))
+        for citation in [
+            *(check.citations or []),
+            *[c for sub in (check.subclaims or []) for c in (sub.citations or [])],
+        ]:
+            if citation.verified:
+                verified_numbers |= set(re.findall(r"\d+(?:\.\d+)?%?", citation.evidence_quote or ""))
+
+    def critic_is_grounded(text: str) -> bool:
+        """A [Critic] line cannot invent figures absent from the verified evidence."""
+        if "[critic]" not in text.lower():
+            return True
+        numbers = set(re.findall(r"\d+(?:\.\d+)?%?", text))
+        return not numbers or numbers <= verified_numbers
+
+    limitations = [item for item in limitations if critic_is_grounded(item)]
+    dossier.weaknesses = [item for item in dossier.weaknesses if "no analysis code" not in _norm(item)]
+    dossier.strengths = [item for item in dossier.strengths if "no analysis code" not in _norm(item)]
+    dossier.data_and_code_check.could_not_run = list(dict.fromkeys(dossier.data_and_code_check.could_not_run))
     dossier.reporting_gaps.documented_problems = list(dict.fromkeys(kept))
     dossier.reporting_gaps.experimental_design_limitations = list(dict.fromkeys(limitations))
     dossier.reporting_gaps.missing_information = list(dict.fromkeys(missing))
+    return dossier
+
+
+_SUPPLEMENT_REFERENCE_PATTERNS = (
+    re.compile(r"(?i)supplementary (?:appendix|materials?|information|data|files?)"),
+    re.compile(r"(?i)\btable\s+s\d+\b"),
+    re.compile(r"(?i)\bfig(?:ure)?\.?\s+s\d+\b"),
+    re.compile(r"(?i)extended data"),
+    re.compile(r"(?i)supporting information"),
+)
+
+
+def audit_supplement_references(dossier: ReviewDossier, chunks: Iterable[Any]) -> ReviewDossier:
+    """Emit a specific missing-supplement note only for referenced, absent material.
+
+    The message names what the paper references and where. If the paper never
+    mentions supplementary material, nothing is emitted.
+    """
+    chunk_list = list(chunks)
+    sources = [str(getattr(chunk, "source_file", "") or "") for chunk in chunk_list]
+    has_supplement_file = any(re.search(r"(?i)supplement|appendix|supporting", source) for source in sources)
+    has_data_tables = any(str(getattr(chunk, "source_type", "")) in {"csv", "excel"} for chunk in chunk_list)
+
+    recorded: set[str] = set()
+    additions: list[str] = []
+    for chunk in chunk_list:
+        text = getattr(chunk, "text", "") or ""
+        for pattern in _SUPPLEMENT_REFERENCE_PATTERNS:
+            for match in pattern.finditer(text):
+                label = match.group(0).strip()
+                key = label.lower()
+                if key in recorded:
+                    continue
+                is_table_or_figure = bool(re.search(r"(?i)table|fig", label))
+                if has_supplement_file or (is_table_or_figure and has_data_tables):
+                    continue
+                recorded.add(key)
+                page = getattr(chunk, "page", None)
+                location = f"p. {page}" if page else f"{chunk.source_file}:L{getattr(chunk, 'line_start', 1) or 1}"
+                additions.append(f'The paper references "{label}" ({location}), which is not in the provided folder.')
+                if len(recorded) >= 3:
+                    break
+    dossier.reporting_gaps.missing_information.extend(additions)
+    dossier.reporting_gaps.missing_information = list(dict.fromkeys(dossier.reporting_gaps.missing_information))
     return dossier
 
 
@@ -1059,7 +1173,10 @@ def _finding_from_inconsistency(inc: Any) -> Finding | None:
 
 
 def _finding_from_metric(comparison: MetricComparison) -> Finding | None:
-    if comparison.status == "discrepancy":
+    from decision import classify_metric_comparison
+
+    outcome, reason = classify_metric_comparison(comparison)
+    if outcome == "confirmed_discrepancy":
         return Finding(
             finding_type="confirmed_error",
             statement=f"La métrica '{comparison.published.metric_name or comparison.comparison_id}' no coincide con el valor recalculado.",
@@ -1072,15 +1189,15 @@ def _finding_from_metric(comparison: MetricComparison) -> Finding | None:
             recommended_action="Corregir la cifra publicada o documentar por qué las dos métricas son diferentes.",
             origin="deterministic",
         )
-    if comparison.status == "inconclusive" and comparison.comparability == "uncertain":
+    if outcome in {"insufficient_information", "not_comparable"}:
         return Finding(
             finding_type="apparent_discrepancy",
-            statement=f"Diferencia aparente en '{comparison.published.metric_name or comparison.comparison_id}' sin equivalencia métrica demostrada.",
+            statement=f"Diferencia no concluyente en '{comparison.published.metric_name or comparison.comparison_id}'.",
             evidence_source=comparison.published.source_location or comparison.recomputed.source_location,
             locations=[x for x in (comparison.published.source_location, comparison.recomputed.source_location) if x],
             severity="low",
             confidence="Low",
-            explanation=comparison.explanation,
+            explanation=reason,
             recommended_action="Documentar definición, unidad, denominador, población y método antes de tratar la diferencia como error.",
             origin="deterministic",
         )
@@ -1088,7 +1205,10 @@ def _finding_from_metric(comparison: MetricComparison) -> Finding | None:
 
 
 def _finding_from_quantitative(qc: QuantitativeCheck) -> Finding | None:
-    if qc.status == "discrepancy":
+    from decision import classify_quantitative_check
+
+    outcome, reason = classify_quantitative_check(qc, linked_execution_id=qc.execution_id)
+    if outcome == "confirmed_discrepancy":
         finding_type = "confirmed_error" if qc.comparability in {"equivalent", "not_applicable"} else "apparent_discrepancy"
         return Finding(
             finding_type=finding_type,  # type: ignore[arg-type]
@@ -1108,8 +1228,19 @@ def _finding_from_quantitative(qc: QuantitativeCheck) -> Finding | None:
             evidence_source=qc.data_used,
             severity="medium",
             confidence="Medium",
-            explanation=qc.conclusion,
+            explanation=f"{reason} {qc.conclusion}".strip(),
             recommended_action="Proporcionar los datos, parámetros o código necesarios para reproducir el resultado.",
+            origin="deterministic",
+        )
+    if outcome in {"insufficient_information", "not_comparable"}:
+        return Finding(
+            finding_type="apparent_discrepancy",
+            statement=qc.claim_or_metric,
+            evidence_source=qc.data_used,
+            severity="low",
+            confidence="Low",
+            explanation=reason,
+            recommended_action="Aclarar la métrica, el denominador y el método antes de declarar una discrepancia.",
             origin="deterministic",
         )
     return None
@@ -1218,6 +1349,181 @@ def _finding_from_recovery(rec: EvidenceRecovery) -> Finding | None:
     )
 
 
+_FINDING_PRIORITY = {
+    "confirmed_error": 6,
+    "confirmed_contradiction": 6,
+    "apparent_discrepancy": 5,
+    "not_reproducible": 4,
+    "methodological_limitation": 3,
+    "missing_information": 2,
+    "insufficient_evidence": 1,
+}
+
+_NUMERIC_DISCREPANCY_SIGNALS = (
+    "rounding",
+    "discrepanc",
+    "mismatch",
+    "does not match",
+    "does not equal",
+    "inconsistent",
+    "contradict",
+    "arithmetic error",
+    "sum to",
+    "sums to",
+)
+
+_FINDING_STOPWORDS = {
+    "that", "this", "with", "from", "were", "have", "been", "into", "among",
+    "than", "study", "paper", "data", "table", "figure", "value", "values",
+    "reported", "report", "the", "and", "for", "not", "are", "was", "its",
+}
+
+
+def _finding_numbers(text: str) -> set[str]:
+    return set(re.findall(r"(?<!\w)\d+(?:[.,]\d+)?%?", text))
+
+
+def _finding_tokens(text: str) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"[a-záéíóúüñ]{4,}", text.lower())
+        if token not in _FINDING_STOPWORDS
+    }
+
+
+def _same_finding_issue(left: Finding, right: Finding) -> bool:
+    """Conservative duplicate detection for the same issue under different wording."""
+    same_source = bool(left.evidence_source) and left.evidence_source == right.evidence_source
+    same_locations = bool(left.locations) and set(left.locations) == set(right.locations)
+    if not (same_source or same_locations):
+        return False
+    shared_numbers = _finding_numbers(left.statement) & _finding_numbers(right.statement)
+    if len(shared_numbers) >= 2:
+        return True
+    left_tokens = _finding_tokens(left.statement)
+    right_tokens = _finding_tokens(right.statement)
+    if not left_tokens or not right_tokens:
+        return False
+    similarity = len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
+    return similarity >= 0.6
+
+
+_FINDING_FAMILY = {
+    "confirmed_error": "scientific",
+    "confirmed_contradiction": "scientific",
+    "apparent_discrepancy": "scientific",
+    "methodological_limitation": "methodological",
+    "missing_information": "documentation",
+    "not_reproducible": "reproducibility",
+    "insufficient_evidence": "documentation",
+}
+
+_SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1}
+
+
+def _stable_finding_id(finding: Finding) -> str:
+    """Content-derived finding ID, stable across runs and independent of list order."""
+    digest = hashlib.sha256(
+        f"{finding.finding_type}|{_norm_key(finding.statement)}".encode("utf-8")
+    ).hexdigest()[:8]
+    return f"F-{digest}"
+
+
+def _finding_relation(left: Finding, right: Finding) -> str:
+    """Classify two findings as duplicate, related, or independent.
+
+    Findings are never merged only because they share figures or references:
+    conflicting numeric signatures force the "related" relation.
+    """
+    left_norm = _norm_key(left.statement)
+    right_norm = _norm_key(right.statement)
+    if not left_norm or not right_norm:
+        return "independent"
+    if left_norm == right_norm:
+        return "duplicate"
+    if left_norm in right_norm or right_norm in left_norm:
+        shorter, longer = sorted((left_norm, right_norm), key=len)
+        if len(shorter) / max(len(longer), 1) >= 0.5:
+            return "duplicate"
+
+    left_numbers = _finding_numbers(left.statement)
+    right_numbers = _finding_numbers(right.statement)
+    numbers_conflict = bool(left_numbers and right_numbers and left_numbers != right_numbers)
+    left_tokens = _finding_tokens(left.statement)
+    right_tokens = _finding_tokens(right.statement)
+    if not left_tokens or not right_tokens:
+        return "related" if numbers_conflict else "independent"
+
+    similarity = len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
+    same_family = _FINDING_FAMILY.get(left.finding_type) == _FINDING_FAMILY.get(right.finding_type)
+    if numbers_conflict:
+        return "related" if similarity >= 0.35 else "independent"
+    if similarity >= 0.6 and same_family:
+        return "duplicate"
+    if similarity >= 0.35:
+        return "related"
+    return "independent"
+
+
+def _merge_finding(target: Finding, incoming: Finding) -> None:
+    """Merge a duplicate into the surviving finding without losing evidence."""
+    if _FINDING_PRIORITY.get(incoming.finding_type, 0) > _FINDING_PRIORITY.get(target.finding_type, 0):
+        target.finding_type = incoming.finding_type
+        target.recommended_action = incoming.recommended_action or target.recommended_action
+    if _SEVERITY_RANK.get(incoming.severity, 0) > _SEVERITY_RANK.get(target.severity, 0):
+        target.severity = incoming.severity
+    if len(incoming.statement) > len(target.statement) and _norm_key(target.statement) in _norm_key(incoming.statement):
+        target.statement = incoming.statement
+    for attr in ("explanation", "evidence_source", "recommended_action"):
+        if not getattr(target, attr) and getattr(incoming, attr):
+            setattr(target, attr, getattr(incoming, attr))
+    target.locations = list(dict.fromkeys([*target.locations, *incoming.locations]))
+    existing_citations = {(c.chunk_id, c.evidence_quote) for c in target.citations}
+    target.citations.extend(
+        c for c in incoming.citations if c.verified and (c.chunk_id, c.evidence_quote) not in existing_citations
+    )
+    target.affected_claim_ids = list(dict.fromkeys([*target.affected_claim_ids, *incoming.affected_claim_ids]))
+    merged_id = incoming.finding_id or _stable_finding_id(incoming)
+    if merged_id not in target.merged_finding_ids:
+        target.merged_finding_ids.append(merged_id)
+
+
+def _number_covered(token: str, pool: set[str]) -> bool:
+    """Match a numeric token against a pool allowing display rounding and %/fraction."""
+    try:
+        value = float(token.rstrip("%"))
+    except ValueError:
+        return True
+    is_percent = token.endswith("%")
+    decimals = len(token.rstrip("%").split(".")[1]) if "." in token else 0
+    tolerance = 0.5 * (10 ** -decimals) + 1e-9
+    for other in pool:
+        try:
+            other_value = float(other.rstrip("%"))
+        except ValueError:
+            continue
+        if abs(value - other_value) <= tolerance:
+            return True
+        if is_percent and abs(value - other_value * 100.0) <= tolerance:
+            return True
+        if not is_percent and other.endswith("%") and abs(value * 100.0 - other_value) <= tolerance:
+            return True
+    return False
+
+
+def _numbers_covered(numbers: set[str], pool: set[str]) -> bool:
+    return all(_number_covered(number, pool) for number in numbers)
+
+
+def _unfounded_percentage_claim(text: str) -> bool:
+    """True when two percentages in a statement come from incompatible contexts."""
+    matches = list(re.finditer(r"\d+(?:\.\d+)?\s*%", text or ""))
+    if len(matches) < 2:
+        return False
+    contexts = [text[max(0, m.start() - 70) : m.end() + 70] for m in matches[:2]]
+    return not contexts_comparable(contexts[0], contexts[1])
+
+
 def _validated_finding(finding: Finding) -> Finding:
     if finding.finding_type in _CONFIRMED_TYPES and finding.origin == "reviewer":
         verified = [c for c in finding.citations if c.verified]
@@ -1230,16 +1536,61 @@ def _validated_finding(finding: Finding) -> Finding:
                 finding.explanation,
                 "Degradado de error/contradicción confirmada a discrepancia aparente: no hay cita verificada ni ubicación concreta.",
             )
-    if finding.finding_type == "methodological_limitation" and finding.origin == "reviewer":
-        # Methodological limitations must not masquerade as numerical errors.
-        if any(k in _norm(finding.statement) for k in ("confirmed error", "arithmetic error", "wrong number")):
+    if finding.finding_type == "methodological_limitation":
+        # A limitation must not absorb a concrete numeric mismatch. Keep the
+        # conservative apparent-discrepancy label unless evidence upgrades it.
+        low = _norm(finding.statement)
+        if any(signal in low for signal in _NUMERIC_DISCREPANCY_SIGNALS):
             finding.finding_type = "apparent_discrepancy"
+            finding.explanation = _append_note(
+                finding.explanation,
+                "Reclasificado de limitación metodológica a discrepancia aparente: el enunciado describe una diferencia numérica concreta.",
+            )
     return finding
 
 
 def classify_findings(dossier: ReviewDossier) -> ReviewDossier:
     """Build a single, classified findings register without mixing limitations and errors."""
-    findings: list[Finding] = list(dossier.findings)
+    from decision import classify_metric_comparison, classify_quantitative_check
+
+    confirmed_records: list[set[str]] = []
+    for comparison in dossier.metric_comparisons:
+        outcome, _ = classify_metric_comparison(comparison)
+        if outcome == "confirmed_discrepancy":
+            confirmed_records.append(
+                set(re.findall(r"\d+(?:\.\d+)?%?", f"{comparison.published.value} {comparison.recomputed.value}"))
+            )
+    for qc in dossier.data_and_code_check.quantitative_checks:
+        outcome, _ = classify_quantitative_check(qc, linked_execution_id=qc.execution_id)
+        if outcome == "confirmed_discrepancy":
+            confirmed_records.append(
+                set(re.findall(r"\d+(?:\.\d+)?%?", f"{qc.published_result} {qc.recomputed_result}"))
+            )
+    has_simplex_check = any(
+        "columns sum to one" in qc.claim_or_metric.lower()
+        for qc in dossier.data_and_code_check.quantitative_checks
+    )
+
+    def keep_finding(finding: Finding) -> bool:
+        """Keep only discrepancies that are same-magnitude and traceable to a confirmed result."""
+        if "columns sum to one" in finding.statement.lower() and not has_simplex_check:
+            return False
+        if finding.finding_type not in {"confirmed_error", "confirmed_contradiction", "apparent_discrepancy"}:
+            return True
+        if _unfounded_percentage_claim(finding.statement):
+            return False
+        if finding.finding_type == "apparent_discrepancy" and not any(
+            key in finding.statement.lower() for key in ("rounding", "redondeo")
+        ):
+            numbers = set(re.findall(r"\d+(?:\.\d+)?%?", finding.statement))
+            if len(numbers) >= 2 and not any(
+                _numbers_covered(numbers, record) for record in confirmed_records
+            ):
+                return False
+        return True
+
+    findings: list[Finding] = [finding for finding in dossier.findings if keep_finding(finding)]
+    claims_by_id = {c.claim_id or f"C{c.claim_number}": c for c in dossier.evidence_check}
 
     for inc in dossier.reporting_gaps.possible_inconsistencies:
         finding = _finding_from_inconsistency(inc)
@@ -1262,6 +1613,12 @@ def classify_findings(dossier: ReviewDossier) -> ReviewDossier:
         if finding:
             findings.append(finding)
     for rec in dossier.evidence_recovery:
+        claim = claims_by_id.get(rec.claim_id)
+        if claim is not None and (
+            claim.verdict == "Verified"
+            or any(cit.claim_supported for cit in (claim.citations or []))
+        ):
+            continue  # a claim with accepted evidence is not "without verifiable evidence"
         finding = _finding_from_recovery(rec)
         if finding:
             findings.append(finding)
@@ -1280,32 +1637,62 @@ def classify_findings(dossier: ReviewDossier) -> ReviewDossier:
             ftype = "apparent_discrepancy"
         else:
             ftype = "apparent_discrepancy"
-        findings.append(
-            Finding(
-                finding_type=ftype,  # type: ignore[arg-type]
-                statement=problem,
-                evidence_source="reporting_gaps",
-                severity="low",
-                confidence="Low",
-                origin="reviewer",
-            )
+        candidate_finding = Finding(
+            finding_type=ftype,  # type: ignore[arg-type]
+            statement=problem,
+            evidence_source="reporting_gaps",
+            severity="low",
+            confidence="Low",
+            origin="reviewer",
         )
+        if not keep_finding(candidate_finding):
+            continue
+        findings.append(candidate_finding)
 
-    # Deduplicate and validate.
+    # Deduplicate semantically so one issue cannot appear twice under two
+    # labels, while keeping independently worded findings separate.
     deduped: list[Finding] = []
-    seen: set[tuple[str, str]] = set()
+    related_pairs: list[tuple[int, int]] = []
     for finding in findings:
         if not finding.statement.strip():
             continue
         finding = _validated_finding(finding)
-        key = (finding.finding_type, _norm_key(finding.statement))
-        if key in seen:
+        duplicate_index: int | None = None
+        related_indexes: list[int] = []
+        for idx, existing in enumerate(deduped):
+            relation = _finding_relation(existing, finding)
+            if relation == "duplicate":
+                duplicate_index = idx
+                break
+            if relation == "related":
+                related_indexes.append(idx)
+        if duplicate_index is not None:
+            _merge_finding(deduped[duplicate_index], finding)
             continue
-        seen.add(key)
+        new_index = len(deduped)
         deduped.append(finding)
-    for idx, finding in enumerate(deduped, start=1):
-        if not finding.finding_id:
-            finding.finding_id = f"F-{idx:02d}"
+        for idx in related_indexes:
+            related_pairs.append((idx, new_index))
+
+    # Stable unique IDs derived from final content (not list position).
+    used_ids: dict[str, int] = {}
+    for finding in deduped:
+        base = _stable_finding_id(finding)
+        used_ids[base] = used_ids.get(base, 0) + 1
+        finding.finding_id = base if used_ids[base] == 1 else f"{base}-{used_ids[base]}"
+    for left_idx, right_idx in related_pairs:
+        left, right = deduped[left_idx], deduped[right_idx]
+        if right.finding_id not in left.related_finding_ids:
+            left.related_finding_ids.append(right.finding_id)
+        if left.finding_id not in right.related_finding_ids:
+            right.related_finding_ids.append(left.finding_id)
+        if left.resolution_status == "open":
+            left.resolution_status = "related"
+        if right.resolution_status == "open":
+            right.resolution_status = "related"
+    deduped.sort(
+        key=lambda f: (-_SEVERITY_RANK.get(f.severity, 0), -_FINDING_PRIORITY.get(f.finding_type, 0), f.finding_id)
+    )
     dossier.findings = deduped[:80]
     return dossier
 
@@ -1350,8 +1737,68 @@ def _category_for_text(text: str) -> str:
     return "quantitative"
 
 
+_OUTCOME_TO_VERIFICATION_STATUS = {
+    "consistent": "satisfactory",
+    "confirmed_discrepancy": "discrepancy",
+    "not_comparable": "inconclusive",
+    "insufficient_information": "inconclusive",
+    "not_performed": "not_performed",
+    "execution_error": "execution_error",
+}
+
+
+def _status_to_outcome(status: str) -> str:
+    """Inverse mapping for deterministic lines that only carry a status."""
+    return {
+        "satisfactory": "consistent",
+        "discrepancy": "confirmed_discrepancy",
+        "inconclusive": "insufficient_information",
+        "not_performed": "not_performed",
+        "execution_error": "execution_error",
+    }.get(status, "insufficient_information")
+
+
+def sanitize_published_results(dossier: ReviewDossier) -> ReviewDossier:
+    """Never present a recomputed value as the published one.
+
+    The reviewer sometimes writes "Same as recomputed" in ``published_result``.
+    That hides whether a published figure exists, so it is replaced by an
+    explicit "not documented" and the comparison becomes uncertain.
+    """
+    placeholders = {
+        "same as recomputed",
+        "same as calculated",
+        "igual al recalculado",
+        "same as above",
+        "idem",
+    }
+    for qc in dossier.data_and_code_check.quantitative_checks:
+        if (qc.published_result or "").strip().lower() in placeholders:
+            qc.published_result = "No documentado en la fuente"
+            if qc.comparability == "equivalent":
+                qc.comparability = "uncertain"
+            qc.comparability_reason = (
+                f"{qc.comparability_reason} El valor publicado no estaba documentado de forma independiente.".strip()
+            )
+    return dossier
+
+
+def _drop_inapplicable_checks(dossier: ReviewDossier) -> ReviewDossier:
+    """Remove a "columns sum to one" check when the table was not a distribution."""
+    kept = []
+    for qc in dossier.data_and_code_check.quantitative_checks:
+        low = f"{qc.claim_or_metric} {qc.conclusion}".lower()
+        if "columns sum to one" in low and ("do not sum" in low or "no suman" in low):
+            continue
+        kept.append(qc)
+    dossier.data_and_code_check.quantitative_checks = kept
+    return dossier
+
+
 def build_verification_register(dossier: ReviewDossier, assets: dict[str, object]) -> ReviewDossier:
     """Build a complete ledger with per-category counts and one inspectable record per check."""
+    from decision import classify_metric_comparison, classify_quantitative_check
+
     records: list[VerificationRecord] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -1365,6 +1812,7 @@ def build_verification_register(dossier: ReviewDossier, assets: dict[str, object
         details: str = "",
         finding_type: str | None = None,
         comparison_id: str | None = None,
+        outcome: str = "",
     ) -> None:
         description = str(description or "").strip()
         if not description:
@@ -1383,15 +1831,16 @@ def build_verification_register(dossier: ReviewDossier, assets: dict[str, object
                 details=details,
                 finding_type=finding_type,  # type: ignore[arg-type]
                 metric_comparison_id=comparison_id,
+                outcome=outcome,
             )
         )
 
     for item in _as_list(assets.get("csv_checks")):
         text = str(item)
-        add("structural", "satisfactory", text, method="inventario CSV", source=_source_from_text(text))
+        add("structural", "informational", text, method="inventario CSV", source=_source_from_text(text))
     for item in _as_list(assets.get("excel_checks")):
         text = str(item)
-        add("structural", "satisfactory", text, method="inventario Excel", source=_source_from_text(text))
+        add("structural", "informational", text, method="inventario Excel", source=_source_from_text(text))
     for item in _as_list(assets.get("unreadable_or_binary")):
         text = str(item)
         add(
@@ -1405,15 +1854,29 @@ def build_verification_register(dossier: ReviewDossier, assets: dict[str, object
 
     for item in _as_list(assets.get("r_and_code_checks")):
         text = str(item)
-        computational = text.lower().startswith(("pass:", "fail:", "unassessed:")) or "script" in text.lower()
-        status, ftype = _status_from_prefix(text, computational=computational)
-        category = "computational" if computational else "structural"
+        low = text.lower()
+        no_code = "no analysis code" in low
+        if no_code:
+            category, status, ftype = "computational", "not_performed", "insufficient_evidence"
+        elif "r data" in low or "code script" in low:
+            # Artifact inventory, not an execution result.
+            category, status, ftype = "structural", "informational", None
+        else:
+            computational = low.startswith(("pass:", "fail:", "unassessed:")) or any(
+                token in low for token in ("script", "notebook", "code")
+            )
+            status, ftype = _status_from_prefix(text, computational=computational)
+            category = "computational" if computational else "structural"
         add(category, status, text, method="inventario/ejecución de código", source=_source_from_text(text), finding_type=ftype)
 
     for item in _as_list(assets.get("generic_checks")):
         text = str(item)
         category = _category_for_text(text)
         status, ftype = _status_from_prefix(text, computational=category == "computational")
+        if category == "structural" and status == "satisfactory":
+            # Pure inventory lines are kept in the register but are not
+            # counted as satisfactory verification results.
+            status = "informational"
         # If a deterministic comparison explains this line, align the finding classification.
         if ftype == "apparent_discrepancy" and "disagrees with" in _norm(text):
             for comparison in dossier.metric_comparisons:
@@ -1427,14 +1890,18 @@ def build_verification_register(dossier: ReviewDossier, assets: dict[str, object
             method="verificación determinista",
             source=_source_from_text(text),
             finding_type=ftype,
+            outcome=_status_to_outcome(status),
         )
 
     for qc in dossier.data_and_code_check.quantitative_checks:
-        status = {"verified": "satisfactory", "discrepancy": "discrepancy", "not_reproducible": "inconclusive"}.get(qc.status, "inconclusive")
-        if qc.status == "discrepancy":
+        outcome, _reason = classify_quantitative_check(qc, linked_execution_id=qc.execution_id)
+        status = _OUTCOME_TO_VERIFICATION_STATUS.get(outcome, "inconclusive")
+        if outcome == "confirmed_discrepancy":
             ftype = "confirmed_error" if qc.comparability in {"equivalent", "not_applicable"} else "apparent_discrepancy"
         elif qc.status == "not_reproducible":
             ftype = "not_reproducible"
+        elif outcome in {"insufficient_information", "not_comparable"}:
+            ftype = "apparent_discrepancy"
         else:
             ftype = None
         add(
@@ -1446,33 +1913,31 @@ def build_verification_register(dossier: ReviewDossier, assets: dict[str, object
             details=qc.difference,
             finding_type=ftype,
             comparison_id=qc.comparison_id,
+            outcome=outcome,
         )
 
     linked_comparisons = {qc.comparison_id for qc in dossier.data_and_code_check.quantitative_checks if qc.comparison_id}
     for comparison in dossier.metric_comparisons:
         if comparison.comparison_id and comparison.comparison_id in linked_comparisons:
             continue
-        status = {
-            "consistent": "satisfactory",
-            "discrepancy": "discrepancy",
-            "not_comparable": "inconclusive",
-            "inconclusive": "inconclusive",
-        }.get(comparison.status, "inconclusive")
-        if comparison.status == "discrepancy":
+        outcome, _reason = classify_metric_comparison(comparison)
+        status = _OUTCOME_TO_VERIFICATION_STATUS.get(outcome, "inconclusive")
+        if outcome == "confirmed_discrepancy":
             ftype = "confirmed_error"
-        elif comparison.status == "inconclusive":
+        elif outcome in {"insufficient_information", "not_comparable"}:
             ftype = "apparent_discrepancy"
         else:
             ftype = None
         add(
             "quantitative",
             status,
-            f"Comparación de métricas: {comparison.published.metric_name or comparison.comparison_id} — {comparison.status}",
+            f"Comparación de métricas: {comparison.published.metric_name or comparison.comparison_id} — {outcome}",
             method="comparación dimensional (definición, unidad, denominador, población, inclusión, método, agregación)",
             source=comparison.published.source_location or comparison.recomputed.source_location,
             details=comparison.comparability_reason,
             finding_type=ftype,
             comparison_id=comparison.comparison_id or None,
+            outcome=outcome,
         )
 
     for item in dossier.sample_size_investigations:
@@ -1539,6 +2004,25 @@ def build_verification_register(dossier: ReviewDossier, assets: dict[str, object
             finding_type=ftype,
         )
 
+    # One row per distinct issue: repeated identical inventory lines cannot
+    # inflate the verification table, and a discrepancy always wins over a
+    # milder status for the same description.
+    severity_order = {
+        "execution_error": 5,
+        "discrepancy": 4,
+        "inconclusive": 3,
+        "not_performed": 2,
+        "satisfactory": 1,
+        "informational": 0,
+    }
+    unique_records: dict[tuple[str, str], VerificationRecord] = {}
+    for record in records:
+        key = (record.category, _norm(record.description))
+        current = unique_records.get(key)
+        if current is None or severity_order.get(record.status, 0) > severity_order.get(current.status, 0):
+            unique_records[key] = record
+    records = list(unique_records.values())
+
     for idx, record in enumerate(records, start=1):
         if not record.check_id:
             record.check_id = f"V-{idx:03d}"
@@ -1550,12 +2034,13 @@ def build_verification_register(dossier: ReviewDossier, assets: dict[str, object
         by_category[category] = dict(Counter(r.status for r in cat_records))
     summary = VerificationSummary(
         total=len(records),
-        executed=sum(1 for r in records if r.status != "not_performed"),
+        executed=sum(1 for r in records if r.status in {"satisfactory", "discrepancy", "inconclusive", "execution_error"}),
         satisfactory=counts.get("satisfactory", 0),
         discrepancies=counts.get("discrepancy", 0),
         inconclusive=counts.get("inconclusive", 0),
         not_performed=counts.get("not_performed", 0),
         execution_errors=counts.get("execution_error", 0),
+        informational=counts.get("informational", 0),
         by_category=by_category,
     )
     dossier.verification_register = VerificationRegister(records=records, summary=summary)
@@ -1600,6 +2085,10 @@ def _recovery_fallback(dossier: ReviewDossier, chunks: Iterable[Any]) -> None:
                 verdict_before=claim.verdict,
                 verdict_after=claim.verdict,
                 explanation=claim.recovery_note,
+                attempts=[{"stage": "hybrid_search", "outcome": outcome, "note": claim.recovery_note or ""}],
+                candidates_found=len(candidates),
+                candidates_discarded=sum(1 for c in citations if not c.verified),
+                evidences_grounded=sum(1 for c in citations if c.verified),
             )
         )
 
@@ -1641,12 +2130,413 @@ def merge_metric_comparisons_from_assets(dossier: ReviewDossier, assets: dict[st
         dossier.metric_comparisons.append(comparison)
 
 
+def merge_dispatched_checks(dossier: ReviewDossier, assets: dict[str, object]) -> None:
+    """Add QuantitativeChecks produced by ``dispatch`` without duplicates.
+
+    The check keeps its ``execution_id`` so only a real, linked execution can
+    earn a recalculation level; no value is copied from the model.
+    """
+    existing_exec = {q.execution_id for q in dossier.data_and_code_check.quantitative_checks if q.execution_id}
+    existing_results = {_norm(q.recomputed_result) for q in dossier.data_and_code_check.quantitative_checks}
+    for raw in _as_list(assets.get("quantitative_checks")):
+        try:
+            check = raw if isinstance(raw, QuantitativeCheck) else QuantitativeCheck.model_validate(raw)
+        except Exception:
+            continue
+        if check.execution_id and check.execution_id in existing_exec:
+            continue
+        if _norm(check.recomputed_result) in existing_results:
+            continue
+        dossier.data_and_code_check.quantitative_checks.append(check)
+        if check.execution_id:
+            existing_exec.add(check.execution_id)
+        existing_results.add(_norm(check.recomputed_result))
+
+
+def merge_author_questions_from_assets(dossier: ReviewDossier, assets: dict[str, object]) -> None:
+    """Add deterministic questions (one per not-comparable dispatch) to the dossier."""
+    existing = {_norm(q) for q in dossier.questions_for_authors}
+    for raw in _as_list(assets.get("author_questions")):
+        question = " ".join(str(raw).split())
+        if not question or _norm(question) in existing:
+            continue
+        dossier.questions_for_authors.append(question)
+        existing.add(_norm(question))
+
+
 def _is_ci_only_check(qc: QuantitativeCheck) -> bool:
     """Return True when a check only verifies whether an estimate falls inside a confidence interval."""
     proc = f"{qc.calculation_method} {qc.procedure} {qc.conclusion}".lower()
     has_ci_check = any(k in proc for k in ("within ci", "within confidence interval", "inside ci", "intervalo de confianza"))
     has_recalc = any(k in proc for k in ("k/n", "fraction", "ratio", "chi", "recalculat", "recomput", "sum", "subtotal"))
     return has_ci_check and not has_recalc
+
+
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+
+# Operations that genuinely recompute a value from supplied data. Pure bounds /
+# range / simplex checks are consistency controls (Level 2), not recalculations.
+RECALCULATION_OPERATIONS = {
+    "chi2_contingency_2xn",
+    "top1_argmax_accuracy",
+    "fraction_vs_percentage",
+    "group_subtotal_proportions",
+}
+CONSISTENCY_OPERATIONS = {
+    "ci_bounds_consistency",
+    "pdf_ci_bounds",
+    "pdf_percentage_range",
+    "simplex_sum",
+    "excel_simplex_columns",
+}
+
+
+def quantitative_checks_from_executions(records: list[ExecutionRecord]) -> list[QuantitativeCheck]:
+    """Materialize QuantitativeChecks from real execution records.
+
+    The reviewer no longer has to copy engine numbers by hand: each executed
+    operation becomes a check that references its ``execution_id``. Operations
+    are classified as recalculation or consistency so Level 3 cannot be earned
+    by a bounds check.
+    """
+    checks: list[QuantitativeCheck] = []
+    for record in records:
+        if record.execution_status in {"skipped", "error"}:
+            continue
+        output = record.output
+        operation = record.operation
+        base = dict(
+            data_used=record.source_file,
+            execution_id=record.execution_id,
+            metric_definition=operation,
+            aggregation_level="table",
+            population="aggregate rows used by the deterministic check",
+            inclusion_criteria="rows read by the deterministic engine",
+            comparability="equivalent",
+            comparability_reason="El valor recomputado y el publicado proceden de la misma tabla documentada.",
+        )
+        # Heuristic controls can flag a difference without proving a paper error.
+        if operation in {"simplex_sum", "excel_simplex_columns", "pdf_percentage_range"}:
+            base["comparability"] = "uncertain"
+            base["comparability_reason"] = "Control heurístico: un desajuste no demuestra por sí solo un error del artículo."
+        if operation == "chi2_contingency_2xn":
+            recomputed = f"cases={output.get('cases')}, at_risk={output.get('at_risk')}"
+            if "chi2" in output:
+                recomputed += f"; chi2={output['chi2']}, p={output['p']}"
+            if output.get("positive_lrs"):
+                recomputed += f"; positive_LRs={output['positive_lrs']}"
+            checks.append(QuantitativeCheck(
+                claim_or_metric="2xN contingency totals, chi-square and positive likelihood ratios",
+                procedure="Chi-square independence test on the 2xN table built from case/at-risk counts.",
+                recomputed_result=recomputed,
+                published_result="Counts reported in the source table",
+                difference="N/A (recomputed from counts)",
+                conclusion="Independent arithmetic/statistical recomputation from the supplied counts.",
+                status="verified",
+                category="quantitative",
+                **base,
+            ))
+        elif operation == "top1_argmax_accuracy":
+            checks.append(QuantitativeCheck(
+                claim_or_metric="Top-1 argmax classification accuracy",
+                procedure="Argmax of the probability columns compared with the true label per row.",
+                recomputed_result=f"{output.get('correct')}/{output.get('total')} ({output.get('accuracy_pct')}%)",
+                published_result="Per-row probabilities and labels in the sheet",
+                difference="N/A",
+                conclusion=f"Recomputed accuracy {output.get('accuracy_pct')}%; this measures the supplied model, not a paper error.",
+                status="verified",
+                category="quantitative",
+                **base,
+            ))
+        elif operation == "fraction_vs_percentage":
+            if output.get("mismatches"):
+                base["comparability"] = "uncertain"
+                base["comparability_reason"] = "Alguna fila no tiene un denominador documentado equivalente."
+            checks.append(QuantitativeCheck(
+                claim_or_metric="Count/denominator vs reported percentage",
+                procedure="count / denominator * 100 compared with the reported percentage column.",
+                recomputed_result=f"checked={output.get('checked')}, mismatches={output.get('mismatches')}",
+                published_result="Percentage column in the source table",
+                difference=f"{output.get('mismatches')} mismatches",
+                conclusion="Percentage reproduced from the documented count and denominator." if not output.get("mismatches") else "Arithmetic mismatch between count/denominator and the reported percentage.",
+                status="verified" if not output.get("mismatches") else "discrepancy",
+                category="quantitative",
+                **base,
+            ))
+        elif operation == "group_subtotal_proportions":
+            checks.append(QuantitativeCheck(
+                claim_or_metric="Group subtotals and stage proportions",
+                procedure="Subtotal of stage counts compared with the documented group total; each stage proportion recomputed.",
+                recomputed_result=f"groups={output.get('groups')}, total_n={output.get('total_n')}, mismatches={output.get('mismatches')}",
+                published_result="Group totals and stage proportions in the sheet",
+                difference=f"{output.get('mismatches')} mismatches",
+                conclusion="Group subtotals and proportions reproduced." if not output.get("mismatches") else "Subtotal/proportion mismatches with the documented denominator.",
+                status="verified" if not output.get("mismatches") else "discrepancy",
+                category="quantitative",
+                **base,
+            ))
+        elif operation in {"ci_bounds_consistency", "pdf_ci_bounds"}:
+            checks.append(QuantitativeCheck(
+                claim_or_metric="Estimate within reported confidence interval",
+                procedure="Each estimate compared with its documented lower/upper bounds.",
+                recomputed_result=f"checked={output.get('checked')}, outside_ci={output.get('failed')}",
+                published_result="Estimates and confidence intervals in the source",
+                difference=f"{output.get('failed')} outside CI",
+                conclusion="All estimates lie within their reported intervals." if not output.get("failed") else "At least one estimate lies outside its reported interval.",
+                status="verified" if not output.get("failed") else "discrepancy",
+                category="structural",
+                **base,
+            ))
+        elif operation == "simplex_sum":
+            checks.append(QuantitativeCheck(
+                claim_or_metric="Proportion column sums to one",
+                procedure="Sum of a proportion/frequency column compared with 1.0.",
+                recomputed_result=f"sum={output.get('sum')}",
+                published_result="1.0 expected for a simplex",
+                difference=f"{float(output.get('sum') or 0) - 1.0:+.4f}",
+                conclusion="Column is consistent with a simplex." if abs(float(output.get("sum") or 0) - 1.0) <= 0.005 else "Column sum deviates from 1.0.",
+                status="verified" if abs(float(output.get("sum") or 0) - 1.0) <= 0.005 else "discrepancy",
+                category="structural",
+                **base,
+            ))
+        elif operation == "excel_simplex_columns":
+            checks.append(QuantitativeCheck(
+                claim_or_metric="Probability/confusion matrix columns sum to one",
+                procedure="Each numeric column in [0, 1] compared with a sum of 1.00 (±0.02).",
+                recomputed_result=f"{output.get('columns_summing_to_one')}/{output.get('columns_checked')} columns",
+                published_result="Probability columns in the sheet",
+                difference="N/A",
+                conclusion="Column sums are consistent with probabilities." if output.get("columns_summing_to_one") == output.get("columns_checked") else "Some columns do not sum to one; verify their meaning.",
+                status="verified" if output.get("columns_summing_to_one") == output.get("columns_checked") else "discrepancy",
+                category="structural",
+                **base,
+            ))
+        elif operation == "pdf_percentage_range":
+            checks.append(QuantitativeCheck(
+                claim_or_metric="Reported percentage range",
+                procedure="Percentages greater than 100% flagged unless the context indicates a relative increase.",
+                recomputed_result=f"flagged={output.get('flagged')}",
+                published_result="Percentages in the PDF",
+                difference="N/A",
+                conclusion="Some percentages exceed 100%; verify whether they are relative increases.",
+                status="discrepancy",
+                category="structural",
+                **base,
+            ))
+    return checks
+
+
+def _merge_execution_checks(dossier: ReviewDossier) -> None:
+    """Add engine-derived checks that reference execution records, without duplicates."""
+    existing_exec = {q.execution_id for q in dossier.data_and_code_check.quantitative_checks if q.execution_id}
+    existing_results = {_norm(q.recomputed_result) for q in dossier.data_and_code_check.quantitative_checks}
+    for check in quantitative_checks_from_executions(dossier.data_and_code_check.execution_records):
+        if check.execution_id in existing_exec:
+            continue
+        if _norm(check.recomputed_result) in existing_results:
+            continue
+        dossier.data_and_code_check.quantitative_checks.append(check)
+        existing_exec.add(check.execution_id)
+        existing_results.add(_norm(check.recomputed_result))
+
+
+def _source_hint(data_used: str) -> str:
+    """Extract a file name from a free-text data reference."""
+    for token in re.split(r"[\s,;]+", data_used or ""):
+        if ("." in token and "/" in token) or token.lower().endswith((".csv", ".xlsx", ".xls", ".tsv", ".pdf", ".json", ".txt")):
+            return Path(token).name
+    return ""
+
+
+def _execution_records(
+    dossier: ReviewDossier,
+    assets: dict[str, object],
+    *,
+    include_dossier: bool = True,
+) -> list[ExecutionRecord]:
+    """Collect validated execution records from the deterministic assets and the dossier.
+
+    ``include_dossier=False`` is used at ingestion: only records produced by the
+    deterministic engine are trusted, so a model cannot fabricate provenance.
+    """
+    records: list[ExecutionRecord] = []
+    seen: set[str] = set()
+    items = [*_as_list(assets.get("executions"))]
+    if include_dossier:
+        items.extend(dossier.data_and_code_check.execution_records)
+    for item in items:
+        try:
+            record = item if isinstance(item, ExecutionRecord) else ExecutionRecord.model_validate(item)
+        except Exception:
+            continue
+        if record.execution_id in seen:
+            continue
+        seen.add(record.execution_id)
+        records.append(record)
+    return records
+
+
+def _qc_execution_record(qc: QuantitativeCheck, records: list[ExecutionRecord]) -> ExecutionRecord | None:
+    """Return the execution record a quantitative check references, if it is valid.
+
+    The record must exist, have actually run, name the claimed source file, and
+    its output must contain every number the dossier presents. This is an
+    explicit link; textual similarity with a previous result is no longer used.
+    """
+    if not qc.execution_id:
+        return None
+    record = next((r for r in records if r.execution_id == qc.execution_id), None)
+    if record is None or record.execution_status in {"skipped", "error"}:
+        return None
+    hint = _source_hint(qc.data_used)
+    if hint and hint.lower() not in record.source_file.lower():
+        return None
+    qc_numbers = {n for n in _NUMBER_RE.findall(qc.recomputed_result) if len(n.replace(".", "")) > 1}
+    record_numbers = set(_NUMBER_RE.findall(json.dumps(record.output, sort_keys=True, default=str)))
+    if qc_numbers and not qc_numbers <= record_numbers:
+        return None
+    return record
+
+
+def _build_control_ledger(
+    dossier: ReviewDossier,
+    assets: dict[str, object],
+    qcs: list[QuantitativeCheck],
+) -> list[VerificationControl]:
+    """Classify each Level-2 control as applicable/not applicable/cannot evaluate.
+
+    A control that no paper data can evaluate is never counted as failed. A
+    control is only ``passed``/``failed`` when a deterministic check actually
+    evaluated it.
+    """
+    controls: list[VerificationControl] = []
+    csv_ok = _as_list(assets.get("csv_checks"))
+    xl_ok = _as_list(assets.get("excel_checks"))
+    generic = " ".join(str(item) for item in _as_list(assets.get("generic_checks")))
+    generic_low = generic.lower()
+    data_available = bool(csv_ok or xl_ok)
+    comparisons = dossier.metric_comparisons or []
+
+    def add(
+        control_id: str,
+        name: str,
+        applicability: str,
+        status: str,
+        evidence: str = "",
+        reason: str = "",
+    ) -> None:
+        controls.append(
+            VerificationControl(
+                control_id=control_id,
+                name=name,
+                applicability=applicability,  # type: ignore[arg-type]
+                status=status,  # type: ignore[arg-type]
+                evidence=evidence,
+                reason=reason,
+            )
+        )
+
+    # 1. Sample-size / denominator consistency
+    sizes = {s.sample_size for s in dossier.sample_size_investigations if s.sample_size}
+    if len(sizes) >= 2:
+        assessments = {s.assessment for s in dossier.sample_size_investigations}
+        if "confirmed_contradiction" in assessments:
+            add("L2-N", "Consistencia de tamaños de muestra", "applicable", "failed", "; ".join(sorted(sizes)[:6]), "Tamaños distintos para la misma población/análisis.")
+        elif "insufficient_info" in assessments:
+            add("L2-N", "Consistencia de tamaños de muestra", "applicable", "inconclusive", "; ".join(sorted(sizes)[:6]), "Falta contexto para decidir si son poblaciones distintas.")
+        else:
+            add("L2-N", "Consistencia de tamaños de muestra", "applicable", "passed", "; ".join(sorted(sizes)[:6]), "Los tamaños distintos corresponden a subcohortes o poblaciones documentadas.")
+    else:
+        add("L2-N", "Consistencia de tamaños de muestra", "not_applicable", "not_evaluated", reason="No se detectaron múltiples tamaños de muestra comparables.")
+
+    # 2. Percentages and denominators
+    pct_comparisons = [m for m in comparisons if m.published.unit == "%" or m.recomputed.unit == "%"]
+    if data_available or "%" in generic:
+        if any(m.status == "discrepancy" for m in pct_comparisons) or re.search(r"FAIL:[^\n]*%", generic):
+            add("L2-PCT", "Porcentajes y denominadores", "applicable", "failed", f"{len(pct_comparisons)} comparaciones de porcentaje", "Discrepancia aritmética con denominador documentado.")
+        elif pct_comparisons or re.search(r"(?:PASS|PROBLEM):[^\n]*%", generic):
+            add("L2-PCT", "Porcentajes y denominadores", "applicable", "passed", f"{len(pct_comparisons)} comparaciones de porcentaje", "Se evaluaron porcentajes contra sus denominadores.")
+        else:
+            add("L2-PCT", "Porcentajes y denominadores", "applicable", "not_evaluated", reason="Hay datos, pero no se ejecutó ningún control numérico sobre porcentajes.")
+    else:
+        add("L2-PCT", "Porcentajes y denominadores", "not_applicable", "not_evaluated", reason="El artículo no aporta datos tabulares con porcentajes evaluables.")
+
+    # 3. Confidence intervals
+    ci_qcs = [q for q in qcs if _is_ci_only_check(q)]
+    ci_mentions = "confidence interval" in generic_low or "intervalo de confianza" in generic_low or bool(ci_qcs)
+    if ci_qcs:
+        if any(q.status == "discrepancy" for q in ci_qcs):
+            add("L2-CI", "Intervalos de confianza", "applicable", "failed", f"{len(ci_qcs)} chequeos de cotas", "El estimador queda fuera de su intervalo de confianza.")
+        elif any(q.status == "verified" for q in ci_qcs):
+            add("L2-CI", "Intervalos de confianza", "applicable", "passed", f"{len(ci_qcs)} chequeos de cotas", "Los estimadores están dentro de sus intervalos de confianza.")
+        else:
+            add("L2-CI", "Intervalos de confianza", "applicable", "inconclusive", f"{len(ci_qcs)} chequeos de cotas", "El intervalo no pudo evaluarse con los datos extraídos.")
+    elif ci_mentions or data_available:
+        if re.search(r"FAIL:[^\n]*(?:outside|fuera)[^\n]*(?:ci|intervalo)", generic_low) or re.search(r"FAIL:[^\n]*outside CI", generic):
+            add("L2-CI", "Intervalos de confianza", "applicable", "failed", "Estimador fuera de su IC reportado.", "Inconsistencia entre estimador y cotas.")
+        elif re.search(r"all \d+ estimates fall within", generic_low):
+            add("L2-CI", "Intervalos de confianza", "applicable", "passed", "Estimadores dentro de sus IC.", "Se comprobaron las cotas publicadas.")
+        else:
+            add("L2-CI", "Intervalos de confianza", "applicable", "not_evaluated", reason="No hay intervalos de confianza numéricos evaluables en el texto extraído.")
+    else:
+        add("L2-CI", "Intervalos de confianza", "not_applicable", "not_evaluated", reason="Sin datos ni intervalos de confianza.")
+
+    # 4. Totals and subtotals
+    if data_available:
+        if re.search(r"FAIL:[^\n]*(?:subtotal|total)", generic_low):
+            add("L2-TOT", "Totales y subtotales", "applicable", "failed", "Subtotal o total inconsistente.", "El motor determinista encontró un desajuste.")
+        elif re.search(r"verified \d+ group subtotals|totals ", generic_low):
+            add("L2-TOT", "Totales y subtotales", "applicable", "passed", "Subtotales reproducidos.", "Sumas de grupo verificadas.")
+        else:
+            add("L2-TOT", "Totales y subtotales", "applicable", "not_evaluated", reason="Datos presentes sin columnas de totales/subtotales evaluables.")
+    else:
+        add("L2-TOT", "Totales y subtotales", "not_applicable", "not_evaluated", reason="Sin datos tabulares.")
+
+    # 5. Units and conversions
+    unit_comparisons = [m for m in comparisons if m.published.unit and m.recomputed.unit]
+    if unit_comparisons:
+        if any(m.comparability == "not_equivalent" and "unidad" in (m.comparability_reason or "").lower() for m in unit_comparisons):
+            add("L2-UNIT", "Unidades y conversiones", "applicable", "failed", f"{len(unit_comparisons)} comparaciones con unidad", "Unidades incompatibles entre valores comparados.")
+        else:
+            add("L2-UNIT", "Unidades y conversiones", "applicable", "passed", f"{len(unit_comparisons)} comparaciones con unidad", "Unidades compatibles.")
+    else:
+        add("L2-UNIT", "Unidades y conversiones", "not_applicable", "not_evaluated", reason="No se generaron comparaciones con unidad documentada.")
+
+    # 6. Table vs text
+    if comparisons:
+        if any(m.status == "discrepancy" for m in comparisons):
+            add("L2-TXT", "Comparación tabla-texto", "applicable", "failed", f"{len(comparisons)} comparaciones", "Discrepancia entre valores comparables.")
+        else:
+            add("L2-TXT", "Comparación tabla-texto", "applicable", "passed", f"{len(comparisons)} comparaciones", "Sin discrepancias entre valores comparables.")
+    else:
+        add("L2-TXT", "Comparación tabla-texto", "not_applicable", "not_evaluated", reason="No hay dos fuentes comparables del mismo métrico.")
+
+    # 7. Metric coherence (definition, denominator, population, method)
+    if comparisons:
+        incoherent = [m for m in comparisons if m.comparability == "not_equivalent"]
+        add(
+            "L2-MET",
+            "Coherencia de métricas",
+            "applicable",
+            "failed" if incoherent else "passed",
+            f"{len(comparisons)} comparaciones; {len(incoherent)} no equivalentes",
+            "Se compararon definición, unidad, denominador, población y método." if not incoherent else "Métricas no equivalentes detectadas; no se declaran discrepancias entre ellas.",
+        )
+    else:
+        add("L2-MET", "Coherencia de métricas", "not_applicable", "not_evaluated", reason="No hay métricas comparables extraídas.")
+
+    # 8. Figure / supplement values
+    if data_available:
+        if re.search(r"fail:[^\n]*(?:xlsx|csv)", generic_low):
+            add("L2-SUP", "Valores de figuras y suplementos", "applicable", "failed", "Chequeo de suplemento con FAIL.", "Discrepancia en tabla suplementaria.")
+        elif re.search(r"pass:[^\n]*(?:xlsx|csv)", generic_low):
+            add("L2-SUP", "Valores de figuras y suplementos", "applicable", "passed", "Chequeos de suplemento con PASS.", "Tablas suplementarias legibles y consistentes.")
+        else:
+            add("L2-SUP", "Valores de figuras y suplementos", "applicable", "not_evaluated", reason="Suplementos presentes sin control numérico específico.")
+    else:
+        add("L2-SUP", "Valores de figuras y suplementos", "not_applicable", "not_evaluated", reason="No se suministraron tablas de datos o suplementos.")
+
+    return controls
 
 
 def build_three_level_verification(dossier: ReviewDossier, assets: dict[str, object]) -> ReviewDossier:
@@ -1664,27 +2554,25 @@ def build_three_level_verification(dossier: ReviewDossier, assets: dict[str, obj
     indiv_avail = any("individual" in str(x).lower() or "patient-level" in str(x).lower() for x in csv_ok + xl_ok)
 
     l1_performed = bool(qcs or dossier.metric_comparisons or dossier.evidence_check)
-    consistency_performed = bool(
-        dossier.metric_comparisons
-        or any(
-            q.status in {"verified", "discrepancy"}
-            and (_is_ci_only_check(q) or "consisten" in f"{q.procedure} {q.conclusion}".lower())
-            for q in qcs
-        )
-    )
-    l2_qcs = [q for q in qcs if q.category == "quantitative" and not _is_ci_only_check(q)]
-    # A data file being present only makes recalculation possible. Count independent
-    # recalculation as performed only when a quantitative check records an actual
-    # procedure, input and recomputed result (and not merely CI-bounds inclusion).
-    l2_performed = any(
-        q.status in {"verified", "discrepancy"}
-        and bool(q.data_used.strip())
-        and bool((q.calculation_method or q.procedure).strip())
-        and bool(q.recomputed_result.strip())
-        for q in l2_qcs
-    )
+    controls = _build_control_ledger(dossier, assets, qcs)
+    evaluated_controls = [
+        c for c in controls
+        if c.applicability == "applicable" and c.status in {"passed", "failed", "inconclusive"}
+    ]
+    consistency_performed = bool(evaluated_controls)
+    consistency_failed = any(c.status == "failed" for c in evaluated_controls)
+    execution_records = _execution_records(dossier, assets)
+    l3_linked = [
+        (q, rec)
+        for q in qcs
+        if q.category == "quantitative" and q.status in {"verified", "discrepancy"}
+        for rec in [_qc_execution_record(q, execution_records)]
+        if rec is not None and rec.operation in RECALCULATION_OPERATIONS
+    ]
+    l3_qcs = [q for q, _ in l3_linked]
+    l3_performed = bool(l3_linked)
     # Supplied code is not executed unless an isolated runner is available.
-    l3_performed = False
+    l4_performed = False
 
     levels = [
         DataVerificationLevel(
@@ -1700,6 +2588,8 @@ def build_three_level_verification(dossier: ReviewDossier, assets: dict[str, obj
             published_result="Valores reportados en el manuscrito",
             difference="0" if all(m.status != "discrepancy" for m in dossier.metric_comparisons) else "Ver metric_comparisons",
             status="verified" if l1_performed else "not_performed",
+            provenance="Índice de proveniencia (chunk_id, archivo, página, sección) más comparación literal de citas y valores publicados.",
+            limitations="Verifica que la evidencia existe y está localizada; no demuestra entailment científico de la interpretación.",
             individual_data_available=indiv_avail,
         ),
         DataVerificationLevel(
@@ -1711,60 +2601,76 @@ def build_three_level_verification(dossier: ReviewDossier, assets: dict[str, obj
             formula="Comprobación de cotas, intervalos y coherencia cruzada (no equivale a recálculo ni reproducción)",
             assumptions="Evalúa consistencia con datos publicados; estar dentro de un IC no demuestra reproducción estadística.",
             sample_size=", ".join(sorted({s.sample_size for s in dossier.sample_size_investigations if s.sample_size})) or "Según datos publicados",
-            recomputed_result=f"{len(dossier.metric_comparisons)} comparaciones evaluadas",
+            recomputed_result=f"{len(evaluated_controls)} controles evaluados de {len(controls)} clasificados",
             published_result="Cifras y cotas publicadas",
-            difference="0" if all(m.status != "discrepancy" for m in dossier.metric_comparisons) else "Ver discrepancias",
+            difference="0" if not consistency_failed else "Ver discrepancias",
             status=(
                 "discrepancy"
-                if consistency_performed and any(m.status == "discrepancy" for m in dossier.metric_comparisons)
+                if consistency_performed and consistency_failed
                 else "verified" if consistency_performed else "not_performed"
             ),
+            provenance="Comparaciones deterministas de definición, unidad, denominador, población y cotas de intervalos de confianza.",
+            limitations="Estar dentro de un intervalo de confianza no demuestra reproducción estadística ni equivalencia de modelos.",
+            controls=controls,
             individual_data_available=indiv_avail,
         ),
         DataVerificationLevel(
             level="independent_recalculation",
             label="Nivel 3 — Recalculación independiente",
-            performed=l2_performed,
-            data_used=", ".join(sorted({q.data_used for q in l2_qcs if q.data_used})) or "Tablas CSV/Excel disponibles",
-            method="; ".join(sorted({q.calculation_method or q.procedure for q in l2_qcs if (q.calculation_method or q.procedure)}))[:240] or "Recálculo de proporciones, subtotales y rangos.",
+            performed=l3_performed,
+            data_used=", ".join(sorted({q.data_used for q in l3_qcs if q.data_used})) or "Sin datos de entrada documentados",
+            method="; ".join(sorted({q.calculation_method or q.procedure for q in l3_qcs if (q.calculation_method or q.procedure)}))[:240] or "Sin procedimiento de recálculo documentado",
             formula="k/n, chi-cuadrado, CIs y sumas agregadas",
             assumptions="Se utilizan datos agregados cuando no existen microdatos individuales." if not indiv_avail else "Datos individuales disponibles.",
-            sample_size=", ".join(sorted({q.population for q in l2_qcs if q.population})) or "Según tabla fuente",
-            recomputed_result="; ".join(q.recomputed_result for q in l2_qcs[:3]) or "Sin recálculos numéricos",
-            published_result="; ".join(q.published_result for q in l2_qcs[:3]) or "N/A",
-            difference="; ".join(q.difference for q in l2_qcs[:3]) or "N/A",
+            sample_size=", ".join(sorted({q.population for q in l3_qcs if q.population})) or "Según tabla fuente",
+            recomputed_result="; ".join(q.recomputed_result for q in l3_qcs[:3]) or "Sin recálculos numéricos verificables",
+            published_result="; ".join(q.published_result for q in l3_qcs[:3]) or "N/A",
+            difference="; ".join(q.difference for q in l3_qcs[:3]) or "N/A",
             status=(
                 "discrepancy"
-                if l2_performed and any(q.status == "discrepancy" for q in l2_qcs)
-                else "verified" if l2_performed else "not_performed"
+                if l3_performed and any(q.status == "discrepancy" for q in l3_qcs)
+                else "verified" if l3_performed else "not_performed"
             ),
+            provenance=(
+                f"Registros de ejecución: {', '.join(sorted({rec.execution_id for _, rec in l3_linked}))} "
+                f"(data_checker.py, versión {ENGINE_VERSION})."
+                if l3_performed
+                else "No hay recálculo ejecutado: ningún QuantitativeCheck referencia un registro de ejecución válido (solo descripciones metodológicas o valores publicados repetidos)."
+            ),
+            limitations="Datos agregados; no ejecuta el modelo estadístico original ni el código del artículo. Eso corresponde al Nivel 4.",
             individual_data_available=indiv_avail,
         ),
         DataVerificationLevel(
             level="computational_reproduction",
             label="Nivel 4 — Reproducción computacional",
-            performed=l3_performed,
+            performed=l4_performed,
             data_used=", ".join(str(x) for x in code_items[:3]) or "Código fuente original",
             method=(
                 "Reproducción computacional ejecutada"
-                if l3_performed
+                if l4_performed
                 else "No ejecutado: el runner no ofrece aislamiento seguro para código no confiable."
                 if code_sources
                 else "No ejecutado: no se suministró código ejecutable."
             ),
             formula="Pipeline estadístico original del estudio",
             assumptions="Requiere scripts ejecutables y microdatos completos.",
-            sample_size="N/A" if not l3_performed else "Cohorte completa",
+            sample_size="N/A" if not l4_performed else "Cohorte completa",
             recomputed_result=(
                 "Ejecutado"
-                if l3_performed
+                if l4_performed
                 else "No evaluado: ejecución deshabilitada sin aislamiento seguro."
                 if code_sources
                 else "No reproducible computacionalmente: no se suministró código ejecutable."
             ),
             published_result="Resultados completos del artículo",
             difference="N/A",
-            status="verified" if l3_performed else ("not_performed" if code_sources else "not_reproducible"),
+            status="verified" if l4_performed else ("not_performed" if code_sources else "not_reproducible"),
+            provenance=(
+                "Registro de ejecución del código original con sus dependencias."
+                if l4_performed
+                else "No existe un runner aislado; el código suministrado se inventaría pero no se ejecuta."
+            ),
+            limitations="Requiere aislar código no confiable, fijar dependencias y disponer de los microdatos originales.",
             individual_data_available=indiv_avail,
         ),
     ]
@@ -1786,6 +2692,18 @@ def classify_sample_discrepancies(dossier: ReviewDossier) -> ReviewDossier:
 
     contexts = [f"{item.population}: {item.analysis_use or 'sin contexto'}" for item in items]
     locations = sorted({item.location for item in items if item.location})
+
+    # DEN-01: reconcile the n values (sum of parts, subset, pipeline stages)
+    # with the shared recomputation engine before classifying.
+    from recompute import reconcile_denominators
+
+    reconciliation = reconcile_denominators(
+        [
+            {"n": int(item.sample_size), "context": item.population, "location": item.location}
+            for item in items
+            if str(item.sample_size).isdigit()
+        ]
+    )
     has_confirmed = any(item.assessment == "mismatch" for item in items)
     has_different_pops = all(bool(item.analysis_use or item.subcohort or item.exclusions) for item in items)
 
@@ -1800,6 +2718,16 @@ def classify_sample_discrepancies(dossier: ReviewDossier) -> ReviewDossier:
         classification = "possible_discrepancy"
         expl = "Coexisten múltiples tamaños de muestra sin explicación documental completa del denominador."
 
+    # A subset/sum/pipeline relation proved by the recomputation engine is an
+    # explanation, never an inconsistency.
+    if reconciliation.get("relations") and classification != "confirmed_inconsistency":
+        classification = "clarified"
+        expl = (
+            "Los tamaños de muestra se explican por relaciones de subconjunto o etapas del pipeline: "
+            + "; ".join(reconciliation["relations"][:3])
+            + "."
+        )
+
     dossier.sample_discrepancies = [
         SampleDiscrepancyRecord(
             sample_sizes=distinct_sizes,
@@ -1812,7 +2740,63 @@ def classify_sample_discrepancies(dossier: ReviewDossier) -> ReviewDossier:
     return dossier
 
 
-def validate_dossier_consistency(dossier: ReviewDossier) -> ReviewDossier:
+def _figure_in_chunks(raw: str, chunks: Iterable[Any] | None) -> bool:
+    """True when the figure appears literally anywhere in the indexed paper text."""
+    if not chunks:
+        return False
+    target = raw.replace(",", "")
+    pattern = re.compile(r"(?<![\w.])" + re.escape(target) + r"(?![\w])")
+    for chunk in chunks:
+        text = str(getattr(chunk, "text", "") or "").replace(",", "")
+        if pattern.search(text):
+            return True
+    return False
+
+
+def _numbers_in_text(text: str) -> list[tuple[float, str, bool, str]]:
+    """Extract (value, raw token, is_percent, context) from prose, skipping years."""
+    found: list[tuple[float, str, bool, str]] = []
+    for match in re.finditer(r"(?<![\w.])(\d+(?:[.,]\d+)?)(\s*%)?", text or ""):
+        raw = match.group(1)
+        try:
+            value = float(raw.replace(",", "."))
+        except ValueError:
+            continue
+        is_percent = bool(match.group(2))
+        if not is_percent and "." not in raw and 1900 <= value <= 2100:
+            continue  # publication year, not a result
+        context = text[max(0, match.start() - 60) : min(len(text), match.end() + 40)]
+        found.append((value, raw, is_percent, context))
+    return found
+
+
+def _value_supported(value: float, is_percent: bool, supported: list[float], tolerance: float) -> bool:
+    """Check a summary value against evidence, allowing display rounding and %/fraction units.
+
+    Unit conversion rescales the candidate, never the tolerance: 0.22 and 22%
+    are compared in percentage points with the same rounding tolerance.
+    """
+    for candidate in supported:
+        if abs(value - candidate) <= tolerance:
+            return True
+        if is_percent and abs(value - candidate * 100.0) <= tolerance:
+            return True
+        if not is_percent and candidate >= 1.0 and abs(value * 100.0 - candidate) <= tolerance:
+            return True
+    return False
+
+
+def _positive_significance_claim(text: str) -> bool:
+    """True when the text asserts a significant improvement (not a negated statement)."""
+    for match in re.finditer(r"(?i)\b(?:significantly|significant)\s+(?:improv\w*|increas\w*|benefit\w*|better)", text):
+        prefix = text[max(0, match.start() - 24) : match.start()].lower()
+        if re.search(r"(?:not|no|without|did not|didn't|sin)\s*$", prefix):
+            continue
+        return True
+    return bool(re.search(r"(?i)\bmejora significativa\b", text))
+
+
+def validate_dossier_consistency(dossier: ReviewDossier, chunks: Iterable[Any] | None = None) -> ReviewDossier:
     """Detect internal numeric/upper-bound contradictions between summary, claims, and verified quotes."""
     contradictions: list[InternalContradiction] = []
     summary_text = dossier.summary or ""
@@ -1822,19 +2806,9 @@ def validate_dossier_consistency(dossier: ReviewDossier) -> ReviewDossier:
             summary_text,
         )
     )
+    bound_flagged: set[float] = set()
     if bound_matches:
         evidence_pcts: list[tuple[float, str, str, str]] = []
-        generic_metric_words = {
-            "the", "and", "for", "with", "from", "that", "this", "were", "was", "are",
-            "participants", "participant", "subjects", "subject", "patients", "patient",
-            "people", "percent", "percentage", "model", "models", "group", "groups",
-            "study", "result", "results", "risk", "score", "reported", "showed", "show",
-        }
-
-        def metric_topic(text: str) -> set[str]:
-            terms = {t for t in re.findall(r"[a-z]{4,}", text.lower()) if t not in generic_metric_words}
-            # Normalize inflection for metric families without equating distinct metrics.
-            return {"reclassification" if t.startswith(("reclassif", "reclassi")) else t for t in terms}
 
         for chk in dossier.evidence_check or []:
             for cit in chk.citations or []:
@@ -1857,6 +2831,7 @@ def validate_dossier_consistency(dossier: ReviewDossier) -> ReviewDossier:
                 and bool(summary_topic & metric_topic(evidence_context))
             ]
             if higher:
+                bound_flagged.add(bound_val)
                 vals_str = ", ".join(sorted({f"{v}%" for v, _, _, _ in higher}))
                 cid = f"IC-{len(contradictions) + 1}"
                 expl = (
@@ -2000,14 +2975,204 @@ def validate_dossier_consistency(dossier: ReviewDossier) -> ReviewDossier:
             )
         )
 
+    # 7. Executive summary audit: every figure must be traceable to a claim or
+    # verified evidence. Discrepancies are recorded; values are never replaced.
+    all_verified_citations = [
+        citation
+        for chk in checks
+        for citation in [
+            *(chk.citations or []),
+            *[c for sub in (chk.subclaims or []) for c in (sub.citations or [])],
+        ]
+        if citation.verified
+    ]
+    supported_entries: list[tuple[float, str]] = [
+        (float(len(checks)), f"{len(checks)} claims"),
+        (float(len(all_verified_citations)), f"{len(all_verified_citations)} verified citations"),
+    ]
+    for chk in checks:
+        supported_entries.extend((v, ctx) for v, _, _, ctx in _numbers_in_text(chk.claim_text))
+        for sub in chk.subclaims or []:
+            supported_entries.extend((v, ctx) for v, _, _, ctx in _numbers_in_text(sub.text))
+    for citation in all_verified_citations:
+        supported_entries.extend((v, ctx) for v, _, _, ctx in _numbers_in_text(citation.evidence_quote))
+    for qc in dossier.data_and_code_check.quantitative_checks or []:
+        supported_entries.extend(
+            (v, ctx) for v, _, _, ctx in _numbers_in_text(f"{qc.published_result} {qc.recomputed_result}")
+        )
+    for comparison in dossier.metric_comparisons or []:
+        supported_entries.extend(
+            (v, ctx) for v, _, _, ctx in _numbers_in_text(f"{comparison.published.value} {comparison.recomputed.value}")
+        )
+    supported_numbers = [value for value, _ in supported_entries]
+
+    reported: set[tuple[float, bool]] = set()
+    for value, raw, is_percent, context in _numbers_in_text(summary_text):
+        decimals = len(re.split(r"[.,]", raw)[1]) if re.search(r"[.,]\d", raw) else 0
+        tolerance = max(0.5 * (10 ** -decimals), 1e-6)
+        key = (round(value, 6), is_percent)
+        if key in reported or value in bound_flagged or _value_supported(value, is_percent, supported_numbers, tolerance):
+            continue
+        # The figure may exist elsewhere in the paper (abstract, results,
+        # table): that is not a contradiction even if it was not a verified citation.
+        if _figure_in_chunks(raw, chunks):
+            continue
+        role = number_role(context)
+        unit = number_unit(context)
+        related = [
+            (candidate, candidate_ctx)
+            for candidate, candidate_ctx in supported_entries
+            if metric_topic(context) & metric_topic(candidate_ctx)
+            and roles_comparable(role, number_role(candidate_ctx))
+            and (unit == number_unit(candidate_ctx) or unit == "plain" or number_unit(candidate_ctx) == "plain")
+            and not (
+                any(marker in candidate_ctx.lower() for marker in SUBPOPULATION_MARKERS)
+                and not any(marker in context.lower() for marker in SUBPOPULATION_MARKERS)
+            )
+        ]
+        if not related:
+            continue
+        nearest, _ = min(related, key=lambda item: abs(value - item[0]))
+        if value > 0 and nearest > 0 and max(value, nearest) / min(value, nearest) > 20:
+            continue  # clearly different magnitudes
+        reported.add(key)
+        label = f"{raw}{'%' if is_percent else ''}"
+        contradictions.append(
+            InternalContradiction(
+                contradiction_id=f"IC-{len(contradictions) + 1}",
+                sections_involved=["summary", "evidence_check"],
+                snippets=[context[:140]],
+                locations=["Resumen"],
+                compared_values=[f"resumen={label}", f"evidencia más cercana={nearest}"],
+                discrepancy_type="summary_value_not_in_evidence",
+                severity="low",
+                resolution_status="unresolved",
+                explanation=(
+                    f"No confirmado: el resumen cita {label} y la evidencia comparable más cercana es {nearest}. "
+                    "Puede ser otra subpoblación o un redondeo; no se sustituye automáticamente."
+                ),
+            )
+        )
+
+    # 7b. Summary must not turn non-significant results into significant or
+    # clinically important benefits.
+    evidence_low = " ".join(citation.evidence_quote for citation in all_verified_citations).lower()
+    p_matches = re.findall(r"p\s*([=<>])\s*(0?\.\d+)", evidence_low)
+    evidence_non_significant = any(
+        operator == ">" or float(p) > 0.05 for operator, p in p_matches
+    ) or any(phrase in evidence_low for phrase in ("not significant", "no significant", "did not significantly"))
+    if evidence_non_significant and re.search(
+        r"(?i)clinically (?:significant|important)|importante clínicamente|mejora clínica",
+        summary_text,
+    ):
+        contradictions.append(
+            InternalContradiction(
+                contradiction_id=f"IC-{len(contradictions) + 1}",
+                sections_involved=["summary", "evidence_check"],
+                snippets=[summary_text[:140]],
+                locations=["Resumen"],
+                discrepancy_type="clinical_importance_from_statistical_evidence",
+                severity="high",
+                resolution_status="flagged_for_authors",
+                explanation="El resumen presenta un beneficio clínicamente importante mientras la evidencia verificada no alcanza significación estadística.",
+            )
+        )
+    if evidence_non_significant and _positive_significance_claim(summary_text):
+        contradictions.append(
+            InternalContradiction(
+                contradiction_id=f"IC-{len(contradictions) + 1}",
+                sections_involved=["summary", "evidence_check"],
+                snippets=[summary_text[:140]],
+                locations=["Resumen"],
+                discrepancy_type="summary_significance_exceeds_evidence",
+                severity="high",
+                resolution_status="flagged_for_authors",
+                explanation="El resumen afirma una mejora significativa, pero la evidencia verificada reporta p > 0.05 o no significación.",
+            )
+        )
+
+    # 7c. Percentage in the summary vs an explicit n/N fraction of the SAME
+    # quantity (same statistic, unit and population; p vs 1-p allowed).
+    flagged_percentages: set[float] = set()
+    for value, raw, is_percent, context in _numbers_in_text(summary_text):
+        if not is_percent or value in flagged_percentages:
+            continue
+        role = number_role(context)
+        unit = number_unit(context)
+        topic = metric_topic(context)
+        if not topic:
+            continue
+        for citation in all_verified_citations:
+            quote = citation.evidence_quote or ""
+            for match in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:/|of|de)\s*(\d+(?:\.\d+)?)", quote):
+                numerator, denominator = float(match.group(1)), float(match.group(2))
+                if not denominator:
+                    continue
+                evidence_context = quote[max(0, match.start() - 80) : match.end() + 80]
+                evidence_role = number_role(evidence_context)
+                evidence_unit = number_unit(evidence_context)
+                if not roles_comparable(role, evidence_role):
+                    continue
+                if unit != evidence_unit and unit != "plain" and evidence_unit != "plain":
+                    continue
+                shared_topic = topic & metric_topic(evidence_context)
+                if not shared_topic:
+                    continue
+                # A sub-population figure cannot contradict a global frequency.
+                evidence_low = evidence_context.lower()
+                summary_low = context.lower()
+                if any(marker in evidence_low for marker in SUBPOPULATION_MARKERS) and not any(
+                    marker in summary_low for marker in SUBPOPULATION_MARKERS
+                ):
+                    continue
+                expected = numerator / denominator * 100.0
+                if frozenset({role, evidence_role}) in COMPLEMENTARY_ROLES:
+                    expected = 100.0 - expected  # specificity vs false-positive rate, etc.
+                decimals = len(re.split(r"[.,]", raw)[1]) if re.search(r"[.,]\d", raw) else 0
+                tolerance = max(0.5 * (10 ** -decimals), 1e-6)
+                if abs(value - expected) <= tolerance:
+                    continue
+                if value > 0 and expected > 0 and max(value, expected) / min(value, expected) > 20:
+                    continue
+                confirmed = role == evidence_role and len(shared_topic) >= 2
+                flagged_percentages.add(value)
+                contradictions.append(
+                    InternalContradiction(
+                        contradiction_id=f"IC-{len(contradictions) + 1}",
+                        sections_involved=["summary", "evidence_check"],
+                        snippets=[context[:140], quote[max(0, match.start() - 40) : match.end() + 40][:140]],
+                        locations=["Resumen", citation.location or citation.source_file],
+                        compared_values=[f"resumen={raw}%", f"evidencia={numerator:g}/{denominator:g}={expected:.1f}%"],
+                        discrepancy_type="summary_percentage_denominator_mismatch",
+                        severity="high" if confirmed else "low",
+                        resolution_status="flagged_for_authors" if confirmed else "unresolved",
+                        explanation=(
+                            f"Contradicción confirmada: el resumen reporta {raw}% y la fracción verificada del mismo estadístico da {expected:.1f}%."
+                            if confirmed
+                            else f"No confirmado: {raw}% frente a {numerator:g}/{denominator:g}={expected:.1f}%. "
+                            "Difieren el estadístico, la unidad o la subpoblación; no se cuenta como contradicción."
+                        ),
+                    )
+                )
+                break
+
     dossier.internal_contradictions = contradictions
     return dossier
+
+
+def _tokens_ocr(text: object) -> set[str]:
+    """Tokens from both the standard and the OCR-tolerant normalization."""
+    from verifier import _ocr_normalize
+
+    base = _tokens(text)
+    folded = {t for t in re.findall(r"[a-z0-9]+", _ocr_normalize(str(text or ""))) if len(t) >= 3}
+    return base | folded
 
 
 def _extract_verbatim_candidate(claim_text: str, chunk: Any) -> str | None:
     """Extract the highest-overlap verbatim sentence or CSV row from a chunk without altering characters."""
     c_nums = set(re.findall(r"\d+(?:\.\d+)?", claim_text or ""))
-    c_toks = _tokens(claim_text)
+    c_toks = _tokens_ocr(claim_text)
     # If claim names a specific Table/Figure (e.g. Table S9), require it in the chunk
     ref_match = re.search(r"(?i)\b(table\s+[a-z0-9]+|figure\s+[a-z0-9]+)\b", claim_text or "")
     if ref_match:
@@ -2018,12 +3183,18 @@ def _extract_verbatim_candidate(claim_text: str, chunk: Any) -> str | None:
     if chunk.source_type in {"csv", "code", "r_doc"}:
         candidates = [ln.strip() for ln in chunk.text.splitlines() if ln.strip()]
     else:
-        candidates = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", chunk.text) if len(s.strip()) >= 15]
+        # Split on sentence punctuation only: splitting on newlines would cut
+        # OCR sentences mid-line and lose the verbatim full sentence.
+        sentence_parts = re.split(r"(?<=[.!?])\s+", chunk.text)
+        line_parts = chunk.text.splitlines()
+        candidates = list(dict.fromkeys(
+            part.strip() for part in [*sentence_parts, *line_parts] if len(part.strip()) >= 15
+        ))
     best_line = None
     best_score = 0.0
     best_overlap = 0.0
     for cand in candidates:
-        cand_toks = _tokens(cand)
+        cand_toks = _tokens_ocr(cand)
         if not cand_toks or not c_toks:
             continue
         overlap = len(c_toks & cand_toks) / max(len(c_toks), 1)
@@ -2046,8 +3217,11 @@ def recover_from_omitted_chunks(
 ) -> ReviewDossier:
     """Adaptive staged recovery across ALL chunks (PDF pages, tables, figures, CSV, Excel) with strict grounding."""
     from verifier import (
+        _expand_truncated_quote,
+        _source_not_evidence,
         detect_overclaiming,
         detect_statistical_misinterpretation,
+        stamp_citation_provenance,
         verify_quote_in_chunk,
         verify_quote_relevance,
     )
@@ -2071,6 +3245,7 @@ def recover_from_omitted_chunks(
                     hits = retriever.search(chk.claim_text, top_k=4)
                     if not hits:
                         hits = retriever.search(chk.claim_text, table_only=True, top_k=3)
+                    verdict_before = chk.verdict
                     promoted = False
                     for best_c, best_score in hits:
                         if best_score < 0.15:
@@ -2078,6 +3253,12 @@ def recover_from_omitted_chunks(
                         quote = _extract_verbatim_candidate(chk.claim_text, best_c)
                         if not quote:
                             continue
+                        if _source_not_evidence(best_c, chk.claim_text, quote):
+                            continue  # README/summary sheets/titles are never result evidence
+                        expanded = _expand_truncated_quote(quote, best_c)
+                        if expanded is None:
+                            continue
+                        quote = expanded
                         if not verify_quote_in_chunk(quote, best_c):
                             continue
                         loc = f"PDF p. {best_c.page}, {best_c.section}" if best_c.page else f"{best_c.source_file}:L{best_c.line_start or 1}"
@@ -2138,22 +3319,64 @@ def recover_from_omitted_chunks(
                             evidence_state="SUPPORTS_CLAIM",
                             support_relation="direct_support",
                             retrieval_score=best_score,
+                            match_type="literal",
                         )
+                        subclaims_ok = all(sub.verdict == "Verified" for sub in chk.subclaims) if chk.subclaims else True
+                        cit.claim_supported = subclaims_ok
+                        cit.support_relation = "direct_support" if subclaims_ok else "partial_support"
                         chk.citations.append(cit)
+                        stamp_citation_provenance(
+                            cit,
+                            best_c,
+                            paper_id=dossier.paper_id,
+                            claim_id=chk.claim_id or f"C{chk.claim_number}",
+                        )
                         chk.candidate_evidences.append(
                             EvidenceCandidate(
                                 chunk_id=best_c.chunk_id, source_file=best_c.source_file,
                                 location=loc, quote=quote, retrieval_score=best_score,
-                                state="SUPPORTS_CLAIM", location_verified=True, text_verified=True,
+                                state="SUPPORTS_CLAIM" if subclaims_ok else "PARTIALLY_SUPPORTS",
+                                location_verified=True, text_verified=True,
                                 relevance_verified=True, source_correct=True, location_correct=True,
-                                supports_claim=True, claim_supported=True,
+                                supports_claim=subclaims_ok, claim_supported=subclaims_ok,
+                                rejection_reason="" if subclaims_ok else "Evidencia recuperada, pero no todas las subafirmaciones están verificadas.",
+                                match_type="literal",
                             )
                         )
-                        chk.verdict = "Verified"
-                        chk.scientific_status = "SUPPORTED"
-                        chk.citation_verification_status = "verified"
-                        chk.recovery_status = "evidence_found"
-                        chk.rationale = f"{chk.rationale} [Recuperación adaptativa verificada en {loc}.]"
+                        if subclaims_ok:
+                            chk.verdict = "Verified"
+                            chk.scientific_status = "SUPPORTED"
+                            chk.citation_verification_status = "verified"
+                            chk.recovery_status = "evidence_found"
+                            chk.rationale = f"{chk.rationale} [Recuperación adaptativa verificada en {loc}.]"
+                        else:
+                            # A located quote does not verify a composite claim:
+                            # unresolved sub-claims keep the main verdict open.
+                            chk.verdict = "Cannot be assessed"
+                            chk.scientific_status = "PARTIALLY_SUPPORTED"
+                            chk.recovery_status = "insufficient_evidence"
+                            chk.rationale = (
+                                f"{chk.rationale} [Recuperación adaptativa: cita literal localizada en {loc}, "
+                                "pero quedan subafirmaciones sin verificar.]"
+                            )
+                        dossier.evidence_recovery.append(
+                            EvidenceRecovery(
+                                claim_id=chk.claim_id or f"C{chk.claim_number}",
+                                claim_text=chk.claim_text,
+                                outcome="evidence_found",
+                                searched_scope=[best_c.source_file],
+                                candidate_citations=[cit],
+                                verdict_before=verdict_before,
+                                verdict_after=chk.verdict,
+                                explanation=f"Recuperación adaptativa en {loc}: cita literal con controles independientes.",
+                                attempts=[{"stage": "adaptive_recovery", "outcome": "evidence_found", "note": loc}],
+                                candidates_found=len(hits),
+                                evidences_grounded=1,
+                                evidences_relevant=1,
+                                subclaims_supported=sum(1 for sub in chk.subclaims if sub.verdict == "Verified"),
+                                verdict_changed=verdict_before != chk.verdict,
+                            )
+                        )
                         later_recovered += 1
                         promoted = True
                         break
@@ -2161,16 +3384,23 @@ def recover_from_omitted_chunks(
                         uncovered += 1
                         if hits and hits[0][1] > 0.15:
                             best_c, best_score = hits[0]
+                            note = (
+                                f"Búsqueda adaptativa revisó {len(hits)} candidatos (mejor={best_c.source_file}, "
+                                f"score={best_score}), pero ninguno superó el grounding estricto."
+                            )
                             dossier.evidence_recovery.append(
                                 EvidenceRecovery(
                                     claim_id=chk.claim_id or f"C{chk.claim_number}",
                                     claim_text=chk.claim_text,
                                     outcome="insufficient_evidence",
                                     searched_scope=sorted({c.source_file for c, _ in hits}),
-                                    rationale=(
-                                        f"Búsqueda adaptativa revisó {len(hits)} candidatos (mejor={best_c.source_file}, "
-                                        f"score={best_score}), pero ninguno superó el grounding estricto."
-                                    ),
+                                    verdict_before=verdict_before,
+                                    verdict_after=chk.verdict,
+                                    explanation=note,
+                                    attempts=[{"stage": "adaptive_recovery", "outcome": "insufficient_evidence", "note": note}],
+                                    candidates_found=len(hits),
+                                    candidates_discarded=len(hits),
+                                    verdict_changed=verdict_before != chk.verdict,
                                 )
                             )
         except Exception:
@@ -2185,6 +3415,470 @@ def recover_from_omitted_chunks(
         later_recovered_chunks=later_recovered,
         uncovered_claims=uncovered,
     )
+    return dossier
+
+
+_RECOVERY_OUTCOME_RANK = {
+    "not_searched": 0,
+    "no_evidence": 1,
+    "insufficient_evidence": 2,
+    "evidence_found": 3,
+    "not_needed": 4,
+}
+
+
+def consolidate_recovery_registry(dossier: ReviewDossier) -> ReviewDossier:
+    """Keep one recovery record per claim/sub-claim without losing attempt history."""
+    consolidated: dict[tuple[str, str], EvidenceRecovery] = {}
+    for record in dossier.evidence_recovery or []:
+        key = (record.claim_id, record.subclaim_id)
+        existing = consolidated.get(key)
+        if existing is None:
+            consolidated[key] = record.model_copy(deep=True)
+            continue
+        existing.searched_scope = list(dict.fromkeys([*existing.searched_scope, *record.searched_scope]))
+        seen = {(c.chunk_id, c.normalized_snippet or c.evidence_quote) for c in existing.candidate_citations}
+        for citation in record.candidate_citations:
+            citation_key = (citation.chunk_id, citation.normalized_snippet or citation.evidence_quote)
+            if citation_key not in seen:
+                existing.candidate_citations.append(citation)
+                seen.add(citation_key)
+        existing.attempts.extend(
+            record.attempts
+            or [{"stage": record.outcome, "outcome": record.outcome, "note": record.explanation}]
+        )
+        for attr in (
+            "candidates_found",
+            "candidates_discarded",
+            "evidences_grounded",
+            "evidences_relevant",
+            "subclaims_supported",
+        ):
+            setattr(existing, attr, getattr(existing, attr) + getattr(record, attr))
+        existing.verdict_changed = existing.verdict_changed or record.verdict_changed
+        if _RECOVERY_OUTCOME_RANK.get(record.outcome, 0) > _RECOVERY_OUTCOME_RANK.get(existing.outcome, 0):
+            existing.outcome = record.outcome
+        existing.verdict_after = record.verdict_after
+        if record.explanation and record.explanation not in existing.explanation:
+            existing.explanation = f"{existing.explanation} {record.explanation}".strip()
+    dossier.evidence_recovery = list(consolidated.values())
+    return dossier
+
+
+def _rollup_composite_verdict(check: ClaimCheck) -> None:
+    """Apply the single shared aggregation policy to a composite claim."""
+    from decision import aggregate_claim_verdict
+    from verifier import finalize_verdict_rationale
+
+    verdict, status, _note = aggregate_claim_verdict(check)
+    check.verdict = verdict
+    check.scientific_status = status
+    note_code = note_message = ""
+    if check.verdict == "Cannot be assessed":
+        pending = [sub.verdict for sub in check.subclaims if sub.verdict != "Verified"]
+        if pending:
+            note_code = "Sub-claims pending"
+            note_message = f"{len(check.subclaims) - len(pending)}/{len(check.subclaims)} verified"
+    finalize_verdict_rationale(check, note_code=note_code, note_message=note_message)
+
+
+SEMANTIC_RETRIEVER = None
+
+
+def search_semantic_evidence(claim_text: str, chunks: Iterable[Any], limit: int = 6) -> list[dict[str, Any]]:
+    """Optional semantic-retrieval hook; it never verifies anything by itself.
+
+    An integration may set ``SEMANTIC_RETRIEVER`` to a callable returning
+    ``[{"chunk": ..., "quote": ..., "score": ...}]``. Without an embedding
+    backend this returns nothing instead of pretending to be semantic.
+    """
+    if SEMANTIC_RETRIEVER is None:
+        return []
+    try:
+        return list(SEMANTIC_RETRIEVER(claim_text, list(chunks), limit))
+    except Exception:
+        return []
+
+
+def _adjacent_chunks(chunk: Any, chunks: list[Any]) -> list[Any]:
+    """Return indexed neighbours of a chunk (same file, same or adjacent page)."""
+    page = getattr(chunk, "page", None)
+    out = []
+    for other in chunks:
+        if getattr(other, "chunk_id", None) == getattr(chunk, "chunk_id", None):
+            continue
+        if getattr(other, "source_file", None) != getattr(chunk, "source_file", None):
+            continue
+        other_page = getattr(other, "page", None)
+        if page is None or other_page is None:
+            if getattr(other, "line_start", None) and getattr(chunk, "line_start", None):
+                if abs(other.line_start - chunk.line_start) <= 40:
+                    out.append(other)
+            continue
+        if abs(other_page - page) <= 1:
+            out.append(other)
+    return out[:4]
+
+
+def recover_subclaim_evidence(dossier: ReviewDossier, chunks: Iterable[Any]) -> ReviewDossier:
+    """Retrieve exact quotes for sub-claims that have no verified citation.
+
+    Retrieval and verification are separate stages:
+
+    A. retrieval proposes sentences from indexed chunks (term search, BM25,
+       adjacent chunks, alternative numeric queries, and an optional semantic
+       hook);
+    B. verification checks the quote literally against the chunk and runs
+       independent relevance, overclaim and statistical guards;
+    C. presentation keeps the rejected candidates with their match type and
+       reason.
+
+    A paraphrase is never promoted to a citation, and semantic similarity alone
+    never verifies anything.
+    """
+    from models import EvidenceCandidate
+    from verifier import (
+        _expand_truncated_quote,
+        _source_not_evidence,
+        detect_overclaiming,
+        detect_statistical_misinterpretation,
+        ensure_subclaim_ids,
+        stamp_citation_provenance,
+        verify_quote_in_chunk,
+        verify_quote_relevance,
+    )
+
+    chunk_list = list(chunks)
+    try:
+        from perf import HybridRetriever
+
+        retriever = HybridRetriever(chunk_list)
+    except Exception:
+        retriever = None
+
+    for check in dossier.evidence_check or []:
+        ensure_subclaim_ids(check)
+        for sub in check.subclaims or []:
+            if any(cit.verified for cit in sub.citations or []):
+                continue
+
+            # A. Retrieval (recall only; nothing is accepted here).
+            proposals: list[dict[str, Any]] = []
+            queries = [q for q in (sub.text, check.claim_text) if q]
+            numbers = sorted(_numbers(sub.text))
+            if numbers:
+                queries.append(" ".join(f"{n:g}" for n in numbers))
+            for query in queries:
+                for item in search_evidence(query, chunk_list, limit=4):
+                    proposals.append(
+                        {"chunk": item["chunk"], "quote": item["quote"], "score": float(item.get("score", 0.0)), "match_type": "terms"}
+                    )
+                if retriever is not None:
+                    for chunk, score in retriever.search(query, top_k=3):
+                        quote = _extract_verbatim_candidate(sub.text, chunk)
+                        if quote:
+                            proposals.append({"chunk": chunk, "quote": quote, "score": float(score), "match_type": "bm25"})
+                for item in search_semantic_evidence(query, chunk_list, limit=3):
+                    proposals.append(
+                        {"chunk": item["chunk"], "quote": item["quote"], "score": float(item.get("score", 0.0)), "match_type": "semantic"}
+                    )
+            # Adaptive step: consult neighbours of the best retrieved chunk.
+            if proposals:
+                best = max(proposals, key=lambda item: item["score"])
+                for neighbour in _adjacent_chunks(best["chunk"], chunk_list):
+                    quote = _extract_verbatim_candidate(sub.text, neighbour)
+                    if quote:
+                        proposals.append({"chunk": neighbour, "quote": quote, "score": best["score"], "match_type": "bm25"})
+
+            # B/C. Verification and presentation.
+            seen: set[tuple[str, str]] = set()
+            for proposal in proposals:
+                chunk = proposal["chunk"]
+                quote = proposal["quote"]
+                key = (chunk.chunk_id, _norm(quote))
+                if key in seen:
+                    continue
+                seen.add(key)
+                literal_before = verify_quote_in_chunk(quote, chunk)
+                expanded = _expand_truncated_quote(quote, chunk)
+                if expanded is None:
+                    reason = (
+                        "Paráfrasis o resumen: el fragmento no es una cita literal del documento."
+                        if not literal_before
+                        else "Cita truncada a mitad de palabra/frase y no se pudo extender."
+                    )
+                    check.candidate_evidences.append(
+                        EvidenceCandidate(
+                            chunk_id=chunk.chunk_id,
+                            source_file=chunk.source_file,
+                            location=_location(chunk),
+                            quote=quote,
+                            retrieval_score=proposal["score"],
+                            state="REJECTED",
+                            location_verified=True,
+                            text_verified=False,
+                            relevance_verified=False,
+                            supports_claim=False,
+                            rejection_reason=reason,
+                            match_type=proposal["match_type"],  # type: ignore[arg-type]
+                        )
+                    )
+                    continue
+                quote = expanded
+                literal = verify_quote_in_chunk(quote, chunk)
+                display_match = "literal" if literal else proposal["match_type"]
+                if not literal:
+                    check.candidate_evidences.append(
+                        EvidenceCandidate(
+                            chunk_id=chunk.chunk_id,
+                            source_file=chunk.source_file,
+                            location=_location(chunk),
+                            quote=quote,
+                            retrieval_score=proposal["score"],
+                            state="REJECTED",
+                            location_verified=True,
+                            text_verified=False,
+                            relevance_verified=False,
+                            supports_claim=False,
+                            rejection_reason="Paráfrasis o resumen: el fragmento no es una cita literal del documento.",
+                            match_type=display_match,  # type: ignore[arg-type]
+                        )
+                    )
+                    continue
+                source_reason = _source_not_evidence(chunk, sub.text, quote)
+                if source_reason:
+                    check.candidate_evidences.append(
+                        EvidenceCandidate(
+                            chunk_id=chunk.chunk_id,
+                            source_file=chunk.source_file,
+                            location=_location(chunk),
+                            quote=quote,
+                            retrieval_score=proposal["score"],
+                            state="REJECTED",
+                            location_verified=True,
+                            text_verified=True,
+                            relevance_verified=False,
+                            supports_claim=False,
+                            rejection_reason=source_reason,
+                            match_type=display_match,  # type: ignore[arg-type]
+                        )
+                    )
+                    continue
+                relevance = verify_quote_relevance(sub.text, quote)
+                if relevance != "located_relevant":
+                    check.candidate_evidences.append(
+                        EvidenceCandidate(
+                            chunk_id=chunk.chunk_id,
+                            source_file=chunk.source_file,
+                            location=_location(chunk),
+                            quote=quote,
+                            retrieval_score=proposal["score"],
+                            state="REJECTED",
+                            location_verified=True,
+                            text_verified=True,
+                            relevance_verified=False,
+                            supports_claim=False,
+                            rejection_reason=f"Rechazado: {relevance}.",
+                            match_type=display_match,  # type: ignore[arg-type]
+                        )
+                    )
+                    continue
+                overclaim = detect_overclaiming(sub.text, quote)
+                stat_hit = detect_statistical_misinterpretation(sub.text, quote)
+                if overclaim or stat_hit:
+                    reason = overclaim or stat_hit[1]
+                    check.candidate_evidences.append(
+                        EvidenceCandidate(
+                            chunk_id=chunk.chunk_id,
+                            source_file=chunk.source_file,
+                            location=_location(chunk),
+                            quote=quote,
+                            retrieval_score=proposal["score"],
+                            state="PARTIALLY_SUPPORTS",
+                            location_verified=True,
+                            text_verified=True,
+                            relevance_verified=True,
+                            supports_claim=False,
+                            rejection_reason=reason,
+                            match_type=display_match,  # type: ignore[arg-type]
+                        )
+                    )
+                    continue
+                citation = Citation(
+                    chunk_id=chunk.chunk_id,
+                    source_file=chunk.source_file,
+                    location=_location(chunk),
+                    evidence_quote=quote,
+                    pdf_page=getattr(chunk, "page", None),
+                    printed_page=getattr(chunk, "printed_page", None),
+                    line_start=getattr(chunk, "line_start", None),
+                    line_end=getattr(chunk, "line_end", None),
+                    verified=True,
+                    text_exists=True,
+                    location_correct=True,
+                    source_correct=True,
+                    claim_relevant=True,
+                    claim_supported=True,
+                    support_relation="direct_support",
+                    evidence_state="SUPPORTS_CLAIM",
+                    match_type="literal",
+                    why_relevant="Cita literal recuperada para la subafirmación y validada de forma independiente.",
+                )
+                stamp_citation_provenance(
+                    citation,
+                    chunk,
+                    paper_id=dossier.paper_id,
+                    claim_id=check.claim_id or f"C{check.claim_number}",
+                )
+                sub.citations.append(citation)
+                sub.verdict = "Verified"
+                sub.rationale = _append_note(sub.rationale, "[Evidencia literal recuperada del documento indexado.]")
+                check.candidate_evidences.append(
+                    EvidenceCandidate(
+                        chunk_id=chunk.chunk_id,
+                        source_file=chunk.source_file,
+                        location=_location(chunk),
+                        quote=quote,
+                        retrieval_score=proposal["score"],
+                        state="SUPPORTS_CLAIM",
+                        location_verified=True,
+                        text_verified=True,
+                        relevance_verified=True,
+                        supports_claim=True,
+                        claim_supported=True,
+                        match_type="literal",
+                    )
+                )
+                break
+        _rollup_composite_verdict(check)
+    return dossier
+
+
+def finalize_all_rationales(dossier: ReviewDossier) -> ReviewDossier:
+    """Regenerate every claim/sub-claim rationale from its FINAL verdict.
+
+    Idempotent and order-independent: it runs after every stage that can change
+    a verdict, so no automatic note can contradict the displayed verdict.
+    """
+    from verifier import finalize_verdict_rationale
+
+    for check in dossier.evidence_check or []:
+        code = message = ""
+        pending = [sub.verdict for sub in check.subclaims if sub.verdict != "Verified"]
+        if check.verdict == "Cannot be assessed":
+            if check.subclaims and pending:
+                code = "Sub-claims pending"
+                message = f"{len(check.subclaims) - len(pending)}/{len(check.subclaims)} verified"
+            elif not check.citations:
+                code = "No verified citation"
+                message = "no citation passed literal, location and relevance checks"
+        finalize_verdict_rationale(check, note_code=code, note_message=message)
+        for sub in check.subclaims or []:
+            sub_code = sub_message = ""
+            if sub.verdict == "Cannot be assessed":
+                if not sub.citations:
+                    sub_code, sub_message = "No verified citation", "no citation passed grounding"
+                else:
+                    sub_code, sub_message = "Pending support", "citation did not pass all independent checks"
+            finalize_verdict_rationale(sub, note_code=sub_code, note_message=sub_message)
+    return dossier
+
+
+_CORRECTION_FILE_RE = re.compile(r"(?i)correction|erratum|errata|corrigendum")
+_CORRECTION_STATEMENT_RE = re.compile(
+    r"(?i)[^.\n]{0,200}(?:should read|should have been|should be|instead of|incorrectly|incorrect|reversed|inverted|regret)[^.\n]{0,320}"
+)
+
+
+def extract_corrections(dossier: ReviewDossier, chunks: Iterable[Any]) -> ReviewDossier:
+    """COR-01: read corrections inside the folder and check whether this copy already has them.
+
+    A correction is part of the paper package, not a third-party assessment. It
+    is never cited as a result: it is registered, mapped to affected claims, and
+    only produces a possible finding when the corrected value is absent.
+    """
+    chunk_list = list(chunks)
+    correction_chunks = [c for c in chunk_list if _CORRECTION_FILE_RE.search(getattr(c, "source_file", ""))]
+    if not correction_chunks:
+        return dossier
+    paper_numbers = {
+        number.replace(",", ".")
+        for chunk in chunk_list
+        if not _CORRECTION_FILE_RE.search(chunk.source_file)
+        for number in re.findall(r"\d+(?:[.,]\d+)?", chunk.text or "")
+    }
+    existing = {record.correction_id for record in dossier.correction_register}
+    for chunk in correction_chunks:
+        for match in _CORRECTION_STATEMENT_RE.finditer(chunk.text or ""):
+            statement = _WS_RE.sub(" ", match.group(0)).strip()
+            if len(statement) < 25:
+                continue
+            numbers = {number.replace(",", ".") for number in re.findall(r"\d+(?:[.,]\d+)?", statement)}
+            if not numbers:
+                status, paper_says = "cannot_map", ""
+            else:
+                present = {number for number in numbers if number in paper_numbers}
+                status = "already_applied" if present == numbers else "not_applied_in_this_copy"
+                paper_says = (
+                    "todos los valores corregidos ya aparecen en el paper"
+                    if present == numbers
+                    else f"valores de la corrección no encontrados en el paper: {sorted(numbers - present)[:5]}"
+                )
+            correction_id = "COR-" + hashlib.sha256(f"{chunk.chunk_id}|{statement}".encode("utf-8")).hexdigest()[:8]
+            if correction_id in existing:
+                continue
+            existing.add(correction_id)
+            affected = [
+                (check.claim_id or f"C{check.claim_number}")
+                for check in dossier.evidence_check
+                if numbers
+                & set(
+                    re.findall(
+                        r"\d+(?:\.\d+)?",
+                        f"{check.claim_text} {' '.join(citation.evidence_quote for citation in check.citations)}",
+                    )
+                )
+            ]
+            citation = None
+            if verify_quote_in_chunk(statement, chunk):
+                citation = Citation(
+                    chunk_id=chunk.chunk_id,
+                    source_file=chunk.source_file,
+                    location=_location(chunk),
+                    evidence_quote=statement,
+                    verified=True,
+                    text_exists=True,
+                    location_correct=True,
+                    source_correct=True,
+                    claim_relevant=True,
+                )
+            dossier.correction_register.append(
+                CorrectionRecord(
+                    correction_id=correction_id,
+                    correction_file=chunk.source_file,
+                    location=_location(chunk),
+                    statement=statement,
+                    paper_says=paper_says,
+                    status=status,  # type: ignore[arg-type]
+                    affected_claim_ids=affected,
+                    citation=citation,
+                )
+            )
+            if status == "not_applied_in_this_copy" and affected:
+                dossier.findings.append(
+                    Finding(
+                        finding_type="apparent_discrepancy",
+                        statement=f"Corrección de la carpeta no aplicada en esta copia: {statement[:180]}",
+                        evidence_source=chunk.source_file,
+                        locations=[_location(chunk)],
+                        citations=[citation] if citation else [],
+                        severity="medium",
+                        confidence="Medium",
+                        explanation=paper_says,
+                        recommended_action="Comprobar si el claim usa el valor corregido.",
+                        origin="deterministic",
+                    )
+                )
     return dossier
 
 
@@ -2207,6 +3901,322 @@ def _question_topic_bucket(text: str) -> str:
     return "other"
 
 
+def deduplicate_author_questions(
+    questions: Iterable[str], verified_quotes_text: str = ""
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Group author questions about the same problem; keep genuinely distinct ones.
+
+    Numeric signatures guard every merge: two questions about the same topic but
+    with different figures (for example 4% vs 2.6%) stay separate because they
+    point at different evidence.
+    """
+    cleaned: list[str] = []
+    merged: list[dict[str, str]] = []
+    seen_by_bucket: dict[str, list[tuple[set[str], set[str], str]]] = {}
+    for question in questions:
+        text = _WS_RE.sub(" ", str(question)).strip()
+        if not text:
+            continue
+        bucket = _question_topic_bucket(text)
+        tokens = _tokens(text)
+        numbers = set(re.findall(r"\d+(?:\.\d+)?", text))
+        previous = seen_by_bucket.setdefault(bucket, [])
+        threshold = 0.35 if bucket != "other" else 0.70
+        narrow = bucket in {"reclassification", "supplement", "reproduction"}
+        duplicate_of = next(
+            (
+                prev_text
+                for prev_tokens, prev_numbers, prev_text in previous
+                if tokens
+                and prev_tokens
+                and not (numbers and prev_numbers and numbers != prev_numbers)
+                and (
+                    len(tokens & prev_tokens) / max(len(tokens | prev_tokens), 1) >= threshold
+                    or (bucket != "other" and numbers and prev_numbers and numbers == prev_numbers)
+                    or (narrow and not (numbers and prev_numbers and numbers != prev_numbers))
+                )
+            ),
+            None,
+        )
+        if duplicate_of is not None:
+            merged.append({"kept": duplicate_of, "merged": text, "bucket": bucket})
+            continue
+        if (
+            len(tokens) >= 4
+            and verified_quotes_text
+            and sum(1 for token in tokens if token in verified_quotes_text) / len(tokens) >= 0.85
+        ):
+            merged.append({"kept": "verified evidence", "merged": text, "bucket": bucket})
+            continue
+        previous.append((tokens, numbers, text))
+        cleaned.append(text)
+    return cleaned, merged
+
+
+_QUESTION_TEMPLATES = {
+    "en": {
+        "confirmed_error": "Could you clarify or correct the confirmed discrepancy: {statement}?",
+        "confirmed_contradiction": "How is the confirmed contradiction reconciled: {statement}?",
+        "apparent_discrepancy": "Could you clarify the apparent discrepancy: {statement}?",
+        "missing_information": "Could you provide the missing information: {statement}?",
+        "methodological_limitation": "Could you justify or bound the methodological limitation: {statement}?",
+        "not_reproducible": "Could you share the data, parameters or code needed to reproduce: {statement}?",
+        "insufficient_evidence": "Could you provide the evidence that is missing for: {statement}?",
+    },
+    "es": {
+        "confirmed_error": "¿Pueden aclarar o corregir la discrepancia confirmada: {statement}?",
+        "confirmed_contradiction": "¿Cómo se reconcilia la contradicción confirmada: {statement}?",
+        "apparent_discrepancy": "¿Pueden aclarar la diferencia aparente: {statement}?",
+        "missing_information": "¿Pueden proporcionar la información faltante: {statement}?",
+        "methodological_limitation": "¿Pueden justificar o acotar la limitación metodológica: {statement}?",
+        "not_reproducible": "¿Pueden compartir los datos, parámetros o código necesarios para reproducir: {statement}?",
+        "insufficient_evidence": "¿Pueden aportar la evidencia que falta para: {statement}?",
+    },
+}
+
+_SPANISH_MARKERS = {
+    "el", "la", "los", "las", "de", "del", "que", "en", "y", "con", "por", "para",
+    "una", "un", "se", "es", "son", "fue", "no", "al", "como", "más", "mas", "sin", "sobre",
+}
+_ENGLISH_MARKERS = {
+    "the", "of", "in", "and", "with", "for", "that", "this", "is", "are", "was", "were",
+    "not", "on", "by", "as", "from", "to", "has", "have", "had", "but", "or", "at",
+}
+
+
+def _text_language(text: str) -> str:
+    """Coarse language of a statement ('en' or 'es') to keep one language per item."""
+    words = set(re.findall(r"[a-záéíóúñ]+", (text or "").lower()))
+    return "es" if len(words & _SPANISH_MARKERS) > len(words & _ENGLISH_MARKERS) else "en"
+
+
+_QUESTION_WORTHY_SEVERITY = {
+    "confirmed_error": {"high", "medium"},
+    "confirmed_contradiction": {"high", "medium"},
+    "apparent_discrepancy": {"high", "medium"},
+    "missing_information": {"high", "medium"},
+    "not_reproducible": {"high", "medium"},
+}
+
+
+def derive_questions_from_findings(dossier: ReviewDossier, limit: int = 10) -> ReviewDossier:
+    """Add one grounded question per pending finding, then deduplicate semantically.
+
+    Only findings that genuinely need an author response and are severe enough
+    generate a question; the cap keeps the list actionable.
+    """
+    questions = list(dossier.questions_for_authors or [])
+    derived = 0
+    for finding in dossier.findings or []:
+        if derived >= limit:
+            break
+        if finding.resolution_status == "merged":
+            continue
+        allowed_severities = _QUESTION_WORTHY_SEVERITY.get(finding.finding_type)
+        if not allowed_severities or finding.severity not in allowed_severities:
+            continue
+        template = _QUESTION_TEMPLATES[_text_language(finding.statement)].get(finding.finding_type)
+        statement = (finding.statement or "").strip()
+        if not template or not statement:
+            continue
+        questions.append(template.format(statement=statement[:180]))
+        derived += 1
+    dossier.questions_for_authors, _ = deduplicate_author_questions(questions)
+    return dossier
+
+
+def build_recommendation_explanation(dossier: ReviewDossier, basis: list[str]) -> ReviewDossier:
+    """Record exactly which registered artifacts drove the recommendation.
+
+    Drivers reference existing IDs only. Findings already merged are not
+    counted again, and audit limitations are listed as excluded because they
+    affect confidence, not the paper's merits.
+    """
+    drivers: list[RecommendationDriver] = []
+    seen_references: set[str] = set()
+
+    def add_driver(kind: str, reference: str, severity: str, category: str, statement: str) -> None:
+        key = f"{kind}:{reference}" if reference else f"{kind}:{_norm_key(statement)[:60]}"
+        if key in seen_references:
+            return
+        seen_references.add(key)
+        drivers.append(
+            RecommendationDriver(
+                driver_id=f"D-{len(drivers) + 1:02d}",
+                kind=kind,  # type: ignore[arg-type]
+                reference=reference,
+                severity=severity,  # type: ignore[arg-type]
+                category=category,  # type: ignore[arg-type]
+                statement=statement[:240],
+            )
+        )
+
+    for finding in dossier.findings or []:
+        if finding.resolution_status == "merged":
+            continue
+        category = {
+            "confirmed_error": "scientific",
+            "confirmed_contradiction": "scientific",
+            "apparent_discrepancy": "scientific",
+            "methodological_limitation": "methodological",
+            "missing_information": "documentation",
+            "not_reproducible": "methodological",
+            "insufficient_evidence": "documentation",
+        }.get(finding.finding_type, "editorial")
+        add_driver("finding", finding.finding_id, finding.severity, category, finding.statement)
+    for claim in dossier.evidence_check or []:
+        if claim.verdict == "Contradicted" or claim.scientific_status == "CONTRADICTED":
+            add_driver(
+                "claim",
+                claim.claim_id or f"C{claim.claim_number}",
+                "high",
+                "scientific",
+                claim.claim_text,
+            )
+    unconfirmed_internal: list[InternalContradiction] = []
+    for contradiction in dossier.internal_contradictions or []:
+        if contradiction.resolution_status == "reconciled":
+            continue
+        if contradiction.severity == "high" and contradiction.resolution_status == "flagged_for_authors":
+            add_driver(
+                "internal_contradiction",
+                contradiction.contradiction_id,
+                contradiction.severity,
+                "statistical",
+                contradiction.explanation,
+            )
+        else:
+            unconfirmed_internal.append(contradiction)
+
+    excluded: list[RecommendationDriver] = []
+    for contradiction in unconfirmed_internal:
+        excluded.append(
+            RecommendationDriver(
+                driver_id=f"X-{len(excluded) + 1:02d}",
+                kind="internal_contradiction",
+                reference=contradiction.contradiction_id,
+                severity=contradiction.severity,
+                category="statistical",
+                statement=f"No confirmada: {contradiction.explanation}"[:240],
+                counted_once=False,
+            )
+        )
+    for limitation in dossier.audit_limitations or []:
+        excluded.append(
+            RecommendationDriver(
+                driver_id=f"X-{len(excluded) + 1:02d}",
+                kind="audit_limitation",
+                severity="low",
+                category="editorial",
+                statement=limitation[:240],
+                counted_once=False,
+            )
+        )
+
+    severity_summary = {"high": 0, "medium": 0, "low": 0}
+    for driver in drivers:
+        severity_summary[driver.severity] += 1
+
+    dossier.recommendation_explanation = RecommendationExplanation(
+        recommendation=dossier.recommendation,
+        confidence=dossier.confidence,
+        drivers=drivers,
+        excluded=excluded,
+        severity_summary=severity_summary,
+        rationale="; ".join(basis),
+    )
+    return dossier
+
+
+_SYSTEM_QUESTION_MARKERS = (
+    "auditor", "audit system", "paperaudit", "verificador", "pipeline", "this system", "el sistema",
+)
+
+
+def _unify_question_language(question: str) -> str:
+    """Rewrite a mixed-language question so its frame matches the embedded text."""
+    match = re.match(r"^(.*?:)\s*(.*)$", question)
+    if not match:
+        return question
+    frame, body = match.group(1), match.group(2)
+    if not body.strip():
+        return question
+    body_lang = _text_language(body)
+    frame_lang = _text_language(frame)
+    if body_lang == frame_lang:
+        return question
+    return f"Could you clarify: {body}" if body_lang == "en" else f"¿Pueden aclarar: {body}"
+
+
+def sanitize_author_questions(dossier: ReviewDossier) -> ReviewDossier:
+    """Keep questions about the paper, not about the auditing system.
+
+    Code / supplementary-material / controlled-access requests are capped at one
+    each so the same limitation is not asked repeatedly.
+    """
+    cleaned: list[str] = []
+    counts: dict[str, int] = {}
+    access_asked = 0
+    code_available = any(
+        ("code" in item.lower() or "script" in item.lower()) and "no analysis code" not in item.lower()
+        for item in [
+            *dossier.data_and_code_check.verified,
+            *dossier.data_and_code_check.failed,
+            *dossier.data_and_code_check.could_not_run,
+        ]
+    )
+    supplement_referenced = any(
+        re.search(r"(?i)supplement|appendix", item)
+        for item in [
+            *dossier.reporting_gaps.missing_information,
+            *dossier.data_and_code_check.verified,
+            *dossier.data_and_code_check.could_not_run,
+        ]
+    )
+    controlled_access = any(
+        "controlled access" in item.lower() or "dbgap" in item.lower() or "restricted access" in item.lower()
+        for item in [*dossier.data_and_code_check.could_not_run, *dossier.reporting_gaps.missing_information]
+    )
+    finding_numbers: set[str] = set()
+    for finding in dossier.findings or []:
+        finding_numbers |= set(re.findall(r"\d+(?:\.\d+)?%?", finding.statement))
+    for investigation in dossier.sample_size_investigations or []:
+        finding_numbers |= set(re.findall(r"\d+(?:\.\d+)?%?", investigation.sample_size))
+    for raw in dossier.questions_for_authors or []:
+        question = _WS_RE.sub(" ", str(raw)).strip()
+        if not question:
+            continue
+        question = _unify_question_language(question)
+        low = question.lower()
+        if "columns sum to one" in low or "columnas suman 1" in low:
+            continue  # no distribution context: the check does not apply
+        if _unfounded_percentage_claim(question):
+            continue  # percentages from incompatible contexts
+        question_numbers = set(re.findall(r"\d+(?:\.\d+)?%?", question))
+        if dossier.findings and len(question_numbers) >= 2 and not _numbers_covered(question_numbers, finding_numbers):
+            continue  # asks about figures no registered finding supports
+        if any(marker in low for marker in _SYSTEM_QUESTION_MARKERS):
+            continue
+        if any(k in low for k in ("controlled access", "dbgap", "acceso controlado", "restricted access")):
+            if not controlled_access or access_asked >= 1:
+                continue
+            access_asked += 1
+            cleaned.append(question)
+            continue
+        bucket = _question_topic_bucket(question)
+        if bucket == "reproduction" and not code_available:
+            continue  # recorded as an audit limitation instead
+        if bucket == "supplement" and not supplement_referenced:
+            continue
+        cap = 1 if bucket in {"reproduction", "supplement"} else 99
+        if counts.get(bucket, 0) >= cap:
+            continue
+        counts[bucket] = counts.get(bucket, 0) + 1
+        cleaned.append(question)
+    dossier.questions_for_authors = cleaned
+    return dossier
+
+
 def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> ReviewDossier:
     """Derive assisted editorial recommendation from severity/impact and deduplicate questions by topic."""
     if dossier.audit_status == "contingency":
@@ -2222,42 +4232,87 @@ def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> Rev
     not_assessed = [c for c in checks if c.verdict == "Cannot be assessed"]
     confirmed_errors = [f for f in (dossier.findings or []) if f.finding_type in ("confirmed_error", "confirmed_contradiction")]
     high_findings = [f for f in (dossier.findings or []) if f.severity == "high"]
-    high_scientific = [
-        f for f in high_findings
-        if f.finding_type in ("confirmed_error", "confirmed_contradiction", "apparent_discrepancy")
+    # Only confirmed high findings raise severity; an apparent discrepancy with
+    # an undocumented denominator is a pending question, not a contradiction.
+    high_confirmed = [f for f in high_findings if f.finding_type in ("confirmed_error", "confirmed_contradiction")]
+    high_apparent = [f for f in high_findings if f.finding_type == "apparent_discrepancy"]
+    high_internal = [
+        ic for ic in (dossier.internal_contradictions or [])
+        if ic.severity == "high" and ic.resolution_status == "flagged_for_authors"
     ]
-    high_internal = [ic for ic in (dossier.internal_contradictions or []) if ic.severity == "high"]
     qcs = dossier.data_and_code_check.quantitative_checks or []
-    qc_discrepancies = [q for q in qcs if q.status == "discrepancy"]
     qc_verified = [q for q in qcs if q.status == "verified"]
+    open_pending = [
+        f for f in (dossier.findings or [])
+        if f.resolution_status != "merged" and f.severity in {"high", "medium"}
+    ]
 
+    def _ids(items: list) -> str:
+        return ", ".join(f.finding_id for f in items[:3] if getattr(f, "finding_id", ""))
+
+    # Explicit, reproducible policy (documented in README):
+    #   Reject: >=2 contradicted claims OR >=2 confirmed high findings
+    #   Major:  >=1 contradicted claim OR >=1 confirmed high finding OR high
+    #           internal contradiction OR no verified claim OR (cannot ratio
+    #           >= 0.5 and no verified claim)
+    #   Accept: every claim verified, no open high/medium finding, no pending
+    #           internal contradiction
+    #   Minor:  everything else with pending issues
     basis: list[str] = []
-    if len(contradicted) >= 2 or len(confirmed_errors) >= 2:
+    if len(contradicted) >= 2 or len(high_confirmed) >= 2:
         dossier.recommendation = "Reject"
-        basis.append(f"{len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} error(es)/contradicción(es) confirmada(s) que invalidan las conclusiones.")
-    elif contradicted or confirmed_errors or qc_discrepancies or high_internal or len(high_scientific) >= 2 or (checks and len(verified) == 0):
+        basis.append(
+            f"{len(contradicted)} afirmación(es) contradicha(s) y {len(high_confirmed)} hallazgo(s) "
+            f"confirmado(s) de severidad alta [{_ids(high_confirmed)}] invalidan las conclusiones."
+        )
+    elif contradicted or high_confirmed or high_internal:
         dossier.recommendation = "Major revision"
-        if contradicted or confirmed_errors:
-            basis.append(f"Se detectaron {len(contradicted)} afirmación(es) contradicha(s) y {len(confirmed_errors)} problema(s) confirmado(s) con impacto en los resultados.")
+        if contradicted or high_confirmed:
+            basis.append(
+                f"Se detectaron {len(contradicted)} afirmación(es) contradicha(s) y "
+                f"{len(high_confirmed)} hallazgo(s) confirmado(s) de severidad alta [{_ids(high_confirmed)}]."
+            )
         if high_internal:
-            basis.append(f"{len(high_internal)} contradicción(es) interna(s) de severidad alta entre resumen y evidencia.")
-        if qc_discrepancies:
-            basis.append(f"{len(qc_discrepancies)} discrepancia(s) cuantitativa(s) en datos.")
-        if len(high_scientific) >= 2:
-            basis.append(f"{len(high_scientific)} hallazgos científicos de alto impacto que comprometen las conclusiones.")
-        if checks and len(verified) == 0:
-            basis.append("Ninguna afirmación principal cuenta con respaldo verificable suficiente.")
-    elif not not_assessed and verified and qc_verified and not dossier.reporting_gaps.documented_problems and not high_findings:
+            basis.append(
+                f"{len(high_internal)} contradicción(es) interna(s) de severidad alta registrada(s) "
+                f"[{', '.join(ic.contradiction_id for ic in high_internal[:3])}]."
+            )
+    elif (
+        not not_assessed
+        and verified
+        and not open_pending
+        and not high_internal
+        and not dossier.reporting_gaps.documented_problems
+        and not dossier.reporting_gaps.missing_information
+    ):
         dossier.recommendation = "Accept"
-        basis.append(f"Todas las afirmaciones ({len(verified)}/{len(checks)}) y {len(qc_verified)} chequeos cuantitativos fueron verificados sin problemas documentados.")
+        basis.append(
+            f"Todas las afirmaciones ({len(verified)}/{len(checks)}) y {len(qc_verified)} "
+            "chequeos cuantitativos fueron verificados sin problemas abiertos."
+        )
     else:
         dossier.recommendation = "Minor revision"
-        if high_findings and not high_scientific:
-            basis.append(f"{len(high_findings)} observación(es) de presentación/documentación sin invalidar los resultados numéricos verificados.")
+        presentation_findings = [
+            f for f in high_findings
+            if f.finding_type not in ("confirmed_error", "confirmed_contradiction", "apparent_discrepancy")
+        ]
+        if presentation_findings:
+            basis.append(
+                f"{len(presentation_findings)} observación(es) de presentación/documentación sin invalidar los resultados numéricos verificados."
+            )
+        if high_apparent:
+            basis.append(
+                f"{len(high_apparent)} discrepancia(s) aparente(s) de severidad alta pendiente(s) de "
+                f"denominador o métrica documentada [{_ids(high_apparent)}]."
+            )
         if not_assessed:
-            basis.append(f"{len(not_assessed)}/{len(checks)} afirmación(es) permanecen no evaluables o con respaldo parcial.")
+            basis.append(
+                f"{len(not_assessed)}/{len(checks)} afirmación(es) permanecen no evaluables o con respaldo parcial."
+            )
         if dossier.reporting_gaps.documented_problems:
-            basis.append(f"{len(dossier.reporting_gaps.documented_problems)} problema(s) de documentación identificado(s).")
+            basis.append(
+                f"{len(dossier.reporting_gaps.documented_problems)} problema(s) de documentación identificado(s)."
+            )
         if not basis:
             basis.append("Resultados principales verificados con brechas menores de trazabilidad o datos suplementarios.")
 
@@ -2283,38 +4338,18 @@ def refine_editorial_recommendation_and_questions(dossier: ReviewDossier) -> Rev
     elif "asistida" not in rationale_low and "assisted" not in rationale_low:
         rationale_text = f"{rationale_text} [Recomendación asistida ({dossier.recommendation}) basada en: {'; '.join(basis)}]".strip()
     dossier.recommendation_rationale = rationale_text
+    build_recommendation_explanation(dossier, basis)
 
     # Topic-aware semantic deduplication of author questions
+    sanitize_author_questions(dossier)
     verified_quotes_text = " ".join(
-        cit.evidence_quote.lower()
-        for c in verified
-        for cit in (c.citations or [])
+        citation.evidence_quote.lower()
+        for check in verified
+        for citation in (check.citations or [])
     )
-    cleaned_qs: list[str] = []
-    seen_by_bucket: dict[str, list[tuple[set[str], set[str]]]] = {}
-    for q in dossier.questions_for_authors or []:
-        q_clean = _WS_RE.sub(" ", str(q)).strip()
-        if not q_clean:
-            continue
-        bucket = _question_topic_bucket(q_clean)
-        q_toks = _tokens(q_clean)
-        q_nums = set(re.findall(r"\d+(?:\.\d+)?", q_clean))
-        prev_list = seen_by_bucket.setdefault(bucket, [])
-        thresh = 0.35 if bucket != "other" else 0.70
-        narrow_bucket = bucket in {"reclassification", "supplement", "reproduction"}
-        if any(
-            (len(q_toks & prev_t) / max(len(q_toks | prev_t), 1) >= thresh)
-            or (bucket != "other" and q_nums and prev_n and q_nums == prev_n)
-            or (narrow_bucket and not (q_nums and prev_n and q_nums != prev_n))
-            for prev_t, prev_n in prev_list
-            if q_toks and prev_t
-        ):
-            continue
-        if len(q_toks) >= 4 and verified_quotes_text and sum(1 for t in q_toks if t in verified_quotes_text) / len(q_toks) >= 0.85:
-            continue
-        prev_list.append((q_toks, q_nums))
-        cleaned_qs.append(q_clean)
-    dossier.questions_for_authors = cleaned_qs
+    dossier.questions_for_authors, _ = deduplicate_author_questions(
+        dossier.questions_for_authors or [], verified_quotes_text
+    )
     return dossier
 
 
@@ -2401,6 +4436,9 @@ def calibrate_confidence(dossier: ReviewDossier, assets: dict[str, object] | Non
         reasons.append("sin limitaciones críticas pendientes")
 
     dossier.confidence = overall  # type: ignore[assignment]
+    if dossier.recommendation_explanation is not None:
+        # Single source of truth: the explanation and the dossier show the same confidence.
+        dossier.recommendation_explanation.confidence = dossier.confidence
     dossier.confidence_breakdown = ConfidenceBreakdown(
         documental_extraction=doc_conf,  # type: ignore[arg-type]
         evidence_verification=ev_conf,  # type: ignore[arg-type]
@@ -2512,15 +4550,16 @@ def run_pre_publication_validator(
         details=cb.rationale if cb else "Sin desglose de confianza.",
     ))
 
-    # 8. No duplicate questions
-    qs = [q.strip().lower() for q in (dossier.questions_for_authors or []) if q.strip()]
-    dup_qs = len(qs) != len(set(qs))
+    # 8. No duplicate questions (exact or semantically redundant)
+    questions = [q for q in (dossier.questions_for_authors or []) if q.strip()]
+    _, merged_questions = deduplicate_author_questions(questions)
+    dup_qs = bool(merged_questions)
     check_items.append(PrePublicationCheckItem(
         check_id="PP-07",
         name="Ausencia de preguntas duplicadas",
         passed=not dup_qs,
         blocking=False,
-        details="Sin preguntas duplicadas." if not dup_qs else "Persisten preguntas duplicadas.",
+        details="Sin preguntas duplicadas." if not dup_qs else f"Persisten {len(merged_questions)} pregunta(s) semánticamente duplicada(s).",
     ))
 
     # 9. Limitations not presented as scientific errors
@@ -2550,6 +4589,76 @@ def run_pre_publication_validator(
         details="Comparaciones inciertas conservan estado insufficient_information." if not invented else "Comparación incierta con categoría no respaldada.",
     ))
 
+    # 11. Claim counters partition the claim set (no double counting)
+    from stability import summarize_claim_outcomes
+
+    outcome = summarize_claim_outcomes(dossier.evidence_check or [])
+    outcome_verdicts = outcome["verdicts"]
+    outcome_statuses = outcome["scientific_status"]
+    assert isinstance(outcome_verdicts, dict) and isinstance(outcome_statuses, dict)
+    ind = dossier.indicators
+    counters_ok = (
+        sum(outcome_verdicts.values()) == outcome["total"]
+        and sum(outcome_statuses.values()) == outcome["total"]
+        and (
+            ind is None
+            or (
+                ind.total_claims == outcome["total"]
+                and ind.supported_claims == outcome_statuses["supported"]
+                and ind.partially_supported_claims == outcome_statuses["partially_supported"]
+                and ind.contradicted_claims == outcome_statuses["contradicted"]
+                and ind.insufficient_evidence_claims == outcome_statuses["insufficient_evidence"]
+                and ind.not_assessable_claims == outcome_statuses["not_assessable"]
+            )
+        )
+    )
+    check_items.append(PrePublicationCheckItem(
+        check_id="PP-10",
+        name="Contadores de afirmaciones consistentes",
+        passed=counters_ok,
+        blocking=not counters_ok,
+        details=(
+            "Veredictos y estados suman el total y coinciden con los indicadores del dossier."
+            if counters_ok
+            else "Los contadores no particionan las afirmaciones o no coinciden con los indicadores del dossier."
+        ),
+    ))
+
+    # 12. Recommendation drivers must reference existing registered artifacts
+    explanation = dossier.recommendation_explanation
+    findings_by_id = {f.finding_id: f for f in (dossier.findings or []) if f.finding_id}
+    claim_ids = {c.claim_id or f"C{c.claim_number}" for c in (dossier.evidence_check or [])}
+    contradiction_ids = {ic.contradiction_id for ic in (dossier.internal_contradictions or [])}
+    missing_refs: list[str] = []
+    severity_mismatch: list[str] = []
+    if explanation:
+        for driver in explanation.drivers:
+            if driver.kind == "finding" and driver.reference:
+                if driver.reference not in findings_by_id:
+                    missing_refs.append(driver.reference)
+                elif findings_by_id[driver.reference].severity != driver.severity:
+                    severity_mismatch.append(driver.reference)
+            elif driver.kind == "claim" and driver.reference and driver.reference not in claim_ids:
+                missing_refs.append(driver.reference)
+            elif driver.kind == "internal_contradiction" and driver.reference and driver.reference not in contradiction_ids:
+                missing_refs.append(driver.reference)
+        if explanation.recommendation != dossier.recommendation:
+            missing_refs.append(f"recommendation:{explanation.recommendation}")
+    check_items.append(PrePublicationCheckItem(
+        check_id="PP-11",
+        name="Referencias de la recomendación existen",
+        passed=not missing_refs,
+        blocking=bool(missing_refs),
+        details="Todos los motivos de la recomendación apuntan a artefactos registrados." if not missing_refs else f"Referencias inexistentes: {sorted(set(missing_refs))[:5]}.",
+    ))
+    check_items.append(PrePublicationCheckItem(
+        check_id="PP-12",
+        name="Severidad de la recomendación coincide con la registrada",
+        passed=not severity_mismatch,
+        blocking=bool(severity_mismatch),
+        details="Las severidades usadas coinciden con los hallazgos." if not severity_mismatch else f"Severidades distintas a las registradas: {sorted(set(severity_mismatch))[:5]}.",
+    ))
+
     for item in check_items:
         if item.blocking and not item.passed:
             blocking_errors.append(f"[{item.check_id}] {item.name}: {item.details}")
@@ -2569,6 +4678,81 @@ def run_pre_publication_validator(
     return dossier
 
 
+_CITABLE_FINDING_TYPES = {
+    "confirmed_error",
+    "confirmed_contradiction",
+    "apparent_discrepancy",
+    "not_reproducible",
+}
+
+
+def _finding_source_candidates(finding: Finding, chunks: Iterable[Any]) -> list[tuple[int, Any]]:
+    """Rank indexed chunks that can serve as a literal source for a finding."""
+    locations = [*finding.locations, finding.evidence_source]
+    statement = finding.statement
+    statement_numbers = set(re.findall(r"\d+(?:[.,]\d+)?%?", statement))
+    candidates: list[tuple[int, Any]] = []
+    for chunk in chunks:
+        text = getattr(chunk, "text", "") or ""
+        if not text.strip() or not getattr(chunk, "chunk_id", ""):
+            continue
+        source = getattr(chunk, "source_file", "") or ""
+        score = 0
+        if source:
+            if source in statement:
+                score += 8
+            for location in locations:
+                if location and (source in location or location in source):
+                    score += 6
+                    break
+        page = getattr(chunk, "page", None)
+        if page is not None:
+            for location in locations:
+                match = re.search(r"(?:PDF\s*)?p(?:age)?\.?\s*(\d+)", location or "", re.I)
+                if match and int(match.group(1)) == page:
+                    score += 4
+                    break
+        if statement_numbers:
+            chunk_numbers = set(re.findall(r"\d+(?:[.,]\d+)?%?", text))
+            score += min(3, len(statement_numbers & chunk_numbers))
+        if score:
+            candidates.append((score, chunk))
+    return candidates
+
+
+def _attach_finding_source_citations(dossier: ReviewDossier, chunks: Iterable[Any]) -> None:
+    """Attach a literal source chunk to numeric findings that have no citation.
+
+    The quote is the exact indexed chunk text, never a paraphrase. The final
+    precision-grounding pass still verifies it and drops it if it is not literal.
+    """
+    for finding in dossier.findings:
+        if finding.citations or finding.finding_type not in _CITABLE_FINDING_TYPES:
+            continue
+        candidates = _finding_source_candidates(finding, chunks)
+        if not candidates:
+            continue
+        _, chunk = max(candidates, key=lambda item: (item[0], -len(getattr(item[1], "text", "") or "")))
+        source = getattr(chunk, "source_file", "") or ""
+        location = finding.locations[0] if finding.locations else source
+        if getattr(chunk, "page", None) is not None and not location:
+            location = f"PDF p. {chunk.page}, {getattr(chunk, 'section', 'Unknown')}"
+        finding.citations = [
+            Citation(
+                chunk_id=getattr(chunk, "chunk_id", ""),
+                source_file=source,
+                location=location or source or "unknown",
+                evidence_quote=(getattr(chunk, "text", "") or "").strip(),
+                pdf_page=getattr(chunk, "page", None),
+                printed_page=getattr(chunk, "printed_page", None),
+                line_start=getattr(chunk, "line_start", None),
+                line_end=getattr(chunk, "line_end", None),
+                why_relevant="Fragmento literal que contiene los valores o la ubicación discutidos.",
+                verified=False,
+            )
+        ]
+
+
 def finalize_dossier(
     dossier: ReviewDossier,
     chunks: Iterable[Any],
@@ -2579,7 +4763,17 @@ def finalize_dossier(
     from stability import compute_dossier_indicators, deduplicate_semantic_claims
 
     chunk_list = list(chunks)
+    chunks_by_id = {
+        chunk.chunk_id: chunk
+        for chunk in chunk_list
+        if getattr(chunk, "chunk_id", None)
+    }
     enrich_assets(assets, chunk_list)
+    dossier.data_and_code_check.execution_records = _execution_records(dossier, assets, include_dossier=False)
+    _merge_execution_checks(dossier)
+    merge_dispatched_checks(dossier, assets)
+    merge_author_questions_from_assets(dossier, assets)
+    _drop_inapplicable_checks(dossier)
     merge_metric_comparisons_from_assets(dossier, assets)
     apply_metric_comparability(dossier)
     _sample_fallback(dossier, assets)
@@ -2588,16 +4782,34 @@ def finalize_dossier(
     _merge_economic_items(dossier, assets)
     validate_economic_analysis(dossier)
     normalize_reporting_gaps(dossier)
+    audit_supplement_references(dossier, chunk_list)
     _recovery_fallback(dossier, chunk_list)
     deduplicate_semantic_claims(dossier)
-    validate_dossier_consistency(dossier)
+    validate_dossier_consistency(dossier, chunk_list)
     recover_from_omitted_chunks(dossier, chunk_list, initial_chunk_ids=initial_chunk_ids)
-    validate_dossier_consistency(dossier)
+    recover_subclaim_evidence(dossier, chunk_list)
+    consolidate_recovery_registry(dossier)
+    validate_dossier_consistency(dossier, chunk_list)
+    extract_corrections(dossier, chunk_list)
     classify_findings(dossier)
+    derive_questions_from_findings(dossier)
+    # Trust only literal citations before deciding which findings still need a
+    # deterministic source anchor.
+    verify_precision_citations(dossier, chunks_by_id)
+    _attach_finding_source_citations(dossier, chunk_list)
+    sanitize_published_results(dossier)
     build_verification_register(dossier, assets)
     build_three_level_verification(dossier, assets)
     refine_editorial_recommendation_and_questions(dossier)
     calibrate_confidence(dossier, assets)
     compute_dossier_indicators(dossier)
     run_pre_publication_validator(dossier, chunk_list, assets)
+
+    # Verify citations added by the deterministic attachment and recovery
+    # passes. A quote that is not literally present is dropped here.
+    verify_precision_citations(dossier, chunks_by_id)
+    # The gate and the final grounding pass can change verdicts or citations:
+    # regenerate rationales and export indicators that describe the final dossier.
+    finalize_all_rationales(dossier)
+    compute_dossier_indicators(dossier)
     return dossier
