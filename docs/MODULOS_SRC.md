@@ -226,3 +226,8 @@ Regla de diseño: `decision.py` importa **solo** `models.py`, así que no crea c
 - Los tests no usan nombres de papers como lógica; los ejemplos son regresión.
 
 *Última actualización: commit `015cb80` + este documento.*
+
+> **FASE 2 del agente (posterior a este documento):** se añade el paquete
+> `src/tools/` con `contract.py`, `registry.py`, `executor.py` y `builtin.py`.
+> El diseño está en [`ARQUITECTURA_AGENTE.md`](ARQUITECTURA_AGENTE.md). Los 19
+> módulos raíz descritos arriba no cambian.
