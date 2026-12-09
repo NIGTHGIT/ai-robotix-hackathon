@@ -38,6 +38,91 @@ EVIDENCE_TERMS = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Budget guard and LLM response cache (no API call is made twice)
+# ---------------------------------------------------------------------------
+
+
+class RunBudgetExceeded(RuntimeError):
+    """Raised when the accumulated LLM cost of a run exceeds MAX_RUN_COST_USD."""
+
+
+_BUDGET_LOCK = threading.Lock()
+_RUN_BUDGET: dict[str, float | None] = {"limit": None, "spent": 0.0}
+_LLM_CACHE_LOCK = threading.Lock()
+
+
+def configure_run_budget(limit_usd: float | None) -> None:
+    """Set the per-run USD cap (None or <= 0 disables it) and reset the counter."""
+    with _BUDGET_LOCK:
+        _RUN_BUDGET["limit"] = limit_usd if (limit_usd is not None and limit_usd > 0) else None
+        _RUN_BUDGET["spent"] = 0.0
+
+
+def run_budget_spent() -> float:
+    with _BUDGET_LOCK:
+        return float(_RUN_BUDGET["spent"] or 0.0)
+
+
+def charge_run_budget(cost_usd: float, *, telemetry: dict[str, object] | None = None, input_tokens: int = 0, output_tokens: int = 0) -> None:
+    """Accumulate cost and abort (without retries) once the run cap is exceeded."""
+    with _BUDGET_LOCK:
+        limit = _RUN_BUDGET["limit"]
+        _RUN_BUDGET["spent"] = round(float(_RUN_BUDGET["spent"] or 0.0) + max(0.0, float(cost_usd)), 6)
+        spent = float(_RUN_BUDGET["spent"])
+    if limit is not None and spent > float(limit):
+        err = RunBudgetExceeded(
+            f"MAX_RUN_COST_USD={float(limit):.4f} exceeded (spent ${spent:.4f}); aborting without retries."
+        )
+        if telemetry is not None:
+            setattr(err, "paper_telemetry", {**telemetry, "input_tokens": input_tokens, "output_tokens": output_tokens})
+        raise err
+
+
+def _llm_cache_enabled() -> bool:
+    return os.environ.get("PAPERAUDIT_LLM_CACHE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _llm_cache_dir() -> Path:
+    return Path(os.environ.get("PAPERAUDIT_LLM_CACHE_DIR") or ".cache/llm")
+
+
+def _llm_cache_key(model_name: str, prompt: str, schema_cls: type[BaseModel], params: dict[str, object]) -> str:
+    import hashlib
+
+    payload = json.dumps(
+        {"model": model_name, "prompt": prompt, "schema": schema_cls.__name__, "params": params},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _llm_cache_read(key: str) -> dict[str, object] | None:
+    if not _llm_cache_enabled():
+        return None
+    path = _llm_cache_dir() / f"{key}.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _llm_cache_write(key: str, content: str, meta: dict[str, object]) -> None:
+    if not _llm_cache_enabled():
+        return
+    with _LLM_CACHE_LOCK:
+        directory = _llm_cache_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{key}.json").write_text(
+            json.dumps({"content": content, **meta}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+
+
 def _bm25_score(chunk: EvidenceChunk, avg_len: float) -> float:
     """Lightweight BM25-style evidence density score for chunk selection."""
     tokens = re.findall(r"[a-z0-9=%.<>]+", chunk.text.lower())
@@ -101,6 +186,8 @@ _RATE_LIMITER = _RateLimiter()
 def classify_api_error(exc: Exception) -> tuple[str, bool]:
     """Classify an API exception into (cause, is_transient)."""
     msg = str(exc).lower()
+    if isinstance(exc, RunBudgetExceeded) or "max_run_cost_usd" in msg:
+        return "budget_exceeded", False
     if isinstance(exc, ValidationError) or "validation error" in msg or "literal_error" in msg:
         return "schema_validation", True
     if any(k in msg for k in ("perday", "per_day", "requestsperday", "daily quota", "daily limit")):
@@ -434,6 +521,24 @@ def _openai_chat_json(
     base_delays = (2.0, 5.0, 10.0, 20.0, 35.0)
     last_exc: Exception | None = None
 
+    cache_params = {
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": 42,
+        "max_tokens": 16384,
+        "response_format": "json_object",
+    }
+    cache_key = _llm_cache_key(model_name, prompt, schema_cls, cache_params)
+    cached = _llm_cache_read(cache_key)
+    if cached and isinstance(cached.get("content"), str):
+        try:
+            parsed_cached = schema_cls.model_validate_json(str(cached["content"]))
+        except Exception:
+            parsed_cached = None
+        if parsed_cached is not None:
+            telemetry["llm_cache_hit"] = int(telemetry.get("llm_cache_hit", 0)) + 1
+            return parsed_cached, 0, 0
+
     for attempt in range(max_retries + 1):
         wait_rl = _RATE_LIMITER.acquire(est_tokens=est_tokens)
         if wait_rl > 0:
@@ -509,7 +614,7 @@ def _openai_chat_json(
         out_tok = int(usage.get("completion_tokens") or 0)
 
         try:
-            return schema_cls.model_validate_json(content), in_tok, out_tok
+            parsed = schema_cls.model_validate_json(content)
         except ValidationError as ve:
             telemetry["last_error_cause"] = "schema_validation"
             if attempt >= max_retries:
@@ -533,6 +638,15 @@ def _openai_chat_json(
             telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + sleep_s, 3)
             time.sleep(sleep_s)
             continue
+
+        _llm_cache_write(cache_key, str(content), {"model": model_name, "schema": schema_cls.__name__})
+        charge_run_budget(
+            estimate_cost_usd(model_name, in_tok, out_tok),
+            telemetry=telemetry,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+        )
+        return parsed, in_tok, out_tok
 
     raise last_exc  # pragma: no cover
 
@@ -560,6 +674,10 @@ Deterministic asset & quantitative inspection (actually executed on local files)
 - R/Code checks: {assets['r_and_code_checks']}
 - Unreadable/Binary: {assets['unreadable_or_binary']}
 - Deterministic quantitative checks (PASS/FAIL/PROBLEM/CHECK/UNASSESSED): {assets.get('generic_checks', [])}
+- Structured execution records (execution_id | operation | source file | output): {[
+    f"{rec.get('execution_id')} | {rec.get('operation')} | {rec.get('source_file')} | {rec.get('output')}"
+    for rec in assets.get('executions', [])
+  ]}
 - Deterministic metric-comparison hints (already include dimensions): {assets.get('metric_comparison_hints', [])}
 - Automatically detected sample-size candidates: {assets.get('sample_size_candidates', [])}
 - Automatically detected economic/cost statements: {assets.get('economic_hints', [])}
@@ -576,7 +694,7 @@ Requirements:
 2. `main_claims`: numbered core claims.
 3. `evidence_check`: for each claim, set `claim_id` (e.g. "C1"), `claim_number`, `claim_text`, `verdict` ("Verified", "Contradicted", "Cannot be assessed"), `rationale`, and `subclaims` (if a claim contains multiple propositions, decompose into atomic `subclaims` like "1a", "1b", each with its own verdict, rationale, and verbatim citations). If a claim cannot be grounded or is only partially supported, set `verdict` to `Cannot be assessed` and explain what is verified vs missing in `subclaims`/`rationale`; a later recovery pass will search the whole folder again.
 4. Traceability: do NOT reuse one generic front-matter citation across multiple claims when specific Results, Table, Figure, or Excel chunks exist. Every `Citation` MUST use an exact `chunk_id` from `[...]` below. Use one short, continuous verbatim substring (preferably 20–300 characters) from that exact chunk as `evidence_quote`; never join separate passages with ellipses or paraphrase. Fill `paragraph`, `figure_table`, `sheet_or_cells` (for Excel/CSV), and `why_relevant`.
-5. `data_and_code_check`: populate `verified`, `failed`, `could_not_run`, plus `quantitative_checks` ONLY from the deterministic checks above (never invent numbers), `reproducible_with_available_data`, and `missing_for_full_reproduction`. For every quantitative check, set `category` to `structural`, `quantitative`, `methodological`, or `computational`, and fill the metric dimensions (`metric_definition`, `unit`, `denominator`, `population`, `inclusion_criteria`, `calculation_method`, `aggregation_level`, `confidence_interval`, `comparability`, `comparability_reason`) whenever the check compares two values. Distinguish Excel structural checks from full end-to-end scientific reproduction.
+5. `data_and_code_check`: populate `verified`, `failed`, `could_not_run`, plus `quantitative_checks` ONLY from the deterministic checks above (never invent numbers), `reproducible_with_available_data`, and `missing_for_full_reproduction`. For every quantitative check, set `category` to `structural`, `quantitative`, `methodological`, or `computational`, and fill the metric dimensions (`metric_definition`, `unit`, `denominator`, `population`, `inclusion_criteria`, `calculation_method`, `aggregation_level`, `confidence_interval`, `comparability`, `comparability_reason`) whenever the check compares two values. Distinguish Excel structural checks from full end-to-end scientific reproduction. For every quantitative check that comes from an execution record, set `execution_id` to the exact ID from the structured list; never set it for a value copied from a published table or taken from a method description. Never invent `execution_records`: the deterministic engine writes them and the pipeline discards any record not produced by it.
 6. `metric_comparisons`: add one entry for every published-vs-recomputed or published-vs-published metric comparison. Each entry has `published` and `recomputed` MetricSpec objects, `comparability`, `comparability_reason`, `differences`, `status`, `explanation`, and citations when available. If the metrics are not equivalent, `status` MUST be `not_comparable`; if equivalence is not established, `status` MUST be `inconclusive`. Only `equivalent` metrics may receive `status: discrepancy`.
 7. `sample_size_investigations`: add one entry per reported population/sample size with `population`, `sample_size`, `location`, `analysis_use`, `exclusions`, `subcohort`, `assessment`, `explanation`, and citations. If the evidence is insufficient, use `insufficient_info`; never guess.
 8. `economic_analysis`: classify each cost/economic statement with `claimed_type`, `evidence_quote`, `components_present`, `assessment`, `explanation`, and citations. A price estimate is `intervention_cost`, not `cost_effectiveness`.
@@ -613,6 +731,9 @@ def review_paper_openai_with_usage(
         "rate_limit_429_count": 0,
         "last_error_cause": None,
         "omitted_chunks": ctx_meta["omitted_chunks"],
+        "selected_chunks": ctx_meta["selected_chunks"],
+        "selected_chunk_ids": ctx_meta["selected_chunk_ids"],
+        "context_chars": len(context_text),
     }
 
     prompt = _build_review_prompt(paper_id, context_text, assets, repair_invalid_citations=repair_invalid_citations)
@@ -659,8 +780,11 @@ Deterministic checks: {assets.get('generic_checks', [])}
         "retries": int(telemetry["retries"]),
         "retry_wait_seconds": float(telemetry["retry_wait_seconds"]),
         "rate_limit_429_count": int(telemetry["rate_limit_429_count"]),
+        "llm_cache_hits": int(telemetry.get("llm_cache_hit", 0)),
         "omitted_chunks": int(telemetry["omitted_chunks"]),
         "omitted_files_sample": ctx_meta["omitted_files_sample"],
+        "selected_chunks": int(telemetry.get("selected_chunks", 0) or 0),
+        "selected_chunk_ids": list(telemetry.get("selected_chunk_ids", []) or []),
     }
 
 
@@ -714,6 +838,9 @@ def review_paper_gemini_with_usage(
         "rate_limit_429_count": 0,
         "last_error_cause": None,
         "omitted_chunks": ctx_meta["omitted_chunks"],
+        "selected_chunks": ctx_meta["selected_chunks"],
+        "selected_chunk_ids": ctx_meta["selected_chunk_ids"],
+        "context_chars": len(context_text),
     }
 
     prompt = _build_review_prompt(paper_id, context_text, assets, repair_invalid_citations=repair_invalid_citations)
@@ -781,6 +908,7 @@ Deterministic checks: {assets.get('generic_checks', [])}
 
     # Approximate Gemini Flash-Lite pricing ($0.075 / 1M input, $0.30 / 1M output)
     cost_usd = estimate_cost_usd(model_used, in_tok, out_tok)
+    charge_run_budget(cost_usd, telemetry=telemetry, input_tokens=in_tok, output_tokens=out_tok)
     return dossier, {
         "input_tokens": in_tok,
         "output_tokens": out_tok,
@@ -792,6 +920,8 @@ Deterministic checks: {assets.get('generic_checks', [])}
         "rate_limit_429_count": int(telemetry["rate_limit_429_count"]),
         "omitted_chunks": int(telemetry["omitted_chunks"]),
         "omitted_files_sample": ctx_meta["omitted_files_sample"],
+        "selected_chunks": int(telemetry.get("selected_chunks", 0) or 0),
+        "selected_chunk_ids": list(telemetry.get("selected_chunk_ids", []) or []),
     }
 
 
@@ -980,8 +1110,30 @@ def build_collection_summary(
             if mt in full_doc_text:
                 method_mentions.setdefault(mt, []).append(dossier.paper_id)
 
-        for gap in dossier.reporting_gaps.missing_information[:3]:
-            further.append(f"{dossier.paper_id}: {gap} (report: outputs/{dossier.paper_id}/report.md)")
+        no_code_papers = 0
+        for gap in dossier.reporting_gaps.missing_information[:6]:
+            low = gap.lower()
+            if gap.startswith("Initial prompt context selected"):
+                continue  # run metadata, not missing paper information
+            if "no analysis code" in low:
+                no_code_papers += 1
+                continue
+            citation_location = next(
+                (
+                    citation.location
+                    for check in dossier.evidence_check
+                    for citation in (check.citations or [])
+                    if citation.location
+                ),
+                f"outputs/{dossier.paper_id}/report.md",
+            )
+            further.append(f"{dossier.paper_id} [{citation_location}]: {gap}")
+        if no_code_papers:
+            further.insert(
+                0,
+                f"No analysis code was supplied for {no_code_papers} of {len(dossiers)} papers; "
+                "full computational reproduction cannot be assessed.",
+            )
 
     conflicts = []
     for i, (paper_a, claim_a, terms_a, values_a) in enumerate(claims):
@@ -1008,13 +1160,77 @@ def build_collection_summary(
         if len(uniq) > 1:
             shared.append(f"Shared methodology `{mt}` used in: {', '.join(uniq)}.")
 
+    verification_overview: dict[str, int] = {}
+    finding_overview: dict[str, int] = {}
+    comparability_notes: list[str] = []
+    economic_analysis_notes: list[str] = []
+    seen_comparability: set[tuple[str, str, str, str]] = set()
+    seen_sample_notes: set[tuple[str, str, str]] = set()
+    for dossier in dossiers:
+        register = dossier.verification_register
+        if register:
+            summary = register.summary
+            for key, value in (
+                ("total", summary.total),
+                ("executed", summary.executed),
+                ("satisfactory", summary.satisfactory),
+                ("discrepancies", summary.discrepancies),
+                ("inconclusive", summary.inconclusive),
+                ("not_performed", summary.not_performed),
+                ("execution_errors", summary.execution_errors),
+                ("informational", summary.informational),
+            ):
+                verification_overview[key] = verification_overview.get(key, 0) + int(value)
+        for finding in dossier.findings:
+            finding_overview[finding.finding_type] = finding_overview.get(finding.finding_type, 0) + 1
+        for comparison in dossier.metric_comparisons:
+            if comparison.comparability == "equivalent" and comparison.status == "consistent":
+                continue
+            reason = " ".join((comparison.explanation or "").lower().split())
+            reason_key = (dossier.paper_id, comparison.status, comparison.comparability, reason)
+            if reason_key in seen_comparability:
+                continue
+            seen_comparability.add(reason_key)
+            note = (
+                f"{dossier.paper_id} {comparison.comparison_id or 'metric'}: "
+                f"{comparison.status} ({comparison.comparability})"
+            )
+            if comparison.explanation:
+                note += f" — {comparison.explanation}"
+            comparability_notes.append(note)
+        for investigation in dossier.sample_size_investigations:
+            reason = " ".join((investigation.explanation or "").lower().split())
+            reason_key = (dossier.paper_id, investigation.assessment, reason)
+            if reason_key in seen_sample_notes:
+                continue
+            seen_sample_notes.add(reason_key)
+            note = f"{dossier.paper_id} sample size: {investigation.assessment}"
+            if investigation.explanation:
+                note += f" — {investigation.explanation}"
+            comparability_notes.append(note)
+        for item in dossier.economic_analysis:
+            note = f"{dossier.paper_id} {item.analysis_id or 'economic'}: {item.claimed_type} → {item.assessment}"
+            if item.explanation:
+                note += f" — {item.explanation}"
+            economic_analysis_notes.append(note)
+
     return CollectionSummary(
         collection_name=collection_name,
         papers_reviewed=[d.paper_id for d in dossiers],
         conflicting_findings=conflicts,
         shared_data_studies=shared,
         further_evidence_needed=further,
-        overall_notes=f"Reviewed {len(dossiers)} papers; cross-paper synthesis tracks numeric contradictions, shared cohorts/datasets, shared methodologies, and missing evidence.",
+        overall_notes=(
+            f"Reviewed {len(dossiers)} papers; cross-paper synthesis tracks numeric contradictions, "
+            f"shared cohorts/datasets, shared methodologies, and missing evidence. "
+            f"Verification ledger: {verification_overview.get('total', 0)} checks, "
+            f"{verification_overview.get('discrepancies', 0)} discrepancies, "
+            f"{verification_overview.get('inconclusive', 0)} inconclusive."
+        ),
+        comparability_notes=comparability_notes,
+        verification_overview=verification_overview,
+        finding_overview=finding_overview,
+        economic_analysis_notes=economic_analysis_notes,
     )
 
 
@@ -1127,5 +1343,85 @@ def render_dossier_markdown(dossier: ReviewDossier) -> str:
         lines.append(f"- **Weaknesses:** {dossier.weaknesses}")
     if dossier.audit_limitations:
         lines.append(f"- **Audit limitations:** {dossier.audit_limitations}")
+
+    register = dossier.verification_register
+    has_precision = bool(
+        (register and register.records)
+        or dossier.metric_comparisons
+        or dossier.sample_size_investigations
+        or dossier.economic_analysis
+        or dossier.findings
+        or dossier.evidence_recovery
+    )
+    if has_precision:
+        lines.extend(["", "## Anexo: auditoría de precisión"])
+        if register and register.summary.total:
+            summary = register.summary
+            lines.append(
+                f"- **Verificaciones:** {summary.executed}/{summary.total} ejecutadas; "
+                f"{summary.satisfactory} satisfactorias; {summary.discrepancies} discrepancias; "
+                f"{summary.inconclusive} no concluyentes; {summary.not_performed} no realizadas; "
+                f"{summary.execution_errors} errores de ejecución."
+            )
+            category_parts = []
+            for category, counts in sorted((summary.by_category or {}).items()):
+                if counts:
+                    category_parts.append(
+                        f"{category}: " + ", ".join(f"{status}={count}" for status, count in sorted(counts.items()))
+                    )
+            if category_parts:
+                lines.append("- **Por categoría:** " + "; ".join(category_parts))
+            lines.extend(["", "### Registro de verificaciones"])
+            for record in register.records:
+                suffix = f" — *{record.method}*" if record.method else ""
+                source = f" (source: {record.source})" if record.source else ""
+                lines.append(
+                    f"- `{record.check_id}` **[{record.category} | {record.status}]** "
+                    f"{record.description}{suffix}{source}"
+                )
+        if dossier.findings:
+            lines.extend(["", "### Hallazgos clasificados"])
+            for finding in dossier.findings:
+                detail = f" — {finding.explanation}" if finding.explanation else ""
+                lines.append(
+                    f"- **[{finding.finding_type} | {finding.severity} | {finding.confidence}]** "
+                    f"{finding.statement}{detail}"
+                )
+        if dossier.metric_comparisons:
+            lines.extend(["", "### Comparaciones de métricas"])
+            for comparison in dossier.metric_comparisons:
+                detail = f" — {comparison.explanation}" if comparison.explanation else ""
+                lines.append(
+                    f"- **{comparison.comparison_id or 'metric'}** "
+                    f"[{comparison.comparability} | {comparison.status}] "
+                    f"published `{comparison.published.value or '—'}` vs "
+                    f"recomputed `{comparison.recomputed.value or '—'}`{detail}"
+                )
+        if dossier.sample_size_investigations:
+            lines.extend(["", "### Tamaños de muestra"])
+            for investigation in dossier.sample_size_investigations:
+                detail = f" — {investigation.explanation}" if investigation.explanation else ""
+                lines.append(
+                    f"- **{investigation.investigation_id or 'sample'}** "
+                    f"[{investigation.assessment}] population: {investigation.population or '—'}; "
+                    f"n: {investigation.sample_size or '—'}; "
+                    f"use: {investigation.analysis_use or '—'}{detail}"
+                )
+        if dossier.economic_analysis:
+            lines.extend(["", "### Análisis económico"])
+            for item in dossier.economic_analysis:
+                detail = f" — {item.explanation}" if item.explanation else ""
+                lines.append(
+                    f"- **{item.analysis_id or 'economic'}** "
+                    f"[{item.claimed_type} | {item.assessment}]{detail}"
+                )
+        if dossier.evidence_recovery:
+            lines.extend(["", "### Recuperación de evidencia"])
+            for recovery in dossier.evidence_recovery:
+                detail = f" — {recovery.explanation}" if recovery.explanation else ""
+                lines.append(
+                    f"- **{recovery.claim_id or 'claim'}** [{recovery.outcome}] "
+                    f"{recovery.verdict_before} → {recovery.verdict_after}{detail}"
+                )
     return "\n".join(lines)
 

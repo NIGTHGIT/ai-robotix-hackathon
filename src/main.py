@@ -15,31 +15,38 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from data_checker import inspect_paper_assets
+from decision import QUANTITATIVE_OUTCOMES, classify_metric_comparison
 from indexer import discover_paper_dirs, index_paper_folder, is_prohibited_assessment_file
-from models import ClaimCheck, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier, RunManifest
+from models import ClaimCheck, CollectionSummary, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier, RunManifest
 from precision import finalize_dossier
 from reviewer import (
     build_collection_summary,
     classify_api_error,
+    configure_run_budget,
     estimate_cost_usd,
     render_dossier_markdown,
     resolve_provider,
     review_paper_dry_run,
     review_paper_llm_with_usage,
+    run_budget_spent,
 )
 from stability import (
     LLM_DETERMINISTIC_CONFIG,
     PROMPT_VERSION,
     build_canonical_claim_registry,
+    claim_metrics_payload,
     classify_run_kind,
     compute_chunks_hash,
     compute_documents_hash,
+    compute_grounding_stats,
+    summarize_claim_outcomes,
 )
 from verifier import verify_dossier_grounding
+from version import ENGINE_VERSION
 
 
-def _load_dotenv() -> None:
-    """Load key=value pairs from .env if present without overwriting existing env vars."""
+def _load_dotenv(override: bool = False) -> None:
+    """Load key=value pairs from .env if present (optionally overriding existing env vars)."""
     project_root = Path(__file__).resolve().parent.parent
     for candidate in (Path.cwd() / ".env", project_root / ".env", project_root.parent / ".env"):
         if not candidate.is_file():
@@ -52,7 +59,10 @@ def _load_dotenv() -> None:
             key = key.strip()
             val = val.strip().strip('"').strip("'")
             if key and val:
-                os.environ.setdefault(key, val)
+                if override:
+                    os.environ[key] = val
+                else:
+                    os.environ.setdefault(key, val)
 
 
 def _hash_paper_dir(paper_dir: Path, model_name: str, use_dry_run: bool) -> str:
@@ -141,6 +151,7 @@ def _process_single_paper(
         "repaired_on_retry": False,
         "omitted_chunks": 0,
         "llm_calls": 0,
+        "llm_cache_hits": 0,
         "stage_timings": {"extract_and_assets_s": 0.0, "review_s": 0.0, "verify_s": 0.0},
     }
     assets: dict[str, list[str]] = {
@@ -179,17 +190,16 @@ def _process_single_paper(
             usage["retry_wait_seconds"] = float(g_usage.get("retry_wait_seconds", 0.0))
             usage["rate_limit_429_count"] = int(g_usage.get("rate_limit_429_count", 0))
             usage["llm_calls"] = int(g_usage.get("llm_calls", 1) or 1)
+            usage["llm_cache_hits"] = int(g_usage.get("llm_cache_hits", 0) or 0)
             omitted_n = int(g_usage.get("omitted_chunks", 0))
             usage["omitted_chunks"] = omitted_n
             usage["selected_chunk_ids"] = set(g_usage.get("selected_chunk_ids") or [])
             if omitted_n > 0:
                 sample = ", ".join(g_usage.get("omitted_files_sample") or [])
-                note = (
+                usage["context_note"] = (
                     f"Initial prompt context selected {len(usage['selected_chunk_ids'])} chunks and omitted "
                     f"{omitted_n} chunks ({sample}); all {len(chunks)} chunks remained available for staged recovery."
                 )
-                if note not in dossier.reporting_gaps.missing_information:
-                    dossier.reporting_gaps.missing_information.append(note)
         usage["stage_timings"]["review_s"] = round(time.perf_counter() - t_rev0, 3)  # type: ignore[index]
     except Exception as exc:
         chunks_by_id = {c.chunk_id: c for c in chunks}
@@ -259,6 +269,12 @@ def _process_single_paper(
 
     init_ids = usage.get("selected_chunk_ids") if isinstance(usage.get("selected_chunk_ids"), set) else None
     dossier = finalize_dossier(dossier, chunks, assets, initial_chunk_ids=init_ids)
+    if usage.get("context_note") and dossier.context_coverage is not None:
+        dossier.context_coverage.initial_selection_note = str(usage["context_note"])
+    # Recompute grounding from the finalized dossier: post-processing can merge
+    # claims and recover citations, so the pre-finalize counters would disagree
+    # with what the user actually sees in the dossier and inspector.
+    stats = compute_grounding_stats(dossier)
     canonical_records = build_canonical_claim_registry(paper_id, dossier)
     dossier.summary = _clamp_summary_150_words(dossier.summary)
 
@@ -316,6 +332,8 @@ def run_pipeline(
 
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
+    max_run_cost = float(os.environ.get("MAX_RUN_COST_USD", "0.10") or 0.10)
+    configure_run_budget(None if dry_run else max_run_cost)
     paper_dirs = discover_paper_dirs(collection_dir)
 
     default_conc = "5" if provider == "openai" else "3"
@@ -334,8 +352,10 @@ def run_pipeline(
         ]
         results = [future.result() for future in futures]
 
+    budget_exceeded = any(str((result[3] or {}).get("error_cause")) == "budget_exceeded" for result in results)
+
     # Retry transient contingency papers once sequentially at the end (effective concurrency = 1)
-    if not use_dry_run:
+    if not use_dry_run and not budget_exceeded:
         for idx, (dossier, stats, p_sec, usage) in enumerate(results):
             if usage.get("is_contingency") and usage.get("is_transient_error"):
                 time.sleep(5.0)
@@ -372,6 +392,14 @@ def run_pipeline(
         "partially_supported": 0,
         "contradicted": 0,
         "cannot_be_assessed": 0,
+        "verdicts": {"verified": 0, "contradicted": 0, "cannot_be_assessed": 0},
+        "scientific_status": {
+            "supported": 0,
+            "partially_supported": 0,
+            "contradicted": 0,
+            "insufficient_evidence": 0,
+            "not_assessable": 0,
+        },
     }
     collection_evidence_metrics = {
         "total_candidates": 0,
@@ -391,6 +419,31 @@ def run_pipeline(
             "computational_reproduction",
         )
     }
+    provenance_metrics: dict[str, object] = {
+        "executions_total": 0,
+        "executions_linked": 0,
+        "quantitative_checks": 0,
+        "checks_with_execution": 0,
+        "operations": {},
+    }
+    control_metrics: dict[str, int] = {
+        "applicable": 0,
+        "passed": 0,
+        "failed": 0,
+        "inconclusive": 0,
+        "not_applicable": 0,
+        "cannot_evaluate": 0,
+        "not_evaluated": 0,
+    }
+    evidence_match_metrics: dict[str, object] = {
+        "literal": 0,
+        "terms": 0,
+        "bm25": 0,
+        "semantic": 0,
+        "none": 0,
+        "rejected": 0,
+        "rejection_reasons": {},
+    }
     citation_stage_metrics = {
         name: {"numerator": 0, "denominator": 0}
         for name in ("text_exists", "location_correct", "source_correct", "claim_relevant", "claim_supported")
@@ -405,7 +458,9 @@ def run_pipeline(
         "pre_publication_blocking_errors": 0,
         "pre_publication_passed": {"numerator": 0, "denominator": 0},
     }
-    discrepancy_metrics = {"explained": 0, "unresolved": 0}
+    discrepancy_metrics = {"explained": 0, "unresolved": 0, "inconclusive": 0}
+    sample_metrics = {"clarified": 0, "possible_discrepancy": 0, "confirmed_inconsistency": 0}
+    quantitative_outcomes = {name: 0 for name in QUANTITATIVE_OUTCOMES}
     recalculation_metrics = {"recalculated": 0, "quantitative_checks": 0}
     per_paper_seconds: dict[str, float] = {}
     per_paper: dict[str, dict[str, object]] = {}
@@ -424,15 +479,14 @@ def run_pipeline(
         dossiers.append(dossier)
         grounding_stats[dossier.paper_id] = stats
         claims = dossier.evidence_check or []
-        claim_counts = {
-            "total": len(claims),
-            "verified": sum(1 for c in claims if c.verdict == "Verified"),
-            "partially_supported": sum(1 for c in claims if c.scientific_status == "PARTIALLY_SUPPORTED"),
-            "contradicted": sum(1 for c in claims if c.verdict == "Contradicted"),
-            "cannot_be_assessed": sum(1 for c in claims if c.verdict == "Cannot be assessed"),
-        }
+        claim_counts = claim_metrics_payload(summarize_claim_outcomes(claims))
         for key, value in claim_counts.items():
-            collection_claim_metrics[key] += value
+            if key in ("verdicts", "scientific_status"):
+                source = collection_claim_metrics.setdefault(key, {})
+                for sub_key, sub_value in value.items():
+                    source[sub_key] = int(source.get(sub_key, 0)) + int(sub_value)
+            else:
+                collection_claim_metrics[key] = int(collection_claim_metrics.get(key, 0)) + int(value)
         for qcheck in dossier.data_and_code_check.quantitative_checks:
             if qcheck.category != "quantitative":
                 continue
@@ -472,17 +526,21 @@ def run_pipeline(
                 claim.verdict == "Verified" and claim.scientific_status == "SUPPORTED"
                 and any(c.claim_supported for c in claim.candidate_evidences)
             )
-        for investigation in dossier.sample_size_investigations:
-            classification = str(getattr(investigation, "assessment", ""))
-            if classification in {"consistent", "different_populations"}:
-                discrepancy_metrics["explained"] += 1
-            elif classification:
-                discrepancy_metrics["unresolved"] += 1
+        for record in dossier.sample_discrepancies:
+            sample_metrics[record.classification] = sample_metrics.get(record.classification, 0) + 1
         for comparison in dossier.metric_comparisons:
-            if getattr(comparison, "status", "") == "consistent":
+            outcome, _reason = classify_metric_comparison(comparison)
+            if outcome == "consistent":
                 discrepancy_metrics["explained"] += 1
-            elif getattr(comparison, "status", "") in {"discrepancy", "inconclusive", "not_comparable"}:
+            elif outcome == "confirmed_discrepancy":
                 discrepancy_metrics["unresolved"] += 1
+            elif outcome in {"not_comparable", "insufficient_information"}:
+                discrepancy_metrics["inconclusive"] += 1
+        paper_quantitative_outcomes = {name: 0 for name in QUANTITATIVE_OUTCOMES}
+        for record in (dossier.verification_register.records if dossier.verification_register else []):
+            if record.outcome in quantitative_outcomes:
+                quantitative_outcomes[record.outcome] += 1
+                paper_quantitative_outcomes[record.outcome] += 1
         for key, value in evidence_states.items():
             collection_evidence_metrics[key] += value
 
@@ -496,6 +554,36 @@ def run_pipeline(
             slot["performed"] = int(slot["performed"]) + int(performed)
             slot["not_performed"] = int(slot["not_performed"]) + int(not performed)
             level_states[level.level] = {"performed": performed, "status": level.status}
+
+        execution_ids = {rec.execution_id for rec in dossier.data_and_code_check.execution_records}
+        provenance_metrics["executions_total"] = int(provenance_metrics["executions_total"]) + len(execution_ids)
+        operations = provenance_metrics["operations"]
+        assert isinstance(operations, dict)
+        for record in dossier.data_and_code_check.execution_records:
+            operations[record.operation] = int(operations.get(record.operation, 0)) + 1
+        linked_ids: set[str] = set()
+        for qc in dossier.data_and_code_check.quantitative_checks:
+            provenance_metrics["quantitative_checks"] = int(provenance_metrics["quantitative_checks"]) + 1
+            if qc.execution_id and qc.execution_id in execution_ids:
+                linked_ids.add(qc.execution_id)
+                provenance_metrics["checks_with_execution"] = int(provenance_metrics["checks_with_execution"]) + 1
+        provenance_metrics["executions_linked"] = int(provenance_metrics["executions_linked"]) + len(linked_ids)
+
+        for level in dossier.verification_levels:
+            for control in level.controls:
+                control_metrics[control.applicability] = control_metrics.get(control.applicability, 0) + 1
+                control_metrics[control.status] = control_metrics.get(control.status, 0) + 1
+
+        for check in dossier.evidence_check:
+            for candidate in check.candidate_evidences:
+                match_type = candidate.match_type or "none"
+                evidence_match_metrics[match_type] = int(evidence_match_metrics.get(match_type, 0)) + 1
+                if candidate.state == "REJECTED":
+                    evidence_match_metrics["rejected"] = int(evidence_match_metrics["rejected"]) + 1
+                    reasons = evidence_match_metrics["rejection_reasons"]
+                    assert isinstance(reasons, dict)
+                    reason = (candidate.rejection_reason or "sin motivo").split(".")[0][:90]
+                    reasons[reason] = int(reasons.get(reason, 0)) + 1
 
         ics = dossier.internal_contradictions or []
         consistency_metrics["contradictions_detected"] = int(consistency_metrics["contradictions_detected"]) + len(ics)
@@ -547,6 +635,7 @@ def run_pipeline(
             "cost_usd": p_cost,
             "model": usage.get("model_used", model_name),
             "fallback_used": p_fb,
+            "llm_cache_hits": int(usage.get("llm_cache_hits", 0)),
             "status": "contingency" if usage.get("is_contingency") else "ok",
             "error_cause": usage.get("error_cause"),
             "repaired_on_retry": bool(usage.get("repaired_on_retry", False)),
@@ -557,13 +646,31 @@ def run_pipeline(
             "claim_metrics": claim_counts,
             "evidence_validation": evidence_states,
             "verification_levels": level_states,
+            "reference_metrics": {
+                "total": dossier.indicators.total_references if dossier.indicators else 0,
+                "located": dossier.indicators.located_references if dossier.indicators else 0,
+                "literal": dossier.indicators.literal_references if dossier.indicators else 0,
+                "grounded": dossier.indicators.grounded_references if dossier.indicators else 0,
+                "direct_support": dossier.indicators.directly_supporting_references if dossier.indicators else 0,
+            },
+            "quantitative_outcomes": paper_quantitative_outcomes,
         }
         total_in_tokens += p_in
         total_out_tokens += p_out
         total_cost += p_cost
         cache_hits += int(usage.get("cached", 0))
 
-    summary = build_collection_summary(collection_dir.name, dossiers)
+    try:
+        summary = build_collection_summary(collection_dir.name, dossiers)
+    except Exception as exc:
+        # A synthesis failure must never abort the run or discard the dossiers.
+        summary = CollectionSummary(
+            collection_name=collection_dir.name,
+            papers_reviewed=[dossier.paper_id for dossier in dossiers],
+            further_evidence_needed=[
+                f"Collection synthesis failed ({type(exc).__name__}: {exc}); individual dossiers are still available."
+            ],
+        )
     (out_dir / "collection_summary.json").write_text(summary.model_dump_json(indent=2), encoding="utf-8")
 
     collection_md = ["# Collection Summary", "", f"Papers reviewed: {len(dossiers)}", "", "## Conflicting findings"]
@@ -575,6 +682,46 @@ def run_pipeline(
     if not summary.shared_data_studies:
         collection_md.append("- No explicit shared cohort or accession identifier was found in the verified claim citations.")
     collection_md.extend(["", "## Further evidence needed", *(f"- {x}" for x in summary.further_evidence_needed)])
+
+    collection_md.extend(["", "## Verification overview"])
+    verification_keys = (
+        ("total", "Total checks"),
+        ("executed", "Executed"),
+        ("satisfactory", "Satisfactory"),
+        ("discrepancies", "Discrepancies"),
+        ("inconclusive", "Inconclusive"),
+        ("not_performed", "Not performed"),
+        ("execution_errors", "Execution errors"),
+    )
+    if summary.verification_overview:
+        collection_md.extend(
+            f"- {label}: {summary.verification_overview.get(key, 0)}"
+            for key, label in verification_keys
+        )
+    else:
+        collection_md.append("- No verification ledger was available.")
+
+    collection_md.extend(["", "## Findings overview"])
+    if summary.finding_overview:
+        collection_md.extend(
+            f"- {finding_type}: {count}"
+            for finding_type, count in sorted(summary.finding_overview.items())
+        )
+    else:
+        collection_md.append("- No classified findings were recorded.")
+
+    collection_md.extend(["", "## Comparability notes"])
+    if summary.comparability_notes:
+        collection_md.extend(f"- {note}" for note in summary.comparability_notes)
+    else:
+        collection_md.append("- No cross-paper metric or sample-size comparability issue was recorded.")
+
+    collection_md.extend(["", "## Economic analysis"])
+    if summary.economic_analysis_notes:
+        collection_md.extend(f"- {note}" for note in summary.economic_analysis_notes)
+    else:
+        collection_md.append("- No cost, cost-benefit, cost-effectiveness, or cost-utility claim was recorded.")
+
     (out_dir / "collection_summary.md").write_text("\n".join(collection_md) + "\n", encoding="utf-8")
 
     docs_hash = compute_documents_hash(paper_dirs)
@@ -621,6 +768,7 @@ def run_pipeline(
     }
 
     elapsed = round(time.perf_counter() - t0, 2)
+    spent_usd = round(run_budget_spent(), 6)
     prov_label = "OpenAI" if provider == "openai" else "Google Gemini"
     run_meta = {
         "mode": "dry-run" if use_dry_run else f"{provider}:{model_name}",
@@ -637,6 +785,10 @@ def run_pipeline(
         "papers_completed": completed_papers,
         "papers_failed": len(dossiers) - completed_papers,
         "cache_hits": cache_hits,
+        "llm_cache_hits": sum(int(row.get("llm_cache_hits", 0)) for row in per_paper.values()),
+        "max_run_cost_usd": max_run_cost,
+        "run_cost_spent_usd": spent_usd,
+        "budget_exceeded": budget_exceeded,
         "total_llm_calls": total_llm_calls,
         "peak_memory_mb": peak_mb,
         "stage_timings": stage_totals,
@@ -664,15 +816,83 @@ def run_pipeline(
                 "numerator": int(verification_level_metrics["computational_reproduction"]["performed"]),
                 "denominator": int(verification_level_metrics["computational_reproduction"]["papers_with_level"]),
             },
-            "discrepancies_explained": {"numerator": discrepancy_metrics["explained"], "denominator": discrepancy_metrics["explained"] + discrepancy_metrics["unresolved"]},
-            "unresolved_problems": {"numerator": discrepancy_metrics["unresolved"], "denominator": discrepancy_metrics["explained"] + discrepancy_metrics["unresolved"]},
+            "discrepancies_explained": {"numerator": discrepancy_metrics["explained"], "denominator": discrepancy_metrics["explained"] + discrepancy_metrics["unresolved"] + discrepancy_metrics["inconclusive"]},
+            "unresolved_problems": {"numerator": discrepancy_metrics["unresolved"], "denominator": discrepancy_metrics["explained"] + discrepancy_metrics["unresolved"] + discrepancy_metrics["inconclusive"]},
+            "inconclusive_comparisons": {"numerator": discrepancy_metrics["inconclusive"], "denominator": discrepancy_metrics["explained"] + discrepancy_metrics["unresolved"] + discrepancy_metrics["inconclusive"]},
         },
         "verification_level_metrics": verification_level_metrics,
+        "quantitative_outcomes": quantitative_outcomes,
+        "sample_size_validation": sample_metrics,
+        "provenance_metrics": provenance_metrics,
+        "control_applicability_metrics": control_metrics,
+        "evidence_match_metrics": evidence_match_metrics,
         "consistency_validation": consistency_metrics,
     }
     meta_json = json.dumps(run_meta, indent=2)
     (out_dir / "run_metrics.json").write_text(meta_json, encoding="utf-8")
     (out_dir / "run_stats.json").write_text(meta_json, encoding="utf-8")
+    run_log = {
+        "run_kind": run_kind,
+        "mode": run_meta["mode"],
+        "engine_version": ENGINE_VERSION,
+        "prompt_version": PROMPT_VERSION,
+        "max_run_cost_usd": max_run_cost,
+        "budget_exceeded": budget_exceeded,
+        "cache_hits": cache_hits,
+        "llm_cache_hits": run_meta["llm_cache_hits"],
+        "papers": [
+            {
+                "paper_id": paper_id,
+                "model": row.get("model"),
+                "engine_version": ENGINE_VERSION,
+                "input_tokens": row.get("input_tokens"),
+                "output_tokens": row.get("output_tokens"),
+                "cost_usd": row.get("cost_usd"),
+                "elapsed_seconds": row.get("elapsed_seconds"),
+                "llm_cache_hits": row.get("llm_cache_hits", 0),
+                "status": row.get("status"),
+                "error_cause": row.get("error_cause"),
+            }
+            for paper_id, row in per_paper.items()
+        ],
+        "totals": {
+            "papers": len(per_paper),
+            "input_tokens": total_in_tokens,
+            "output_tokens": total_out_tokens,
+            "cost_usd": round(total_cost, 6),
+        },
+    }
+    (out_dir / "run_log.json").write_text(json.dumps(run_log, indent=2), encoding="utf-8")
+    paper_metrics = {
+        "mode": run_meta["mode"],
+        "engine_version": ENGINE_VERSION,
+        "measurement_kind": {
+            "elapsed_seconds": "measured",
+            "tokens": "measured_from_provider_usage",
+            "cost_usd": "estimated_from_token_pricing",
+        },
+        "papers": {
+            pid: {
+                "elapsed_seconds": row.get("elapsed_seconds"),
+                "input_tokens": row.get("input_tokens"),
+                "output_tokens": row.get("output_tokens"),
+                "cost_usd": row.get("cost_usd"),
+                "verified_citations": row.get("verified_citations"),
+                "total_citations": row.get("total_citations"),
+                "claim_metrics": row.get("claim_metrics"),
+            }
+            for pid, row in per_paper.items()
+        },
+        "totals": {
+            "papers": len(per_paper),
+            "elapsed_seconds": elapsed,
+            "input_tokens": total_in_tokens,
+            "output_tokens": total_out_tokens,
+            "cost_usd": round(total_cost, 6),
+        },
+    }
+    (out_dir / "paper_metrics.json").write_text(json.dumps(paper_metrics, indent=2), encoding="utf-8")
+    configure_run_budget(None)
     return run_meta
 
 
