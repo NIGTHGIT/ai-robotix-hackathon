@@ -104,15 +104,15 @@ Regla de diseño: `decision.py` importa **solo** `models.py`, así que no crea c
 ## 6. `recompute.py`
 
 - **Rol:** motor de recálculo puro, sin dominio ni nombre de paper.
-- **Funciones:** `classify_table_shape`, `extract_numbers_with_context`, `contingency` (REC-02), `implied_count` (REC-06), `count_unique` (REC-05), `summary_stats` (REC-03), `reconcile_denominators` (DEN-01), `exactly_vs_at_least` (DEN-03), `median_stratum_vs_global` (REC-07), `classification_metrics` (REC-04), `compare_object_to_text` (DTA-01), `label_order_consistency` (DTA-02).
+- **Funciones:** `classify_table_shape`, `extract_numbers_with_context`, `contingency` (REC-02), `difference_from_reported_se` (REC-02 variante SE: `Z = (a-b)/sqrt(se_a²+se_b²)` cuando el paper da media ± EE y no denominadores), `implied_count` (REC-06), `count_unique` (REC-05), `summary_stats` (REC-03), `reconcile_denominators` (DEN-01), `exactly_vs_at_least` (DEN-03), `median_stratum_vs_global` (REC-07), `classification_metrics` (REC-04), `compare_object_to_text` (DTA-01), `label_order_consistency` (DTA-02).
 - **Contrato de salida:** diccionario con `status` canónico compatible con `decision.QUANTITATIVE_OUTCOMES` y los inputs usados, para que el llamador solo tenga que renderizar.
 
 ## 7. `dispatch.py`
 
 - **Rol:** conectar formas de tabla y patrones de texto con las técnicas de `recompute.py` y convertirlas en `QuantitativeCheck`.
 - **Tipos:** `DispatchOutcome` (técnica, estado, check, ejecución, comparación, pregunta), `TextRule`, `TableRule`.
-- **Registros:** `TEXT_RULES` (p. ej. REC-06+REC-02), `TABLE_RULES` (REC-05, REC-03, REC-04, DEN-02, DEN-03, REC-07, DTA-02).
-- **Funciones públicas:** `collect` (inyecta resultados en el reporte de assets), `dispatch_text`, `dispatch_table`, `dispatch_cross_text` (DTA-01 objeto vs texto), `extract_category_counts`, `dispatch_reported_statistics` (híbrido: el LLM transcribe, el motor calcula).
+- **Registros:** `TEXT_RULES` (REC-06+REC-02 y REC-02+SE), `TABLE_RULES` (REC-05, REC-03, REC-04, DEN-02, DEN-03, REC-07, DTA-02).
+- **Funciones públicas:** `collect` (inyecta resultados en el reporte de assets), `dispatch_text`, `dispatch_table`, `dispatch_cross_text` (DTA-01 objeto vs texto), `extract_category_counts`, `dispatch_reported_statistics` (híbrido: el LLM transcribe frecuencias, denominadores o errores estándar; el motor calcula).
 - **Invariante:** si ninguna regla aplica → `not_applicable`, sin hallazgo ni pregunta.
 
 ## 8. `decision.py`
@@ -153,7 +153,7 @@ Regla de diseño: `decision.py` importa **solo** `models.py`, así que no crea c
 
 - **Rol:** capa de precisión científica y post-proceso final del dossier (el módulo más grande).
 - **Comparabilidad:** `compare_metric_specs`, `apply_metric_comparability`, `_classify_difference_category`, `_comparison_status`, `_is_rounding_difference`.
-- **Claims y evidencia:** recuperación de subclaims, consolidación del registro de recuperación, `_reapply_evidence_floor`, `_rollup_composite_verdict`, `deduplicate_semantic_claims` (vía `stability`).
+- **Claims y evidencia:** recuperación de subclaims, consolidación del registro de recuperación, `_reapply_evidence_floor`, `_rollup_composite_verdict`, `split_measurement_and_significance` (separa una afirmación de significación no reproducida de las mediciones verificadas), `deduplicate_semantic_claims` (vía `stability`).
 - **Hallazgos:** `classify_findings`, `_finding_from_metric`, `_finding_from_quantitative`, `_finding_from_inconsistency`, `_finding_from_sample`, `_finding_from_economic`, `_finding_from_recovery`, deduplicación y merge.
 - **Preguntas:** `derive_questions_from_findings`, `deduplicate_author_questions`, `sanitize_author_questions`, `refine_editorial_recommendation_and_questions`.
 - **Tamaños de muestra:** `find_sample_size_mentions`, `validate_sample_size_investigations`, `classify_sample_discrepancies`.

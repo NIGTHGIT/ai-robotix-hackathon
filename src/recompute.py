@@ -175,6 +175,77 @@ def implied_count(frequency: float, denominator: int, decimals: int = 2) -> dict
 
 
 # ---------------------------------------------------------------------------
+# 3b. REC-02 (SE variant): difference of two estimates with reported SEs
+# ---------------------------------------------------------------------------
+
+
+def difference_from_reported_se(
+    estimate_a: float,
+    se_a: float,
+    estimate_b: float,
+    se_b: float,
+    *,
+    published_statistic: float | None = None,
+    published_test: str = "z",
+    published_p: float | None = None,
+) -> dict[str, Any]:
+    """Z for the difference of two independent estimates from their reported SEs.
+
+    ``Z = (estimate_a - estimate_b) / sqrt(se_a^2 + se_b^2)`` is the standard
+    identity for independent estimates. It makes no assumption about what one
+    unit of the estimate is (participants, alleles, samples), so it can audit a
+    declared test when the paper states mean +/- SE but no denominator. It
+    never replaces the count-based two-proportion test when exact counts are
+    available; callers prefer that path when they have it.
+    """
+    if se_a <= 0 or se_b <= 0:
+        return {"status": "not_performed", "reason": "standard errors must be positive"}
+    se_difference = math.sqrt(se_a**2 + se_b**2)
+    z = (estimate_a - estimate_b) / se_difference
+    p_two_sided = 2 * (1 - statistics.NormalDist().cdf(abs(z)))
+
+    status = "consistent"
+    reason = ""
+    agrees: bool | None = None
+    declared = (published_test or "z").strip().lower()
+    if published_statistic is not None and declared in {"z", "normal"}:
+        tolerance = max(0.01, 0.75 * 10 ** -_decimals(published_statistic))
+        targets = [abs(published_statistic)]
+        if published_p is not None and 0 < published_p < 1:
+            targets.append(abs(statistics.NormalDist().inv_cdf(1 - published_p / 2)))
+        agrees = any(abs(abs(z) - target) <= tolerance for target in targets)
+        status = "consistent" if agrees else "discrepancy"
+        if not agrees:
+            reason = (
+                "El Z recalculado a partir de las estimaciones y sus errores estándar "
+                "declarados no coincide con el Z publicado."
+            )
+    elif published_p is not None:
+        # A different estimator (chi-square, Fisher, adjusted) is not
+        # numerically comparable with this Z; only significance is compared.
+        agrees = (published_p < 0.05) == (p_two_sided < 0.05)
+        status = "consistent" if agrees else "not_comparable"
+        if not agrees:
+            reason = "La conclusión de significación difiere de la declarada."
+
+    return {
+        "estimate_a": estimate_a,
+        "se_a": se_a,
+        "estimate_b": estimate_b,
+        "se_b": se_b,
+        "difference": round(estimate_a - estimate_b, 6),
+        "se_difference": round(se_difference, 6),
+        "z": round(z, 4),
+        "p_two_sided": p_two_sided,
+        "published_statistic": published_statistic,
+        "published_p": published_p,
+        "agrees": agrees,
+        "status": status,
+        "reason": reason,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 4. REC-05: unique count per key
 # ---------------------------------------------------------------------------
 

@@ -24,6 +24,7 @@ from typing import Any, Iterable
 
 from models import (
     Citation,
+    ClaimCheck,
     ConfidenceBreakdown,
     ContextCoverageStats,
     CorrectionRecord,
@@ -620,14 +621,14 @@ def search_evidence(claim_text: str, chunks: Iterable[Any], limit: int = 6) -> l
 _SIZE_RE = re.compile(
     r"\b(\d{1,3}(?:,\d{3})+|\d{2,6})\s+"
     r"(participants|patients|subjects|individuals|samples|cases|controls|women|men|children|adults|"
-    r"records|scans|images|tumou?rs|specimens|donors)\b",
+    r"records|scans|images|tumou?rs|specimens|donors|families|grandparents)\b",
     re.IGNORECASE,
 )
 _N_EQ_RE = re.compile(r"\b[Nn]\s*=\s*(\d{1,3}(?:,\d{3})+|\d{1,6})\b")
 _POP_LABEL_RE = re.compile(
-    r"\b(discovery|validation|training|test|primary|secondary|sensitivity|full|overall|matched|"
+    r"(?<!-)\b(discovery|validation|training|test|primary|secondary|sensitivity|full|overall|matched|"
     r"case|control|screening|asymptomatic|external|internal|subcohort|cohort|arm|group|"
-    r"derivation|replication|exploratory)\b[^.\n]{0,60}",
+    r"derivation|replication|exploratory)\b",
     re.IGNORECASE,
 )
 _ANALYSIS_RE = re.compile(
@@ -638,14 +639,30 @@ _ANALYSIS_RE = re.compile(
 )
 
 
-def _population_label(context: str) -> str:
+def _population_label(context: str, noun: str = "") -> str:
+    noun = "" if noun == "not specified" else noun
     match = _POP_LABEL_RE.search(context)
-    if match:
-        return match.group(0).strip(" .,;:")
+    label = match.group(0).strip(" .,;:").lower() if match else ""
+    if noun and noun not in label:
+        label = f"{label} {noun}".strip()
+    if label:
+        return label
     if "patients with" in context.lower():
         idx = context.lower().find("patients with")
         return context[idx : idx + 80].strip(" .,;:")
     return "not specified"
+
+
+def _sample_noun(match: re.Match[str]) -> str:
+    """The group noun the count itself names (``91 controls`` -> ``controls``).
+
+    Used only when no cohort/analysis label is present: the paper's own noun is
+    better than ``not specified`` and never invents a population.
+    """
+    try:
+        return str(match.group(2)).strip().lower()
+    except (IndexError, TypeError):
+        return "not specified"
 
 
 def find_sample_size_mentions(chunks: Iterable[Any], limit: int = 40) -> list[dict[str, Any]]:
@@ -653,7 +670,10 @@ def find_sample_size_mentions(chunks: Iterable[Any], limit: int = 40) -> list[di
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for chunk in chunks:
-        text = getattr(chunk, "text", "")
+        # PDF text is hard-wrapped; flatten whitespace so a group noun and its
+        # count stay in one sentence. The quote still verifies because quote
+        # normalization collapses whitespace too.
+        text = _WS_RE.sub(" ", getattr(chunk, "text", "") or "")
         for sentence in _sentences(text):
             matches = list(_SIZE_RE.finditer(sentence)) + list(_N_EQ_RE.finditer(sentence))
             if not matches:
@@ -667,7 +687,7 @@ def find_sample_size_mentions(chunks: Iterable[Any], limit: int = 40) -> list[di
                     continue
                 start = max(0, match.start() - 140)
                 context = sentence[start : match.end() + 140]
-                population = _population_label(context)
+                population = _population_label(context, _sample_noun(match))
                 analysis_match = _ANALYSIS_RE.search(context)
                 analysis_use = analysis_match.group(0) if analysis_match else "not specified"
                 exclusion = ""
@@ -1233,14 +1253,29 @@ def _finding_from_quantitative(qc: QuantitativeCheck) -> Finding | None:
             origin="deterministic",
         )
     if outcome in {"insufficient_information", "not_comparable"}:
+        # A declared test statistic that a linked deterministic recalculation
+        # does not reproduce is more than an unclear metric: report it at
+        # medium severity, but never as a confirmed contradiction, because the
+        # variance estimator is not necessarily the one the authors used.
+        deterministic_statistic = bool(
+            qc.execution_id
+            and qc.status == "discrepancy"
+            and "standard error" in (qc.calculation_method or "").lower()
+        )
         return Finding(
             finding_type="apparent_discrepancy",
             statement=qc.claim_or_metric,
             evidence_source=qc.data_used,
-            severity="low",
-            confidence="Low",
-            explanation=reason,
-            recommended_action="Aclarar la métrica, el denominador y el método antes de declarar una discrepancia.",
+            severity="medium" if deterministic_statistic else "low",
+            confidence="Medium" if deterministic_statistic else "Low",
+            explanation=(
+                f"{reason} {qc.conclusion}".strip() if deterministic_statistic else reason
+            ),
+            recommended_action=(
+                "Aclarar el estimador de varianza y el método antes de declarar una discrepancia."
+                if deterministic_statistic
+                else "Aclarar la métrica, el denominador y el método antes de declarar una discrepancia."
+            ),
             origin="deterministic",
         )
     return None
@@ -2297,6 +2332,7 @@ RECALCULATION_OPERATIONS = {
     "top1_argmax_accuracy",
     "fraction_vs_percentage",
     "group_subtotal_proportions",
+    "difference_from_reported_se",
 }
 CONSISTENCY_OPERATIONS = {
     "ci_bounds_consistency",
@@ -2813,13 +2849,23 @@ def classify_sample_discrepancies(dossier: ReviewDossier) -> ReviewDossier:
     # with the shared recomputation engine before classifying.
     from recompute import reconcile_denominators
 
-    reconciliation = reconcile_denominators(
-        [
+    # Only reconcile n values that name the same population. Mixing groups
+    # would invent subset relations (e.g. 30 patients inside 182 chromosomes).
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        if not str(item.sample_size).isdigit():
+            continue
+        label = item.population or "not specified"
+        grouped.setdefault(label, []).append(
             {"n": int(item.sample_size), "context": item.population, "location": item.location}
-            for item in items
-            if str(item.sample_size).isdigit()
-        ]
-    )
+        )
+    relations: list[str] = []
+    for label, entries in grouped.items():
+        if len({entry["n"] for entry in entries}) <= 1:
+            continue
+        found = reconcile_denominators(entries)
+        relations.extend(f"{label}: {relation}" for relation in found.get("relations", []))
+    reconciliation = {"relations": relations}
     has_confirmed = any(item.assessment == "mismatch" for item in items)
     # analysis_use alone is not proof of a different population: only a
     # documented subcohort/exclusion (or an explicit different_populations
@@ -3603,6 +3649,120 @@ def _rollup_composite_verdict(check: ClaimCheck) -> None:
     finalize_verdict_rationale(check, note_code=note_code, note_message=note_message)
 
 
+_SIGNIFICANCE_TEXT_RE = re.compile(
+    r"(significan|differ(?:ed|s|ence)?\s+significantly|p\s*[=<>]|\bZ\s*[=:]|chi|χ²|Fisher|"
+    r"odds\s+ratio|hazard\s+ratio|confidence\s+interval)",
+    re.IGNORECASE,
+)
+_Z_TEXT_RE = re.compile(r"\bZ\s*[=:]?\s*(-?\d+(?:[.,]\d+)?)", re.IGNORECASE)
+_P_TEXT_RE = re.compile(r"\bP\s*[=<>]\s*(\d*[.,]?\d+)", re.IGNORECASE)
+
+
+def _claim_statistic_values(text: str) -> tuple[set[str], set[str]]:
+    """Z and P values written in a claim or in a check result."""
+    z = {m.group(1).replace(",", ".") for m in _Z_TEXT_RE.finditer(text or "")}
+    p = {m.group(1).replace(",", ".") for m in _P_TEXT_RE.finditer(text or "")}
+    return z, p
+
+
+def _failing_check_supports(text: str, checks: list[QuantitativeCheck]) -> bool:
+    """True when a linked, failing check reports the same statistic.
+
+    Only an execution-backed check that already carries the paper's own
+    statistic can justify treating a significance sub-claim separately; a free
+    number in the prose never does.
+    """
+    z, p = _claim_statistic_values(text)
+    for check in checks:
+        if not check.execution_id or check.status not in {"discrepancy", "not_reproducible"}:
+            continue
+        check_z, check_p = _claim_statistic_values(check.published_result or "")
+        if (z and z & check_z) or (p and p & check_p):
+            return True
+    return False
+
+
+def _join_verified_subclaims(subclaims: list[Any]) -> str:
+    parts: list[str] = []
+    for sub in subclaims:
+        text = re.sub(r"^\s*\d+[a-z]?[).:]\s*", "", (getattr(sub, "text", "") or "").strip())
+        parts.append(text.rstrip(". "))
+    return "; ".join(part for part in parts if part) + "."
+
+
+def split_measurement_and_significance(dossier: ReviewDossier) -> ReviewDossier:
+    """Give a pending significance assertion its own top-level claim.
+
+    A composite claim that bundles verified measurements with a significance
+    assertion that a linked deterministic check could not reproduce answers two
+    different questions. The assertion moves to its own claim with the pending
+    verdict; the parent keeps only the verified measurements and is rebuilt
+    from their text. This decomposes the claim and never upgrades the pending
+    assertion, so a composite claim is still never Verified while a mandatory
+    sub-claim remains unverified.
+    """
+    checks = list(dossier.data_and_code_check.quantitative_checks or [])
+    if not checks or not dossier.evidence_check:
+        return dossier
+
+    next_number = max((c.claim_number for c in dossier.evidence_check), default=0) + 1
+    new_claims: list[ClaimCheck] = []
+    rewrites: list[tuple[str, str]] = []
+    for claim in dossier.evidence_check:
+        subclaims = list(claim.subclaims or [])
+        if len(subclaims) < 2:
+            continue
+        verified = [sub for sub in subclaims if sub.verdict == "Verified"]
+        pending = [
+            sub
+            for sub in subclaims
+            if sub.verdict == "Cannot be assessed"
+            and _SIGNIFICANCE_TEXT_RE.search(getattr(sub, "text", "") or "")
+            and re.search(r"\d", getattr(sub, "text", "") or "")
+            and _failing_check_supports(getattr(sub, "text", "") or "", checks)
+        ]
+        if not verified or not pending:
+            continue
+        existing = {_norm(c.claim_text) for c in dossier.evidence_check}
+        moved = [sub for sub in pending if _norm(sub.text) not in existing]
+        if not moved:
+            continue
+        old_text = claim.claim_text
+        moved_ids = {id(sub) for sub in moved}
+        claim.subclaims = [sub for sub in subclaims if id(sub) not in moved_ids]
+        if claim.subclaims and all(sub.verdict == "Verified" for sub in claim.subclaims):
+            claim.claim_text = _join_verified_subclaims(claim.subclaims)
+            claim.citations = [citation for sub in claim.subclaims for citation in sub.citations]
+            if _norm(old_text) != _norm(claim.claim_text):
+                rewrites.append((old_text, claim.claim_text))
+        _rollup_composite_verdict(claim)
+        for sub in moved:
+            new_claims.append(
+                ClaimCheck(
+                    claim_id=f"C{next_number}",
+                    claim_number=next_number,
+                    claim_text=sub.text.strip(),
+                    verdict="Cannot be assessed",
+                    scientific_status="INSUFFICIENT_EVIDENCE",
+                    rationale=sub.rationale,
+                    citations=list(sub.citations),
+                )
+            )
+            next_number += 1
+
+    if not new_claims:
+        return dossier
+    dossier.evidence_check.extend(new_claims)
+    main_claims = list(dossier.main_claims or [])
+    for old_text, new_text in rewrites:
+        main_claims = [new_text if _norm(item) == _norm(old_text) else item for item in main_claims]
+    for claim in new_claims:
+        if not any(_norm(item) == _norm(claim.claim_text) for item in main_claims):
+            main_claims.append(claim.claim_text)
+    dossier.main_claims = main_claims
+    return dossier
+
+
 SEMANTIC_RETRIEVER = None
 
 
@@ -4382,6 +4542,14 @@ def sanitize_author_questions(dossier: ReviewDossier) -> ReviewDossier:
         finding_numbers |= set(re.findall(r"\d+(?:\.\d+)?%?", finding.statement))
     for investigation in dossier.sample_size_investigations or []:
         finding_numbers |= set(re.findall(r"\d+(?:\.\d+)?%?", investigation.sample_size))
+    # A deterministic check that failed is a registered finding even when its
+    # metric name carries no digits; its published/recomputed values ground a
+    # question about those exact figures.
+    for check in dossier.data_and_code_check.quantitative_checks or []:
+        if check.status in {"discrepancy", "not_reproducible"}:
+            finding_numbers |= set(
+                re.findall(r"\d+(?:\.\d+)?%?", f"{check.published_result} {check.recomputed_result}")
+            )
     for raw in dossier.questions_for_authors or []:
         question = _WS_RE.sub(" ", str(raw)).strip()
         if not question:
@@ -4993,6 +5161,7 @@ def finalize_dossier(
     _reapply_evidence_floor(dossier, chunks_by_id)
     extract_corrections(dossier, chunk_list)
     classify_findings(dossier)
+    split_measurement_and_significance(dossier)
     derive_questions_from_findings(dossier)
     # Trust only literal citations before deciding which findings still need a
     # deterministic source anchor.

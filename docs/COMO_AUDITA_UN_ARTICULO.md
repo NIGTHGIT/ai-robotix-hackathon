@@ -79,6 +79,7 @@ Aquí está también el despachador `src/dispatch.py`, que conecta formas de tab
 | Forma o patrón | Técnica |
 |---|---|
 | frecuencias + n + estadístico publicado | REC-06 + REC-02 |
+| frecuencias/estimaciones ± EE + Z publicado (sin n) | REC-02 + SE |
 | claves de entidad | REC-05 |
 | valores individuales y resúmenes | REC-03 (con guarda de censura) |
 | filas por muestra con etiqueta y predicción | REC-04 |
@@ -122,7 +123,9 @@ Reglas clave:
 
 El contexto se selecciona equilibrando tablas, páginas iniciales y secciones de Resultados/Métodos con BM25. Si el contexto se omite, queda registrado como metadata de ejecución, no como “información faltante”.
 
-En modo híbrido, el modelo puede transcribir cifras declaradas (frecuencias, n, estadístico publicado y estimador) en `reported_statistics`; el motor determinista es quien recalcula.
+En modo híbrido, el modelo puede transcribir cifras declaradas (frecuencias, n o errores estándar, estadístico publicado y estimador) en `reported_statistics`; el motor determinista es quien recalcula. Si el paper da `media ± EE` y no da denominadores, el motor usa `Z = (a-b)/sqrt(se_a²+se_b²)` y nunca inventa un conteo; un Z que no se reproduce queda como discrepancia aparente (severidad media, no error confirmado) porque el método de varianza puede no estar declarado.
+
+Cuando un claim compuesto mezcla mediciones verificadas con una afirmación de significación que un chequeo determinista enlazado no reproduce, `split_measurement_and_significance` separa la afirmación en un claim propio con su veredicto pendiente y reconstruye el claim descriptivo solo con las mediciones verificadas. Es una descomposición: la afirmación pendiente no se eleva ni se oculta, y el claim compuesto nunca queda `Verified` con una subafirmación obligatoria sin resolver.
 
 ---
 

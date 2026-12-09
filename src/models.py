@@ -1327,6 +1327,9 @@ class ReportedStatisticInput(BaseModel):
     estimator_declared: str = ""
     frequencies: list[float] = Field(default_factory=list)
     denominators: list[int] = Field(default_factory=list)
+    # Reported standard errors, for papers that give ``mean +/- SE`` but no
+    # denominator; the engine recomputes the difference Z from them.
+    standard_errors: list[float] = Field(default_factory=list)
     evidence_quote: str = ""
     source_location: str = ""
 

@@ -35,6 +35,7 @@ from recompute import (
     compare_object_to_text,
     contingency,
     count_unique,
+    difference_from_reported_se,
     exactly_vs_at_least,
     implied_count,
     label_order_consistency,
@@ -202,6 +203,42 @@ def _sentences(text: str) -> list[str]:
     return [match.group(0).replace(_DECIMAL_DOT, ".") for match in _SENTENCE_RE.finditer(protected)]
 _COMPARISON_WORDS = re.compile(r"\b(vs\.?|versus|compared|comparad|frente a|between|entre)\b", re.IGNORECASE)
 _P_PUBLISHED_RE = re.compile(r"\bp\s*[=:]\s*(?P<value>0?[.,]\d+|\d+[.,]\d+)", re.IGNORECASE)
+# Two estimates each with a reported standard error: ``0.50 +/- 0.06``.
+# ``t`` is a common OCR rendering of the plus-minus sign; it only counts as a
+# separator here when it stands alone between two numbers.
+_SE_STAT_RE = re.compile(
+    r"(?P<estimate>\d+(?:[.,]\d+)?)\s*(?P<estimate_pct>%?)\s*"
+    r"(?:±|\+/-|\+-|\bt\b)\s*"
+    r"(?P<se>\d+(?:[.,]\d+)?)\s*(?P<se_pct>%?)"
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+_PLAIN_SENTENCE_RE = re.compile(r"[^.!?]+(?:[.!?]+|$)")
+
+
+def _normalized_sentences(text: str) -> list[str]:
+    """Sentences over whitespace-normalized text.
+
+    PDF extraction hard-wraps lines, so one statistical statement can contain
+    newlines. Joining whitespace before splitting keeps the estimates, their
+    standard errors and the test statistic in the same sentence.
+    """
+    flat = _WHITESPACE_RE.sub(" ", text or "")
+    protected = re.sub(r"(?<=\d)\.(?=\d)", _DECIMAL_DOT, flat)
+    return [
+        match.group(0).replace(_DECIMAL_DOT, ".").strip()
+        for match in _PLAIN_SENTENCE_RE.finditer(protected)
+    ]
+
+
+def _se_pair(match: re.Match[str]) -> tuple[float, float]:
+    estimate = float(match.group("estimate").replace(",", "."))
+    error = float(match.group("se").replace(",", "."))
+    if match.group("estimate_pct"):
+        estimate /= 100.0
+    if match.group("se_pct") or match.group("estimate_pct"):
+        # A percentage estimate reports its error in percentage points.
+        error /= 100.0
+    return estimate, error
 
 
 def _metric_spec(
@@ -495,6 +532,152 @@ def _frequency_statistic_rule(text: str, source: str) -> list[DispatchOutcome]:
     return outcomes
 
 
+def _frequency_se_rule(text: str, source: str) -> list[DispatchOutcome]:
+    """REC-02 (SE variant): audit a declared Z from two estimates +/- SE.
+
+    The paper may report ``0.50 +/- 0.06`` and ``0.16 +/- 0.03`` without
+    denominators. The standard identity ``Z = (a-b)/sqrt(se_a^2+se_b^2)`` still
+    tests the declared statistic without assuming the unit behind each estimate
+    (participants, alleles, samples). Fires only when one statement has exactly
+    two estimates with a standard error, a published Z and no exact
+    denominators; when denominators exist the count-based rule is stronger.
+    """
+    outcomes: list[DispatchOutcome] = []
+    for sentence in _normalized_sentences(text):
+        pairs = list(_SE_STAT_RE.finditer(sentence))
+        if len(pairs) != 2:
+            continue
+        if len(_FREQ_N_RE.findall(sentence)) == 2:
+            continue
+        statistic = _published_statistic(sentence)
+        if statistic is None:
+            continue
+        published_test, published_value = statistic
+        if published_test != "z":
+            continue
+        estimate_a, se_a = _se_pair(pairs[0])
+        estimate_b, se_b = _se_pair(pairs[1])
+        if not (0.0 <= estimate_a <= 1.0 and 0.0 <= estimate_b <= 1.0):
+            continue
+        if not (0.0 < se_a < 0.5 and 0.0 < se_b < 0.5):
+            continue
+        p_match = _P_PUBLISHED_RE.search(sentence)
+        published_p = _to_float(p_match.group("value")) if p_match else None
+        result = difference_from_reported_se(
+            estimate_a,
+            se_a,
+            estimate_b,
+            se_b,
+            published_statistic=published_value,
+            published_test=published_test,
+            published_p=published_p,
+        )
+        if result.get("status") == "not_performed":
+            continue
+        z_recomputed = float(result["z"])
+        p_recomputed = float(result["p_two_sided"])
+        consistent = result.get("status") == "consistent"
+        difference = round(abs(abs(z_recomputed) - abs(published_value)), 4)
+        published_text = f"Z={published_value:g}"
+        if published_p is not None:
+            published_text += f"; p={published_p:g}"
+        recomputed_text = (
+            f"Z_from_reported_SE={z_recomputed:.2f}; p_two_sided={p_recomputed:.2e}"
+        )
+        if consistent:
+            conclusion = (
+                f"El Z publicado ({published_value:g}) coincide con el Z recalculado a "
+                f"partir de las estimaciones y sus errores estándar declarados "
+                f"({z_recomputed:.2f})."
+            )
+            comparability_reason = (
+                "Mismas estimaciones y errores estándar declarados; el Z se reproduce."
+            )
+        else:
+            conclusion = (
+                f"El Z publicado ({published_value:g}) no se reproduce a partir de las "
+                f"estimaciones y sus errores estándar declarados ({z_recomputed:.2f}); el "
+                f"método de varianza no está documentado, así que no se declara una "
+                f"contradicción confirmada."
+            )
+            comparability_reason = (
+                "El método de varianza no está declarado y el Z publicado no se "
+                "reproduce; no se declara discrepancia confirmada."
+            )
+        execution = _execution(
+            source,
+            "difference_from_reported_se",
+            {
+                "estimate_a": estimate_a,
+                "se_a": se_a,
+                "estimate_b": estimate_b,
+                "se_b": se_b,
+                "published_test": published_test,
+                "published_value": published_value,
+                "published_p": published_p,
+            },
+            {
+                # Formatted exactly as the check displays them so the
+                # execution record can be linked to the check (Level 3).
+                "z": f"{z_recomputed:.2f}",
+                "p_two_sided": f"{p_recomputed:.2e}",
+                "se_difference": f"{float(result['se_difference']):.6f}",
+                "status": result["status"],
+            },
+            "REC-02 (SE variant): Z from two reported estimates and their standard "
+            "errors. The denominator/unit behind each estimate is never inferred.",
+        )
+        question = ""
+        if not consistent:
+            p_suffix = f" y P = {published_p:g}" if published_p is not None else ""
+            question = (
+                f"¿Qué estimador o método de varianza produce el Z = {published_value:g}"
+                f"{p_suffix} publicado, si las estimaciones y sus errores estándar "
+                f"declarados implican Z ≈ {z_recomputed:.2f}?"
+            )
+        outcomes.append(
+            DispatchOutcome(
+                rule_id="REC-02+SE",
+                status="consistent" if consistent else "discrepancy",
+                technique="two-estimate difference from reported standard errors",
+                question=question,
+                execution=execution,
+                check=_check(
+                    claim_or_metric=(
+                        f"Reported Z={published_value:g} vs two-group difference from "
+                        "reported standard errors"
+                    ),
+                    data_used=source,
+                    procedure=(
+                        "REC-02 (SE variant): Z = (estimate_A - estimate_B) / "
+                        "sqrt(SE_A^2 + SE_B^2); two-sided normal p; comparison with "
+                        "the published Z and P when declared."
+                    ),
+                    recomputed_result=recomputed_text,
+                    published_result=published_text,
+                    difference=f"{difference:.2f} (Z units)",
+                    conclusion=conclusion,
+                    status="verified" if consistent else "discrepancy",
+                    execution_id=execution["execution_id"],
+                    comparability="equivalent" if consistent else "not_equivalent",
+                    comparability_reason=comparability_reason,
+                    metric_definition=(
+                        "Two-group difference Z from reported estimates and standard errors"
+                    ),
+                    unit="Z statistic",
+                    denominator="standard errors as reported",
+                    population="groups described in the same statement",
+                    calculation_method=(
+                        "difference of two estimates from reported standard errors: "
+                        "(a-b)/sqrt(se_a^2+se_b^2); two-sided normal p"
+                    ),
+                    aggregation_level="group comparison",
+                ),
+            )
+        )
+    return outcomes
+
+
 @dataclass(frozen=True)
 class TextRule:
     rule_id: str
@@ -504,6 +687,7 @@ class TextRule:
 
 TEXT_RULES: tuple[TextRule, ...] = (
     TextRule("REC-06+REC-02", _FREQ_N_RE, _frequency_statistic_rule),
+    TextRule("REC-02+SE", _SE_STAT_RE, _frequency_se_rule),
 )
 
 
@@ -1380,12 +1564,38 @@ def dispatch_reported_statistics(items: Iterable[Any], *, source: str) -> list[D
     for item in items:
         frequencies = [float(v) for v in (_field(item, "frequencies") or [])]
         denominators = [int(v) for v in (_field(item, "denominators") or [])]
-        if len(frequencies) != 2 or len(denominators) != 2:
+        standard_errors = [float(v) for v in (_field(item, "standard_errors") or [])]
+        if len(frequencies) != 2:
             continue
         statistic = str(_field(item, "statistic") or "z").lower()
         value = _field(item, "published_value")
         published_p = _field(item, "published_p")
         estimator = str(_field(item, "estimator_declared") or "")
+        quote = str(_field(item, "evidence_quote") or "").strip()
+        if len(denominators) != 2 and len(standard_errors) == 2:
+            # No denominator was declared, but the paper gave mean +/- SE: the
+            # engine can still test the reported Z without inventing a count.
+            if statistic != "z":
+                continue
+            sentence = (
+                f"{frequencies[0]:g} ± {standard_errors[0]:g} vs "
+                f"{frequencies[1]:g} ± {standard_errors[1]:g}"
+            )
+            if value is not None:
+                sentence += f" (Z = {float(value):g})"
+            if published_p is not None:
+                sentence += f", p={float(published_p):g}"
+            if estimator:
+                sentence += f" ({estimator})"
+            for outcome in _frequency_se_rule(sentence, source):
+                if quote and outcome.check:
+                    outcome.check["published_result"] = (
+                        f'{outcome.check["published_result"]} [literal: "{quote[:200]}"]'
+                    )
+                outcomes.append(outcome)
+            continue
+        if len(denominators) != 2:
+            continue
         sentence = f"frequencies {frequencies[0]:g} (n={denominators[0]}) vs {frequencies[1]:g} (n={denominators[1]})"
         if value is not None:
             sentence += f" and Fisher p {float(value):g}" if statistic == "fisher" else f" and {statistic} publicado {float(value):g}"
@@ -1393,7 +1603,6 @@ def dispatch_reported_statistics(items: Iterable[Any], *, source: str) -> list[D
             sentence += f", p={float(published_p):g}"
         if estimator:
             sentence += f" ({estimator})"
-        quote = str(_field(item, "evidence_quote") or "").strip()
         for outcome in _frequency_statistic_rule(sentence, source):
             if quote and outcome.check:
                 outcome.check["published_result"] = (
