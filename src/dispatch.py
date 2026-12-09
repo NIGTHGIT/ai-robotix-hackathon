@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -200,6 +201,42 @@ def _sentences(text: str) -> list[str]:
     protected = re.sub(r"(?<=\d)\.(?=\d)", _DECIMAL_DOT, text or "")
     return [match.group(0).replace(_DECIMAL_DOT, ".") for match in _SENTENCE_RE.finditer(protected)]
 _COMPARISON_WORDS = re.compile(r"\b(vs\.?|versus|compared|comparad|frente a|between|entre)\b", re.IGNORECASE)
+_P_PUBLISHED_RE = re.compile(r"\bp\s*[=:]\s*(?P<value>0?[.,]\d+|\d+[.,]\d+)", re.IGNORECASE)
+
+
+def _metric_spec(
+    name: str,
+    value: str,
+    *,
+    definition: str,
+    unit: str,
+    denominator: str,
+    population: str,
+    calculation_method: str,
+    source_location: str,
+    aggregation_level: str = "group comparison",
+) -> dict[str, str]:
+    return {
+        "metric_name": name,
+        "value": value,
+        "definition": definition,
+        "unit": unit,
+        "denominator": denominator,
+        "population": population,
+        "inclusion_criteria": "same declared comparison",
+        "calculation_method": calculation_method,
+        "aggregation_level": aggregation_level,
+        "source_location": source_location,
+    }
+
+
+def _unpooled_z(a: int, n_a: int, b: int, n_b: int) -> float | None:
+    """Unpooled two-proportion Z, as an explicitly labeled alternative."""
+    if not (n_a and n_b):
+        return None
+    p1, p2 = a / n_a, b / n_b
+    se = math.sqrt(p1 * (1 - p1) / n_a + p2 * (1 - p2) / n_b)
+    return (p1 - p2) / se if se else None
 
 
 def _pair(match: re.Match[str]) -> tuple[float, int]:
@@ -264,6 +301,8 @@ def _frequency_statistic_rule(text: str, source: str) -> list[DispatchOutcome]:
         chi2 = result.get("chi2")
         published = statistic[0] if statistic else ""
         published_value = statistic[1] if statistic else None
+        published_p_match = _P_PUBLISHED_RE.search(sentence)
+        published_p = _to_float(published_p_match.group("value")) if published_p_match else None
 
         # MAG-01: only compare figures whose local contexts describe the same
         # magnitude. The statement that contains both is the shared context.
@@ -279,6 +318,9 @@ def _frequency_statistic_rule(text: str, source: str) -> list[DispatchOutcome]:
         recomputed = f"counts={a}/{n_a} vs {b}/{n_b}"
         if z_pooled is not None:
             recomputed += f"; Z_pooled={z_pooled:.2f}"
+        z_unpooled = _unpooled_z(a, n_a, b, n_b)
+        if z_unpooled is not None:
+            recomputed += f"; Z_unpooled={z_unpooled:.2f}"
         if chi2 is not None:
             recomputed += f"; chi2={float(chi2):g}"
         fisher_text = f"{float(result['p_fisher']):.4g}" if result.get("p_fisher") is not None else ""
@@ -289,6 +331,7 @@ def _frequency_statistic_rule(text: str, source: str) -> list[DispatchOutcome]:
             "counts": [a, b],
             "denominators": [n_a, n_b],
             "z_pooled": f"{z_pooled:.2f}" if z_pooled is not None else None,
+            "z_unpooled": f"{z_unpooled:.2f}" if z_unpooled is not None else None,
             "chi2": f"{float(chi2):g}" if chi2 is not None else None,
             "p_fisher": fisher_text or None,
         }
@@ -362,6 +405,61 @@ def _frequency_statistic_rule(text: str, source: str) -> list[DispatchOutcome]:
             published_text = f"{published}={published_value}"
             difference = "Estimador publicado distinto o no declarado."
 
+        published_label = f"{published.upper()}={published_value}" if statistic else "not declared"
+        if published_p is not None:
+            published_label += f"; p={published_p}"
+        if statistic:
+            published_text = published_label
+        comparison = None
+        if statistic:
+            comparison = {
+                "comparison_id": "CMP-" + hashlib.sha256(
+                    f"{source}|{a}|{b}|{n_a}|{n_b}|{published_value}".encode("utf-8")
+                ).hexdigest()[:8],
+                "published": _metric_spec(
+                    "Two-proportion Z statistic",
+                    published_label,
+                    definition=(
+                        "two-proportion Z statistic"
+                        if estimator_matches is True
+                        else "test statistic as published (estimator not established)"
+                    ),
+                    unit="statistic",
+                    denominator=f"n={n_a} and n={n_b}",
+                    population="groups described in the same statement",
+                    calculation_method=(
+                        "pooled SE (two-proportion Z)"
+                        if estimator_matches is True
+                        else f"{published or 'not declared'} (estimator not established)"
+                    ),
+                    source_location=source,
+                ),
+                "recomputed": _metric_spec(
+                    "Two-proportion Z statistic",
+                    f"Z_pooled={z_pooled:.2f}" if z_pooled is not None else recomputed,
+                    definition="two-proportion Z statistic",
+                    unit="statistic",
+                    denominator=f"n={n_a} and n={n_b}",
+                    population="groups described in the same statement",
+                    calculation_method="pooled SE (two-proportion Z)"
+                    + ("; unpooled alternative recorded" if z_unpooled is not None else ""),
+                    source_location=source,
+                ),
+                "comparability": comparability,
+                "comparability_reason": (
+                    "Misma tabla de frecuencias y n declarados."
+                    if comparability == "equivalent"
+                    else "El estimador publicado no está declarado o difiere del recalculado; no se declara discrepancia confirmada."
+                ),
+                "differences": [
+                    f"publicado {published_label} frente a Z_pooled={z_pooled:.2f}"
+                    if z_pooled is not None
+                    else published_label
+                ],
+                "status": "consistent" if status == "consistent" else "not_comparable",
+                "explanation": conclusion,
+            }
+
         outcomes.append(
             DispatchOutcome(
                 rule_id="REC-06+REC-02",
@@ -369,6 +467,7 @@ def _frequency_statistic_rule(text: str, source: str) -> list[DispatchOutcome]:
                 technique="REC-06+REC-02",
                 execution=execution,
                 question=question,
+                metric_comparison=comparison,
                 check=_check(
                     claim_or_metric="Two-proportion test statistic from declared frequencies",
                     data_used=source,
@@ -1256,3 +1355,49 @@ def dispatch_cross_text(
         )
     return outcomes
 
+
+
+# ---------------------------------------------------------------------------
+# Hybrid extraction: the LLM transcribes inputs, the engine recomputes
+# ---------------------------------------------------------------------------
+
+
+def _field(item: Any, key: str, default: Any = None) -> Any:
+    if isinstance(item, dict):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def dispatch_reported_statistics(items: Iterable[Any], *, source: str) -> list[DispatchOutcome]:
+    """REC-06 + REC-02 from structured inputs extracted by the reviewer LLM.
+
+    The model never computes the statistic: it only fills frequencies,
+    denominators, the published value and the estimator it read. This function
+    rebuilds the same text shape the deterministic rule already understands and
+    keeps the extracted literal quote in the check.
+    """
+    outcomes: list[DispatchOutcome] = []
+    for item in items:
+        frequencies = [float(v) for v in (_field(item, "frequencies") or [])]
+        denominators = [int(v) for v in (_field(item, "denominators") or [])]
+        if len(frequencies) != 2 or len(denominators) != 2:
+            continue
+        statistic = str(_field(item, "statistic") or "z").lower()
+        value = _field(item, "published_value")
+        published_p = _field(item, "published_p")
+        estimator = str(_field(item, "estimator_declared") or "")
+        sentence = f"frequencies {frequencies[0]:g} (n={denominators[0]}) vs {frequencies[1]:g} (n={denominators[1]})"
+        if value is not None:
+            sentence += f" and Fisher p {float(value):g}" if statistic == "fisher" else f" and {statistic} publicado {float(value):g}"
+        if published_p is not None:
+            sentence += f", p={float(published_p):g}"
+        if estimator:
+            sentence += f" ({estimator})"
+        quote = str(_field(item, "evidence_quote") or "").strip()
+        for outcome in _frequency_statistic_rule(sentence, source):
+            if quote and outcome.check:
+                outcome.check["published_result"] = (
+                    f'{outcome.check["published_result"]} [literal: "{quote[:200]}"]'
+                )
+            outcomes.append(outcome)
+    return outcomes

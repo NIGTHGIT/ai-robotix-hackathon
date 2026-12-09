@@ -1313,6 +1313,24 @@ class ReportingGaps(BaseModel):
     experimental_design_limitations: list[str] = Field(default_factory=list)
 
 
+class ReportedStatisticInput(BaseModel):
+    """LLM-extracted inputs for a statistical recalculation; never the result.
+
+    The model only transcribes what the paper literally declares (frequencies,
+    denominators, published statistic and estimator). The deterministic engine
+    recomputes the statistic from these inputs.
+    """
+
+    statistic: Literal["z", "chi2", "fisher"] = "z"
+    published_value: float | None = None
+    published_p: float | None = None
+    estimator_declared: str = ""
+    frequencies: list[float] = Field(default_factory=list)
+    denominators: list[int] = Field(default_factory=list)
+    evidence_quote: str = ""
+    source_location: str = ""
+
+
 class ReviewDossier(BaseModel):
     """Complete 7-section Review Dossier for one paper."""
 
@@ -1330,6 +1348,13 @@ class ReviewDossier(BaseModel):
     weaknesses: list[str] = Field(default_factory=list)
     audit_limitations: list[str] = Field(default_factory=list)
     audit_status: Literal["complete", "contingency"] = "complete"
+    # Filled by the pipeline (never by the model): commit, UTC timestamp,
+    # command, model and input hash that produced this dossier.
+    generation_metadata: dict[str, object] = Field(default_factory=dict)
+    # Inputs the model transcribed from the paper for a deterministic
+    # recalculation (frequencies, n, published statistic). The engine, not the
+    # model, computes the result.
+    reported_statistics: list[ReportedStatisticInput] = Field(default_factory=list)
     verification_register: VerificationRegister = Field(default_factory=VerificationRegister)
     metric_comparisons: list[MetricComparison] = Field(default_factory=list)
     sample_size_investigations: list[SampleSizeInvestigation] = Field(default_factory=list)

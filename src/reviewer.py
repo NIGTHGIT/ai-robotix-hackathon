@@ -707,6 +707,7 @@ Requirements:
 11. `questions_for_authors`: specific questions grounded in actual evidence, stating what needs clarification, which evidence triggered it, and why it matters.
 12. `recommendation` ("Accept", "Minor revision", "Major revision", "Reject"), `confidence` ("High", "Medium", "Low" based on evidence strength), `recommendation_rationale`, `strengths`, `weaknesses`, and `audit_limitations`.
 13. {"A previous citation attempt failed deterministic grounding; repair citations using exact source substrings only. Reassess any claim for which recovered evidence is provided." if repair_invalid_citations else "Do not cite text outside the indexed chunks."}
+14. `reported_statistics`: ONLY when the paper explicitly gives two group frequencies with their denominators and a test statistic (Z, chi-square or Fisher), transcribe `frequencies`, `denominators`, `statistic`, `published_value`, `published_p`, `estimator_declared` and a literal `evidence_quote`. NEVER compute the statistic yourself and never invent a denominator; leave the list empty otherwise. The engine will recompute it and may ask the authors about an undeclared estimator.
 
 Indexed Evidence Chunks:
 {context_text}

@@ -126,6 +126,8 @@ def test_meigs_golden_checks_and_citations(tmp_path: Path) -> None:
     assert (paper_out / "report.json").is_file()
     import json
     dossier = json.loads((paper_out / "report.json").read_text())
+    generation = dossier.get("generation_metadata", {})
+    assert {"git_commit", "generated_at_utc", "command", "model", "engine_version", "input_hash"} <= set(generation)
     text = "\n".join(dossier["data_and_code_check"]["verified"] + dossier["data_and_code_check"]["failed"])
     assert "positive_LRs=[0.62, 1.04, 1.73]" in text
     assert "incident_diabetes_cases=255" in text

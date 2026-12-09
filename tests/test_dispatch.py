@@ -296,3 +296,45 @@ def test_correction_rewrites_subclaim_and_keeps_one_note_list():
     assert 'paper "The allele frequency was 0.45' in claim.recovery_note
 
 
+
+
+def test_z_recalculation_reaches_every_dossier_surface(tmp_path: Path):
+    import fitz
+
+    from data_checker import inspect_paper_assets
+    from indexer import index_paper_folder
+    from precision import finalize_dossier
+    from reviewer import render_dossier_markdown, review_paper_dry_run
+
+    paper = tmp_path / "paper"
+    paper.mkdir()
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text(
+        (72, 72),
+        "In the cohort, frequencies 0.50 (n=60) vs 0.16 (n=182) and Z publicado 2.44, p=0.014.",
+    )
+    doc.save(paper / "paper.pdf")
+    doc.close()
+
+    assets = inspect_paper_assets(paper)
+    assert assets["quantitative_checks"], "no QuantitativeCheck produced"
+    assert assets["metric_comparisons"], "no MetricComparison produced"
+    assert assets["author_questions"], "no estimator question produced"
+
+    chunks = index_paper_folder(paper)
+    dossier = review_paper_dry_run("synthetic", chunks, assets)
+    dossier = finalize_dossier(dossier, chunks, assets)
+
+    assert any("Two-proportion" in q.claim_or_metric for q in dossier.data_and_code_check.quantitative_checks)
+    assert dossier.metric_comparisons
+    assert any(record.outcome == "not_comparable" for record in dossier.verification_register.records)
+    assert any(f.finding_type == "apparent_discrepancy" for f in dossier.findings)
+    assert not any(f.finding_type == "confirmed_error" for f in dossier.findings)
+    estimator_questions = [q for q in dossier.questions_for_authors if "estimador" in q.lower()]
+    assert len(estimator_questions) == 1
+
+    markdown = render_dossier_markdown(dossier)
+    assert "Z_pooled=5.33" in markdown
+    assert "2.44" in markdown
+    assert "estimador" in markdown.lower()

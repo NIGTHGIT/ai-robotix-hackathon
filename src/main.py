@@ -18,7 +18,7 @@ from data_checker import inspect_paper_assets
 from decision import QUANTITATIVE_OUTCOMES, classify_metric_comparison
 from indexer import discover_paper_dirs, index_paper_folder, is_prohibited_assessment_file
 from models import ClaimCheck, CollectionSummary, DataCodeCheck, EvidenceChunk, ReportingGaps, ReviewDossier, RunManifest
-from precision import finalize_dossier
+from precision import apply_reported_statistics, finalize_dossier
 from reviewer import (
     build_collection_summary,
     classify_api_error,
@@ -63,6 +63,39 @@ def _load_dotenv(override: bool = False) -> None:
                     os.environ[key] = val
                 else:
                     os.environ.setdefault(key, val)
+
+
+def _git_commit() -> str:
+    """Current commit SHA read from .git without spawning a process."""
+    root = Path(__file__).resolve().parent.parent
+    git_dir = root / ".git"
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            ref_path = git_dir / head[5:]
+            if ref_path.is_file():
+                return ref_path.read_text(encoding="utf-8").strip()[:12]
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    if line.endswith(head[5:]):
+                        return line.split()[0][:12]
+        return head[:12]
+    except Exception:
+        return ""
+
+
+def _generation_metadata(model_name: str, use_dry_run: bool, input_hash: str) -> dict[str, object]:
+    """Verifiable provenance of one exported dossier."""
+    return {
+        "git_commit": _git_commit(),
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "command": " ".join(sys.argv),
+        "model": "dry-run" if use_dry_run else model_name,
+        "engine_version": ENGINE_VERSION,
+        "prompt_version": PROMPT_VERSION,
+        "input_hash": input_hash,
+    }
 
 
 def _hash_paper_dir(paper_dir: Path, model_name: str, use_dry_run: bool) -> str:
@@ -244,6 +277,7 @@ def _process_single_paper(
             audit_status="contingency",
         )
 
+    apply_reported_statistics(dossier, chunks, assets)
     t_ver0 = time.perf_counter()
     candidate = copy.deepcopy(dossier)
     dossier, stats = verify_dossier_grounding(dossier, chunks_by_id)
@@ -288,6 +322,7 @@ def _process_single_paper(
         "\n".join(c.model_dump_json() for c in chunks),
         encoding="utf-8",
     )
+    dossier.generation_metadata = _generation_metadata(model_name, use_dry_run, cache_key)
     dossier_json = dossier.model_dump_json(indent=2)
     markdown = render_dossier_markdown(dossier)
     (paper_out / "dossier.json").write_text(dossier_json, encoding="utf-8")

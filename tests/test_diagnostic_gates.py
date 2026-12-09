@@ -147,3 +147,77 @@ def test_simplex_skips_grouped_rows_but_not_frequency_column_names(tmp_path: Pat
     findings = _generic_csv_checks(allele, "allele.csv", executions=executions)
     assert any(e["operation"] == "simplex_sum" for e in executions)
     assert not any(item.startswith("PROBLEM:") for item in findings)
+
+
+def test_reported_statistics_are_grounded_before_dispatch():
+    from models import ReportedStatisticInput
+    from precision import apply_reported_statistics
+
+    text = "APOE-e4 frequency was 0.50 in 30 affected and 0.16 in 91 controls (Z = 2.44, P = 0.014)."
+    chunk = EvidenceChunk(
+        chunk_id="p::paper::p4::c0",
+        paper_id="p",
+        source_file="paper.pdf",
+        source_type="pdf",
+        page=4,
+        section="Results",
+        text=text,
+    )
+    dossier = ReviewDossier(
+        paper_id="synthetic",
+        summary="s",
+        main_claims=["c"],
+        evidence_check=[],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(),
+        questions_for_authors=[],
+        recommendation="Minor revision",
+        confidence="Low",
+        recommendation_rationale="r",
+        reported_statistics=[
+            ReportedStatisticInput(
+                statistic="z",
+                published_value=2.44,
+                published_p=0.014,
+                frequencies=[0.50, 0.16],
+                denominators=[30, 91],
+                evidence_quote=text,
+            )
+        ],
+    )
+    assets: dict = {}
+    apply_reported_statistics(dossier, [chunk], assets)
+    assert assets["quantitative_checks"]
+    assert assets["metric_comparisons"]
+    assert assets["author_questions"]
+    assert assets["executions"]
+
+    dossier.reported_statistics[0].evidence_quote = "invented quote not in the paper"
+    empty: dict = {}
+    apply_reported_statistics(dossier, [chunk], empty)
+    assert not empty
+
+
+def test_insufficient_sample_info_is_not_clarified():
+    from models import SampleSizeInvestigation
+    from precision import classify_sample_discrepancies
+
+    dossier = ReviewDossier(
+        paper_id="synthetic",
+        summary="s",
+        main_claims=["c"],
+        evidence_check=[],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(),
+        questions_for_authors=[],
+        recommendation="Minor revision",
+        confidence="Low",
+        recommendation_rationale="r",
+        sample_size_investigations=[
+            SampleSizeInvestigation(sample_size="30", population="affected", analysis_use="allele frequency", assessment="insufficient_info"),
+            SampleSizeInvestigation(sample_size="91", population="controls", analysis_use="allele frequency", assessment="insufficient_info"),
+        ],
+    )
+    classify_sample_discrepancies(dossier)
+    assert dossier.sample_discrepancies
+    assert dossier.sample_discrepancies[0].classification == "possible_discrepancy"

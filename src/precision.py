@@ -1336,11 +1336,20 @@ def _finding_from_economic(item: EconomicAnalysisItem) -> Finding | None:
 def _finding_from_recovery(rec: EvidenceRecovery) -> Finding | None:
     if rec.outcome not in {"no_evidence", "insufficient_evidence"}:
         return None
+    verified_citations = [c for c in rec.candidate_citations if c.verified]
+    # The paper's own abstract/title cannot be the evidence that evidence is absent.
+    usable_citations = [
+        c
+        for c in verified_citations
+        if not any(key in (c.location or "").lower() for key in ("abstract", "title"))
+    ]
+    if verified_citations and not usable_citations:
+        return None
     return Finding(
         finding_type="insufficient_evidence",
         statement=f"Sin evidencia verificable para la afirmación: {rec.claim_text[:180]}",
         evidence_source="Búsqueda adicional en todo el artículo, figuras, tablas y suplementos",
-        citations=[c for c in rec.candidate_citations if c.verified],
+        citations=usable_citations,
         severity="low",
         confidence="Low",
         explanation=rec.explanation,
@@ -1549,6 +1558,101 @@ def _validated_finding(finding: Finding) -> Finding:
     return finding
 
 
+def _reapply_evidence_floor(dossier: ReviewDossier, chunks_by_id: dict[str, Any]) -> ReviewDossier:
+    """Re-apply the abstract/introduction and tabular-statistic caps after recovery.
+
+    Recovery can restore a literal citation and mark a claim Verified after the
+    verifier's gate already ran. The same floor must hold on the final dossier,
+    otherwise a claim supported only by the paper's own abstract (or by a table
+    without the statistic) reappears as Verified.
+    """
+    from verifier import _asserts_result
+
+    def summary_section(section: str) -> bool:
+        low = (section or "").lower()
+        return "abstract" in low or "introduction" in low
+
+    def cited_text(citations: list[Any]) -> str:
+        return " ".join(
+            (chunks_by_id[cit.chunk_id].text if cit.chunk_id in chunks_by_id else "")
+            for cit in citations
+        ).lower()
+
+    for check in dossier.evidence_check or []:
+        entries = [(check, check.citations or [], check.claim_text)]
+        entries += [(sub, sub.citations or [], sub.text) for sub in (check.subclaims or [])]
+        changed_sub = False
+        for entry, citations, text in entries:
+            valid = [cit for cit in citations if cit.verified]
+            if not valid or entry.verdict != "Verified":
+                continue
+            sections = [
+                (chunks_by_id[cit.chunk_id].section or "")
+                for cit in valid
+                if cit.chunk_id in chunks_by_id
+            ]
+            if _asserts_result(text) and sections and all(summary_section(s) for s in sections):
+                entry.verdict = "Cannot be assessed"
+                if hasattr(entry, "scientific_status"):
+                    entry.scientific_status = "INSUFFICIENT_EVIDENCE"
+                entry.rationale = f"{entry.rationale} [El resumen/introducción no es evidencia de los resultados.]"
+                changed_sub = changed_sub or entry is not check
+                continue
+            asserts_significance = any(
+                key in (text or "").lower()
+                for key in ("significant", "p-value", "p value", "p<", "p <", "p=")
+            )
+            if not asserts_significance:
+                continue
+            sources = [
+                chunks_by_id[cit.chunk_id].source_type
+                for cit in valid
+                if cit.chunk_id in chunks_by_id
+            ]
+            evidence_text = cited_text(valid)
+            has_statistic = any(
+                token in evidence_text
+                for token in ("z=", "z =", "chi", "p=", "p <", "p<", "fisher", "odds ratio", "hazard ratio")
+            )
+            if sources and all(source in {"csv", "excel"} for source in sources) and not has_statistic:
+                entry.verdict = "Cannot be assessed"
+                if hasattr(entry, "scientific_status"):
+                    entry.scientific_status = "INSUFFICIENT_EVIDENCE"
+                entry.rationale = f"{entry.rationale} [La tabla citada no contiene el estadístico de significación.]"
+                changed_sub = changed_sub or entry is not check
+        if changed_sub and check.subclaims:
+            _rollup_composite_verdict(check)
+    return dossier
+
+
+def apply_reported_statistics(
+    dossier: ReviewDossier,
+    chunks: Iterable[Any],
+    assets: dict[str, object],
+) -> None:
+    """Ground the LLM-extracted statistic inputs and hand them to the dispatcher.
+
+    The model only transcribes figures; the recomputation, the possible
+    inconsistency and the estimator question are produced deterministically.
+    A quote that is not literal in an indexed chunk is discarded.
+    """
+    from dispatch import collect, dispatch_reported_statistics
+    from verifier import verify_quote_in_chunk
+
+    chunk_list = list(chunks)
+    grounded: list[tuple[Any, str]] = []
+    for item in dossier.reported_statistics or []:
+        quote = (item.evidence_quote or "").strip()
+        if not quote:
+            continue
+        chunk = next((candidate for candidate in chunk_list if verify_quote_in_chunk(quote, candidate)), None)
+        if chunk is None:
+            continue
+        grounded.append((item, f"{chunk.source_file} {_location(chunk)}"))
+    for item, source in grounded:
+        collect(assets, dispatch_reported_statistics([item], source=source))
+
+
 def classify_findings(dossier: ReviewDossier) -> ReviewDossier:
     """Build a single, classified findings register without mixing limitations and errors."""
     from decision import classify_metric_comparison, classify_quantitative_check
@@ -1574,6 +1678,18 @@ def classify_findings(dossier: ReviewDossier) -> ReviewDossier:
     def keep_finding(finding: Finding) -> bool:
         """Keep only discrepancies that are same-magnitude and traceable to a confirmed result."""
         if "columns sum to one" in finding.statement.lower() and not has_simplex_check:
+            return False
+        # An "absence of evidence" finding cannot rest on the very abstract/title
+        # citation it says is insufficient.
+        if (
+            finding.finding_type == "insufficient_evidence"
+            and finding.citations
+            and all(
+                "abstract" in (citation.location or "").lower() or "title" in (citation.location or "").lower()
+                for citation in finding.citations
+            )
+            and "sin evidencia verificable" in finding.statement.lower()
+        ):
             return False
         if finding.finding_type not in {"confirmed_error", "confirmed_contradiction", "apparent_discrepancy"}:
             return True
@@ -2705,7 +2821,12 @@ def classify_sample_discrepancies(dossier: ReviewDossier) -> ReviewDossier:
         ]
     )
     has_confirmed = any(item.assessment == "mismatch" for item in items)
-    has_different_pops = all(bool(item.analysis_use or item.subcohort or item.exclusions) for item in items)
+    # analysis_use alone is not proof of a different population: only a
+    # documented subcohort/exclusion (or an explicit different_populations
+    # assessment) can turn insufficient_info into "clarified".
+    has_different_pops = all(bool(item.subcohort or item.exclusions) for item in items) and any(
+        bool(item.subcohort or item.exclusions) for item in items
+    )
 
     classification: str
     if has_confirmed:
@@ -4869,6 +4990,7 @@ def finalize_dossier(
     recover_subclaim_evidence(dossier, chunk_list)
     consolidate_recovery_registry(dossier)
     validate_dossier_consistency(dossier, chunk_list)
+    _reapply_evidence_floor(dossier, chunks_by_id)
     extract_corrections(dossier, chunk_list)
     classify_findings(dossier)
     derive_questions_from_findings(dossier)
