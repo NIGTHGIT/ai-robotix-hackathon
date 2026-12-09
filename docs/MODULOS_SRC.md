@@ -227,7 +227,9 @@ Regla de diseño: `decision.py` importa **solo** `models.py`, así que no crea c
 
 *Última actualización: commit `015cb80` + este documento.*
 
-> **FASE 2 del agente (posterior a este documento):** se añade el paquete
-> `src/tools/` con `contract.py`, `registry.py`, `executor.py` y `builtin.py`.
-> El diseño está en [`ARQUITECTURA_AGENTE.md`](ARQUITECTURA_AGENTE.md). Los 19
-> módulos raíz descritos arriba no cambian.
+> **FASE 2–3 del agente (posterior a este documento):** se añade el paquete
+> `src/tools/` con `contract.py`, `registry.py`, `executor.py` y `builtin.py`,
+> más `src/planner.py` (AuditPlan y validación) y `src/orchestrator.py`
+> (ejecución acotada). El diseño está en
+> [`ARQUITECTURA_AGENTE.md`](ARQUITECTURA_AGENTE.md). Los 19 módulos raíz
+> descritos arriba no cambian.

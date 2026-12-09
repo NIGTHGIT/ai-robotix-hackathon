@@ -70,7 +70,7 @@ def _cache_key(request: ToolRequest, version: str, fingerprint: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _missing_evidence(request: ToolRequest, context: ToolContext, required: list[str]) -> list[str]:
+def missing_evidence(request: ToolRequest, context: ToolContext, required: list[str]) -> list[str]:
     missing: list[str] = []
     for token in required:
         if token == "chunk_id":
@@ -138,7 +138,7 @@ def execute(request: ToolRequest, context: ToolContext) -> ToolResult:
     if errors:
         return ToolResult(tool_id=spec.tool_id, tool_version=spec.version, status="invalid_parameters", limitations=errors)
 
-    missing = _missing_evidence(request, context, spec.required_evidence)
+    missing = missing_evidence(request, context, spec.required_evidence)
     if missing:
         return ToolResult(
             tool_id=spec.tool_id,
