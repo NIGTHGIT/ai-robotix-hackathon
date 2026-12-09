@@ -605,6 +605,7 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
         "executions": [],
         "quantitative_checks": [],
         "author_questions": [],
+        "tables": [],
     }
     tabular_objects: list[dict] = []
 
@@ -644,6 +645,7 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                 category_counts = extract_category_counts(header, rows[1:], source=rel)
                 if category_counts:
                     tabular_objects.append(category_counts)
+                report["tables"].append({"headers": header, "rows": rows[1:201], "source": rel})
             except Exception as exc:
                 report["unreadable_or_binary"].append(f"presente pero no legible: {rel} ({exc}); las afirmaciones que dependen de él quedan como Cannot be assessed.")
 
@@ -704,6 +706,9 @@ def inspect_paper_assets(paper_dir: Path) -> dict[str, list[str]]:
                         )
                         if category_counts:
                             tabular_objects.append(category_counts)
+                        report["tables"].append(
+                            {"headers": header_row, "rows": data_rows[:200], "source": f"{rel} [{s_name}]"}
+                        )
                         low_hdrs = [h.lower() for h in header_row]
                         # A. Cohort / group / stage breakdown
                         grp_idx = next((i for i, h in enumerate(low_hdrs) if any(k in h for k in ("tumor type", "group", "cohort", "diagnosis"))), None)

@@ -71,6 +71,14 @@ def validate_dossier(dossier: ReviewDossier, paper_dir: Path) -> list[str]:
         if missing:
             problems.append(f"generation metadata missing keys: {missing}")
 
+    if dossier.audit_plan:
+        plan_steps = dossier.audit_plan.get("steps") or []
+        if plan_steps and not dossier.tool_executions and not dossier.tools_not_applicable:
+            problems.append("audit_plan has steps but no tool execution or not-applicable reason was recorded")
+        for tool in dossier.tool_executions:
+            if tool.get("status") == "ok" and not tool.get("execution_id"):
+                problems.append(f"tool {tool.get('tool_id')}: ok result without execution_id")
+
     for check in dossier.evidence_check or []:
         expected, _, _ = aggregate_claim_verdict(check)
         if check.verdict != expected:

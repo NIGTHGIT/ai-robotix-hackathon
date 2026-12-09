@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from agent import run_agent_plan
 from data_checker import inspect_paper_assets
 from decision import QUANTITATIVE_OUTCOMES, classify_metric_comparison
 from indexer import discover_paper_dirs, index_paper_folder, is_prohibited_assessment_file
@@ -136,6 +137,7 @@ def _process_single_paper(
     model_name: str,
     use_dry_run: bool,
     use_cache: bool,
+    agent_plan: bool = False,
 ) -> tuple[ReviewDossier, dict[str, float | None], float, dict[str, object]]:
     """Index, inspect, review, verify, cache, and export one paper."""
     paper_started = time.perf_counter()
@@ -277,6 +279,8 @@ def _process_single_paper(
             audit_status="contingency",
         )
 
+    if agent_plan:
+        run_agent_plan(paper_id, dossier, chunks, assets)
     apply_reported_statistics(dossier, chunks, assets)
     t_ver0 = time.perf_counter()
     candidate = copy.deepcopy(dossier)
@@ -356,6 +360,7 @@ def run_pipeline(
     dry_run: bool = False,
     use_cache: bool = False,
     max_concurrency: int | None = None,
+    agent_plan: bool = False,
 ) -> dict[str, object]:
     """Index, review, ground-verify, and export dossiers for all papers concurrently."""
     provider = resolve_provider(model_name)
@@ -382,7 +387,7 @@ def run_pipeline(
 
     with ThreadPoolExecutor(max_workers=conc, thread_name_prefix="paper-audit") as pool:
         futures = [
-            pool.submit(_process_single_paper, p_dir, out_dir, model_name, use_dry_run, use_cache)
+            pool.submit(_process_single_paper, p_dir, out_dir, model_name, use_dry_run, use_cache, agent_plan)
             for p_dir in paper_dirs
         ]
         results = [future.result() for future in futures]
@@ -395,7 +400,7 @@ def run_pipeline(
             if usage.get("is_contingency") and usage.get("is_transient_error"):
                 time.sleep(5.0)
                 r_dossier, r_stats, r_sec, r_usage = _process_single_paper(
-                    paper_dirs[idx], out_dir, model_name, use_dry_run, use_cache=False
+                    paper_dirs[idx], out_dir, model_name, use_dry_run, use_cache=False, agent_plan=agent_plan
                 )
                 r_usage["retries"] = int(usage.get("retries", 0)) + int(r_usage.get("retries", 0)) + 1
                 r_usage["retry_wait_seconds"] = round(
@@ -1011,6 +1016,7 @@ def main() -> None:
     parser.add_argument("--use-cache", action="store_true", help="Enable disk hash cache")
     parser.add_argument("--bench", action="store_true", help="Sequential no-cache benchmark and update RUN_DETAILS.md")
     parser.add_argument("--fetch-cited-data", action="store_true", help="Opt-in download of public cited accessions (off by default)")
+    parser.add_argument("--agent-plan", action="store_true", help="Enable the extensible audit-agent plan (off by default)")
     args = parser.parse_args()
 
     prov = resolve_provider(args.model)
@@ -1029,6 +1035,7 @@ def main() -> None:
         dry_run=args.dry_run,
         use_cache=False if args.bench else args.use_cache,
         max_concurrency=1 if args.bench else None,
+        agent_plan=args.agent_plan,
     )
     if args.bench:
         write_bench_report(meta, Path(__file__).resolve().parent.parent / "RUN_DETAILS.md")

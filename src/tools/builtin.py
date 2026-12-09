@@ -20,7 +20,7 @@ from recompute import (
     summary_stats,
 )
 from tools.contract import ToolRequest, ToolResult, ToolSpec
-from tools.registry import register
+from tools.registry import get, register
 
 _ARRAY = {"type": "array"}
 _OBJECT_ARRAY = {"type": "array", "items": {"type": "object"}}
@@ -328,6 +328,9 @@ def register_all() -> list[str]:
     """Register every built-in adapter once; returns the registered ids."""
     registered: list[str] = []
     for spec, factory in _SPECS:
+        if get(spec.tool_id) is not None:
+            registered.append(spec.tool_id)
+            continue
         register(spec, factory)
         registered.append(spec.tool_id)
     return registered

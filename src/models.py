@@ -1351,6 +1351,11 @@ class ReviewDossier(BaseModel):
     # Filled by the pipeline (never by the model): commit, UTC timestamp,
     # command, model and input hash that produced this dossier.
     generation_metadata: dict[str, object] = Field(default_factory=dict)
+    # Agent layer (FASE 4): the validated plan, the tools that actually ran and
+    # the tools that did not apply. Filled by the pipeline, never by the model.
+    audit_plan: dict[str, object] | None = None
+    tool_executions: list[dict[str, object]] = Field(default_factory=list)
+    tools_not_applicable: list[dict[str, str]] = Field(default_factory=list)
     # Inputs the model transcribed from the paper for a deterministic
     # recalculation (frequencies, n, published statistic). The engine, not the
     # model, computes the result.
