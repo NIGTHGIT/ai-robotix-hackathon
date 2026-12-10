@@ -410,7 +410,6 @@ export function App() {
         </label>
         {authError && <p role="alert" className="text-sm text-destructive">{authError}</p>}
         <Button type="submit" disabled={!openAiKey.trim() || authBusy} className="w-full">{authBusy ? "Validando…" : "Validar y entrar"}</Button>
-        <p className="text-xs text-muted-foreground">No incluyas esta clave en el repositorio ni en tu Writeup.</p>
       </form>
     </main>
   );
