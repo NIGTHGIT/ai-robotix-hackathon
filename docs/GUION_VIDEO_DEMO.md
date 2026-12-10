@@ -40,7 +40,7 @@ Duración sugerida: 2–3 minutos. Graba la interfaz en español o inglés; amba
 
 ## 2:20–2:40 | Colección y reproducibilidad
 
-**En pantalla:** colección terminada, resumen global; después README y `RUN_DETAILS.md`.
+**En pantalla:** colección terminada, resumen global; después README (resultados medidos y "Cómo reproducir").
 
 **Voz:** «Al completar la colección, se genera un resumen transversal. El repositorio incluye instrucciones de instalación y ejecución en un comando, el modelo y proveedor, el costo y tiempo medidos, y un fallo documentado con su corrección. En esta prueba de cinco artículos, la corrida pagada tomó 94,8 segundos de pared y el costo estimado fue USD 0,102502; el tiempo y el costo dependen del proveedor».
 

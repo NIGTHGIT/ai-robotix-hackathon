@@ -21,7 +21,7 @@ RUN python -m pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
 COPY --from=frontend-build /build/frontend/dist/ ./frontend/dist/
-COPY README.md RUN_DETAILS.md ./
+COPY README.md ./
 
 RUN useradd --system --uid 10001 --create-home paperaudit \
     && mkdir -p /app/outputs /app/uploads \

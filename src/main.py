@@ -1056,7 +1056,7 @@ def run_pipeline(
 
 
 def write_bench_report(meta: dict[str, object], dest_path: Path) -> None:
-    """Write measured per-paper benchmark table, averages, and totals to RUN_DETAILS.md."""
+    """Write measured per-paper benchmark table, averages, and totals to a Markdown file."""
     from datetime import datetime, timezone
 
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -1137,7 +1137,7 @@ def main() -> None:
         help="Fast LLM mode: one review pass, at most one request retry, no whole-paper timeout retry",
     )
     parser.add_argument("--use-cache", action="store_true", help="Enable disk hash cache")
-    parser.add_argument("--bench", action="store_true", help="Sequential no-cache benchmark and update RUN_DETAILS.md")
+    parser.add_argument("--bench", action="store_true", help="Sequential no-cache benchmark and write outputs/bench_details.md")
     parser.add_argument("--fetch-cited-data", action="store_true", help="Opt-in download of public cited accessions (off by default)")
     parser.add_argument("--agent-plan", action="store_true", help="Enable the extensible audit-agent plan (off by default)")
     args = parser.parse_args()
@@ -1162,7 +1162,7 @@ def main() -> None:
         fast_mode=args.fast,
     )
     if args.bench:
-        write_bench_report(meta, Path(__file__).resolve().parent.parent / "RUN_DETAILS.md")
+        write_bench_report(meta, args.out / "bench_details.md")
     print(json.dumps(meta, indent=2))
 
 

@@ -20,7 +20,6 @@ ai-robotix-hackathon/
 ├── requirements.txt                # Dependencias fijadas (google-genai, pydantic, pymupdf, openpyxl, xlrd, pytest)
 ├── README.md                       # Documentación técnica y guía de uso
 ├── FAILURE.md                      # Fallo real observado en el verificador de citas y su mitigación
-├── RUN_DETAILS.md                  # Métricas medidas (tiempos, tokens, costo USD y versiones)
 ├── VIDEO_SCRIPT.md                 # Guion de presentación (3–4 min)
 ├── collection -> data/...          # Enlace/carpeta de entrada para la colección
 ├── src/
@@ -84,7 +83,7 @@ No delega la aritmética al LLM; ejecuta comprobaciones en Python puro:
 Aplica grounding determinista y conserva solo citas que puedan verificarse contra el material indexado:
 - `verify_quote_in_chunk`: normaliza espacios, mayúsculas y guiones de salto de línea en PDFs y exige que `evidence_quote` sea **subcadena literal** del `chunk.text` citado (rechazando coincidencias aproximadas).
 - `verify_dossier_grounding`: si la cita aparece en otro fragmento de ubicación única, corrige el `chunk_id`; para PDFs también verifica citas exactas que cruzan ventanas de contexto, reconstruyendo una página solo desde texto literal solapado. Puede reconstruir citas con puntos suspensivos solo si sus segmentos están en orden dentro de una fuente única. Si la ubicación es ambigua o el texto no aparece literalmente, no valida la cita.
-- Este control reduce referencias no localizables, pero no garantiza que la evidencia realmente sustente la interpretación científica. La última corrida completa verificó 26/50 citas (52%); véase [`RUN_DETAILS.md`](RUN_DETAILS.md).
+- Este control reduce referencias no localizables, pero no garantiza que la evidencia realmente sustente la interpretación científica. La última corrida completa verificó 26/50 citas (52%); véase [Tiempo y costo por paper](#tiempo-y-costo-por-paper-medidos).
 
 ### 6) Orquestador CLI asíncrono y caché ([`src/main.py`](src/main.py))
 - Ejecuta todos los papers en paralelo (`asyncio` + `asyncio.to_thread`, concurrencia máxima `5`).
@@ -162,7 +161,7 @@ En Windows PowerShell, activa el entorno con `.venv\Scripts\Activate.ps1` y defi
 # Modo offline (--dry-run, sin API key)
 make run COLLECTION=./collection DRY_RUN=--dry-run
 
-# Benchmark secuencial sin caché (actualiza RUN_DETAILS.md con tabla medida)
+# Benchmark secuencial sin caché (escribe outputs/bench_details.md con la tabla medida)
 make bench COLLECTION=./collection
 
 # Benchmark reproducible: 3 repeticiones del mismo conjunto y configuración
@@ -236,7 +235,7 @@ Dokploy permite configurar el dominio de Compose desde su interfaz y enrutar al 
 ## 6. Documentación adicional
 
 - **Tests (`pytest -v`)**: la suite está en `tests/`; ejecutar localmente después de instalar `requirements.txt`.
-- Ver [`RUN_DETAILS.md`](RUN_DETAILS.md) (tabla medida por paper), [`FAILURE.md`](FAILURE.md), [`docs/DOCUMENTED_FAILURE.md`](docs/DOCUMENTED_FAILURE.md) (fallo real documentado), [`docs/FASE_15_AUDITORIA_VERIFICACION.md`](docs/FASE_15_AUDITORIA_VERIFICACION.md) (auditoría de grounding y consistencia de métricas), [`docs/FASE_16_PROCEDENCIA_BENCHMARK.md`](docs/FASE_16_PROCEDENCIA_BENCHMARK.md) (procedencia estructurada y benchmark reproducible), [`docs/FASE_17_AUDITORIA.md`](docs/FASE_17_AUDITORIA.md) (motor de decisión y consistencia de evidencias) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).
+- Ver [`FAILURE.md`](FAILURE.md), [`docs/DOCUMENTED_FAILURE.md`](docs/DOCUMENTED_FAILURE.md) (fallo real documentado), [`docs/FASE_15_AUDITORIA_VERIFICACION.md`](docs/FASE_15_AUDITORIA_VERIFICACION.md) (auditoría de grounding y consistencia de métricas), [`docs/FASE_16_PROCEDENCIA_BENCHMARK.md`](docs/FASE_16_PROCEDENCIA_BENCHMARK.md) (procedencia estructurada y benchmark reproducible), [`docs/FASE_17_AUDITORIA.md`](docs/FASE_17_AUDITORIA.md) (motor de decisión y consistencia de evidencias) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).
 
 ---
 
@@ -273,6 +272,35 @@ Solo un hallazgo **confirmado** cuenta para la severidad: una `apparent_discrepa
 
 ### Tiempo y costo por paper (medidos)
 
-Última corrida pagada completa documentada en [`RUN_DETAILS.md`](RUN_DETAILS.md): cinco artículos con `gpt-4.1-mini`, concurrencia 5, **94.8 s de pared** y costo estimado **$0.102502** (≈**$0.020500 por paper**). El costo se calcula con los tokens medidos por el proveedor y el precio configurado del modelo ($0.40/1M tokens de entrada, $1.60/1M de salida); puede cambiar si cambia la tarifa. La comparación con OpenCode es una heurística léxica revisable, no una calificación del jurado. El registro incluye métricas, limitaciones y un fallo documentado de cita/valor.
+Corrida pagada más reciente: 9 de diciembre de 2026 (America/Santo_Domingo), cinco artículos de la colección inicial, `gpt-4.1-mini` mediante Chat Completions, prompt `2026-12-09.phase6.v1`, concurrencia 5 y límite de costo USD 0,20. Resultado: 5/5 dossiers sin fallos, 5 llamadas aceptadas, 10 intentos HTTP, 0 reintentos y 0 respuestas 429.
+
+- **Tiempo de pared:** 94,8 s (suma de tiempos individuales: 438,222 s).
+- **Tokens medidos por la API:** 141.593 de entrada y 28.665 de salida.
+- **Costo estimado:** USD 0,102502 total (≈USD 0,020500 por artículo), calculado con $0,40/1M tokens de entrada y $1,60/1M de salida. Puede cambiar si cambia la tarifa.
+- **Citas:** texto localizado 47/57 (82,5%); ubicación correcta 54/57 (94,7%); archivo correcto 55/57 (96,5%); cita pertinente a la afirmación 44/57 (77,2%). Son controles automáticos, no una certificación humana.
+- **Afirmaciones:** 30 en total; 24 `Verified` y 6 `Cannot be assessed`; 0 `Contradicted`. En 20/30 el verificador encontró evidencia citada que respalda el reclamo completo.
+
+| Paper | Tiempo individual | Costo estimado | Citas verificadas / total |
+|---|---:|---:|---:|
+| 01 Meigs 2008 | 92,406 s | USD 0,020079 | 10/14 |
+| 02 Cohen 2018 | 94,462 s | USD 0,023128 | 7/8 |
+| 03 Strittmatter 1993 | 81,492 s | USD 0,017827 | 9/15 |
+| 04 Parsons 2008 | 88,379 s | USD 0,020649 | 9/14 |
+| 05 Mathys 2019 | 81,483 s | USD 0,020818 | 7/7 |
+
+La comparación con OpenCode es una heurística léxica revisable (emparejamiento por términos y números), no una calificación del jurado: en la última comparación se emparejaron 18/35 afirmaciones y 9/41 hallazgos.
+
+**Fallo documentado y corrección:** en la subafirmación C1 de Meigs el texto afirmaba OR 1,12 e IC 1,07–1,17, pero la cita de la Table 3 decía OR 1,11 e IC 1,05–1,17. La primera pasada marcó la cita como pertinente sin detectar la diferencia; se corrigió la verificación numérica para degradar la subafirmación a `Cannot be assessed`, quitar los números no respaldados y evitar que una cita genérica la promoviera de nuevo. Se añadió una prueba de regresión; el detalle está en [`FAILURE.md`](FAILURE.md) y [`docs/DOCUMENTED_FAILURE.md`](docs/DOCUMENTED_FAILURE.md).
+
+### Cómo reproducir
+
+Desde la raíz del repositorio, con Python y las dependencias de `requirements.txt` instaladas y la clave en el entorno (no en el repositorio):
+
+```bash
+MAX_RUN_COST_USD=0.20 PAPERAUDIT_CONCURRENCY=5 PAPERAUDIT_MAX_RETRIES=2 \
+  PYTHONPATH=src python src/main.py --collection ./collection --out outputs/run
+```
+
+El modo web solicita y valida la clave al entrar y la exige para iniciar. El pipeline usa `OPENAI_API_KEY`; no copies claves al código, a GitHub ni al Writeup.
 
 Guion de demostración en español, alineado con el flujo y los entregables del hackathon: [`docs/GUION_VIDEO_DEMO.md`](docs/GUION_VIDEO_DEMO.md).
