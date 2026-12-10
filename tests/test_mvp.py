@@ -344,6 +344,13 @@ def test_resolve_provider_openai_and_gemini(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("GEMINI_API_KEY", "gem-test")
     assert resolve_provider("gpt-4.1-mini") == "openai"
     assert resolve_provider("gemini-3.5-flash-lite") == "gemini"
+    # The model name alone identifies OpenAI even before the per-request key is
+    # injected into the environment (web UI labels the run before that point).
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    assert resolve_provider("gpt-4.1-mini") == "openai"
+    assert resolve_provider("openai/gpt-4o") == "openai"
+    assert resolve_provider("gemini-3.5-flash-lite") == "gemini"
     monkeypatch.setenv("PAPERAUDIT_PROVIDER", "openai")
     assert resolve_provider("anything") == "openai"
 

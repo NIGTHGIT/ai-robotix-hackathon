@@ -480,7 +480,7 @@ def resolve_provider(model_name: str | None = None) -> str:
     if explicit in {"openai", "gemini"}:
         return explicit
     m = (model_name or "").strip().lower()
-    if m.startswith(("gpt-", "o1-", "o3-", "o4-")) and os.environ.get("OPENAI_API_KEY"):
+    if m.startswith(("gpt-", "o1-", "o3-", "o4-")) or "/gpt-" in m:
         return "openai"
     if os.environ.get("OPENAI_API_KEY") and not os.environ.get("GEMINI_API_KEY"):
         return "openai"
