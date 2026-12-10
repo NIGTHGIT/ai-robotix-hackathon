@@ -21,7 +21,6 @@ ai-robotix-hackathon/
 ├── README.md                       # Documentación técnica y guía de uso
 ├── FAILURE.md                      # Fallo real observado en el verificador de citas y su mitigación
 ├── VIDEO_SCRIPT.md                 # Guion de presentación (3–4 min)
-├── collection -> data/...          # Enlace/carpeta de entrada para la colección
 ├── src/
 │   ├── models.py                   # Esquemas Pydantic (EvidenceChunk, Citation, ClaimCheck, ReviewDossier, CollectionSummary)
 │   ├── indexer.py                  # Indexador con proveniencia exacta (PDF, OCR fallback, CSV, Excel, .Rd, código)

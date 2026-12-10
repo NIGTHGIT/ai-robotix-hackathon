@@ -11,4 +11,5 @@ frontend/node_modules/
 *.egg-info/
 
 collection/
+/collection
 frontend/tsconfig.tsbuildinfo
