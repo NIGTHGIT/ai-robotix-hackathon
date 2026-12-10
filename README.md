@@ -130,28 +130,59 @@ La CLI lee las claves desde variables de entorno (nunca las incluyas en el repos
 
 > **Nota sobre los datos**: Por las reglas de la competición, los artículos de prueba no se redistribuyen en este repositorio. Coloca tu carpeta de colección en `./collection` (un subdirectorio por paper con `paper.pdf` y opcionalmente `data/`, `supplements/`, `code/`, `README.md` y correcciones o erratas suministradas). El sistema no busca evaluaciones externas; las correcciones o erratas incluidas en la carpeta suministrada sí pueden usarse, conforme a la aclaración oficial del host.
 
-### Cómo lo usan los jueces
+### Docker (recomendado — Windows, Linux y macOS)
 
-El repositorio contiene solo el código: la colección de papers no viaja en Git. Para probarlo desde cero:
+La única dependencia es Docker Desktop (Windows/macOS) o Docker Engine con Compose v2 (Linux). No hace falta instalar Python ni Node, ni crear un `.env`: la imagen compila el frontend y la interfaz solicita la clave OpenAI al entrar.
 
 ```bash
 git clone https://github.com/NIGTHGIT/ai-robotix-hackathon.git
 cd ai-robotix-hackathon
-mkdir collection
-# colocar ahí un subdirectorio por paper, o descomprimir el ZIP de Kaggle
-make run COLLECTION=./collection
+docker compose -f compose.yaml -f compose.local.yaml up --build -d
 ```
 
-También pueden apuntar `COLLECTION` directamente a donde descompriman los papers (por ejemplo `./data/AI_Robotix_Hackathon_Papers`) o subir una carpeta/ZIP desde la interfaz web, que es la ruta recomendada para la demo. En ambos casos se necesita una clave `OPENAI_API_KEY` válida, salvo que se use `--dry-run`.
+Abre **http://127.0.0.1:8765**. Si el puerto está ocupado, elige otro antes del comando:
 
-### Instalación y ejecución en un comando
+- Linux/macOS: `PAPERAUDIT_LOCAL_PORT=18765 docker compose -f compose.yaml -f compose.local.yaml up --build -d`
+- Windows PowerShell: `$env:PAPERAUDIT_LOCAL_PORT="18765"; docker compose -f compose.yaml -f compose.local.yaml up --build -d`
+
+Comandos de operación:
+
+```bash
+docker compose -f compose.yaml -f compose.local.yaml ps
+docker compose -f compose.yaml -f compose.local.yaml logs -f paperaudit
+docker compose -f compose.yaml -f compose.local.yaml down
+```
+
+Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios. El healthcheck consulta `/api/status`.
+
+### Cómo lo usan los jueces
+
+El repositorio contiene solo el código: la colección de papers no viaja en Git. Desde cero, la ruta recomendada es Docker + subida por la interfaz:
+
+1. Clona y levanta el contenedor con los comandos de arriba.
+2. Abre `http://127.0.0.1:8765`, introduce una clave `OPENAI_API_KEY` válida y sube una carpeta o ZIP con los papers.
+3. Ejecuta la auditoría y abre el dossier y el inspector de evidencia.
+
+Para la CLI (requiere la instalación manual de la siguiente sección), crea la colección o apunta `COLLECTION` a los papers descomprimidos:
+
+```bash
+mkdir collection   # un subdirectorio por paper, o descomprimir el ZIP de Kaggle
+make run COLLECTION=./collection
+make run COLLECTION=./data/AI_Robotix_Hackathon_Papers   # alternativa
+make run COLLECTION=./collection DRY_RUN=--dry-run       # sin clave
+```
+
+La clave `OPENAI_API_KEY` solo es obligatoria sin `--dry-run`. No subas los papers del hackathon al repositorio público.
+
+### Instalación manual (alternativa sin Docker)
+
+Con Python 3.13 y las dependencias de `requirements.txt` (Node 24 solo si recompilas el frontend):
+
 ```bash
 pip install -r requirements.txt && export OPENAI_API_KEY="tu_clave" && make run COLLECTION=./collection
 ```
 
-### Instalación reproducible desde la terminal
-
-Desde la raíz del repositorio, en Linux/macOS:
+Instalación reproducible en Linux/macOS:
 
 ```bash
 python3 -m venv .venv
@@ -163,13 +194,16 @@ PAPERAUDIT_CONCURRENCY=5 PYTHONPATH=src python src/main.py \
   --collection ./collection --out ./outputs/demo
 ```
 
-En Windows PowerShell, activa el entorno con `.venv\Scripts\Activate.ps1` y define la clave con `$env:OPENAI_API_KEY="tu_clave"`; el resto del comando Python es el mismo. Descarga la colección desde la pestaña Data de Kaggle y descomprímela localmente en `./collection`. No subas los papers del hackathon al repositorio público. Para procesar un solo artículo, apunta `--collection` a su carpeta, por ejemplo `./collection/01_Meigs_2008_Type_2_Diabetes`. Para probar la interfaz, compila primero el frontend (`cd frontend && npm ci && npm run build`), vuelve a la raíz y ejecuta `PYTHONPATH=src python src/web.py --out outputs --port 8765`; abre `http://127.0.0.1:8765`.
+En Windows PowerShell, activa el entorno con `.venv\Scripts\Activate.ps1` y define la clave con `$env:OPENAI_API_KEY="tu_clave"`; el resto del comando Python es el mismo. Descarga la colección desde la pestaña Data de Kaggle y descomprímela localmente en `./collection`. Para procesar un solo artículo, apunta `--collection` a su carpeta, por ejemplo `./collection/01_Meigs_2008_Type_2_Diabetes`. Para probar la interfaz sin Docker, compila primero el frontend (`cd frontend && npm ci && npm run build`), vuelve a la raíz y ejecuta `PYTHONPATH=src python src/web.py --out outputs --port 8765`; abre `http://127.0.0.1:8765`.
 
 > Para usar Google Gemini en su lugar: `export GEMINI_API_KEY="tu_clave" PAPERAUDIT_MODEL="gemini-3.5-flash-lite"`.
 
 > El mismo comando sirve para un solo artículo: `make run COLLECTION=./data/AI_Robotix_Hackathon_Papers/01_Meigs_2008_Type_2_Diabetes`. `COLLECTION` puede apuntar a una carpeta de paper individual o a una colección completa; el pipeline detecta la estructura.
 
 ### Otros comandos útiles
+
+Estos comandos usan Python directamente y requieren la instalación manual; con Docker la interfaz ya queda servida y normalmente no hacen falta.
+
 ```bash
 # Modo offline (--dry-run, sin API key)
 make run COLLECTION=./collection DRY_RUN=--dry-run
@@ -208,15 +242,14 @@ La imagen compila React y lo sirve desde el mismo contenedor que el servidor Pyt
 
 ### Probar con Docker local
 
-Requiere Docker Engine y Docker Compose v2. Desde la raíz del repositorio:
+El arranque local está descrito en la sección 4 (`docker compose -f compose.yaml -f compose.local.yaml up --build -d`). Para comprobar el estado del contenedor y de la API:
 
 ```bash
-PAPERAUDIT_LOCAL_PORT=18765 docker compose -f compose.yaml -f compose.local.yaml up --build -d
 docker compose -f compose.yaml -f compose.local.yaml ps
-curl -fsS http://127.0.0.1:18765/api/status
+curl -fsS http://127.0.0.1:8765/api/status
 ```
 
-Abre `http://127.0.0.1:18765`. Si ese puerto está ocupado, cambia `PAPERAUDIT_LOCAL_PORT`. La interfaz pedirá la clave OpenAI cuando entres; no hace falta crear un `.env` con la clave. Para ver los logs usa `docker compose -f compose.yaml -f compose.local.yaml logs -f paperaudit`; para parar sin borrar datos ejecuta `docker compose -f compose.yaml -f compose.local.yaml down`. Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios.
+Abre `http://127.0.0.1:8765` (o el puerto que hayas definido en `PAPERAUDIT_LOCAL_PORT`). La interfaz pedirá la clave OpenAI cuando entres; no hace falta crear un `.env` con la clave. Para ver los logs usa `docker compose -f compose.yaml -f compose.local.yaml logs -f paperaudit`; para parar sin borrar datos ejecuta `docker compose -f compose.yaml -f compose.local.yaml down`. Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios.
 
 ### Subir a Dokploy
 
