@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { Lang } from "@/i18n";
 import type { OnToast } from "@/types";
+import { apiFetch } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -428,7 +429,7 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   const loadHistory = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch("/api/eval/history");
+      const res = await apiFetch("/api/eval/history");
       if (res.ok) {
         const j = await res.json();
         const list: EvalRunRecord[] = j.runs || [];
@@ -462,7 +463,7 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
       if (a) qs.set("run_a", a);
       if (b) qs.set("run_b", b);
       const q = qs.toString() ? `?${qs.toString()}` : "";
-      const res = await fetch(`/api/eval/stability${q}`);
+      const res = await apiFetch(`/api/eval/stability${q}`);
       if (res.ok) {
         const j: StabilityPayload = await res.json();
         setStability(j);
@@ -477,15 +478,15 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   useEffect(() => {
     void loadHistory();
     void loadStability();
-    fetch("/api/eval/audit-metrics")
+    apiFetch("/api/eval/audit-metrics")
       .then((r) => (r.ok ? r.json() : null))
       .then((j: AuditMetricsPayload | null) => { if (j) setAuditMetrics(j); })
       .catch(() => {});
-    fetch("/api/eval/performance")
+    apiFetch("/api/eval/performance")
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => { if (j) setPerfData(j); })
       .catch(() => {});
-    fetch("/api/benchmarks")
+    apiFetch("/api/benchmarks")
       .then((r) => (r.ok ? r.json() : null))
       .then((j: BenchmarkPayload | null) => { if (j) setBenchmarks(j); })
       .catch(() => {});
@@ -495,7 +496,7 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   const runPerfBench = async () => {
     setPerfRunning(true);
     try {
-      const res = await fetch("/api/eval/performance/benchmark", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const res = await apiFetch("/api/eval/performance/benchmark", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
       const j = await res.json();
       if (res.ok && j.ok) {
         setPerfBench(j);
@@ -511,7 +512,7 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   const runStabilityBench = async () => {
     setBenchRunning(true);
     try {
-      const res = await fetch("/api/eval/stability/benchmark", {
+      const res = await apiFetch("/api/eval/stability/benchmark", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ repeats: 5 }),
@@ -536,7 +537,7 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
   const runEval = async () => {
     setRunning(true);
     try {
-      const res = await fetch("/api/eval/run", {
+      const res = await apiFetch("/api/eval/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ target_speed_s: Number(targetSpeed) || 5.0 }),

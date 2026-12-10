@@ -2,6 +2,7 @@ import { AlertTriangle, ArrowUpRight, Database, Download, FileQuestion, FileText
 import type { DashboardData } from "../types";
 import type { TFunc } from "../i18n";
 import { ContingencyBadge, StatusBadge } from "../components/Badge";
+import { downloadArtifact } from "../lib/api";
 import { safeArray } from "../lib/format";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -12,7 +13,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 interface Props {
   data: DashboardData;
   t: TFunc;
+  runId: string;
   onOpenPaper: (id: string) => void;
+  onToast: (msg: string, kind?: "info" | "success" | "error") => void;
 }
 
 /** Finds which paper ids are mentioned inside a free-text summary item. */
@@ -45,7 +48,15 @@ function LinkedItem({ text, paperIds, onOpenPaper }: { text: string; paperIds: s
   );
 }
 
-export function SummaryView({ data, t, onOpenPaper }: Props) {
+export function SummaryView({ data, t, runId, onOpenPaper, onToast }: Props) {
+  const download = async (ext: "md" | "json") => {
+    const query = runId && runId !== "current" ? `?run=${encodeURIComponent(runId)}` : "";
+    try {
+      await downloadArtifact(`/api/export/collection.${ext}${query}`, `collection.${ext}`);
+    } catch {
+      onToast(t("download_error"), "error");
+    }
+  };
   const cs = data.collection_summary || {};
   const papers = safeArray(data.papers);
   const paperIds = papers.map((p) => p.paper_id);
@@ -192,11 +203,11 @@ export function SummaryView({ data, t, onOpenPaper }: Props) {
             <p className="mt-3 text-sm leading-relaxed text-muted-foreground sm:text-base">{t("summary_sub")}</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" asChild className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
-              <a href="/api/export/collection.md"><Download className="size-4" /> {t("download_md")}</a>
+            <Button variant="outline" size="sm" onClick={() => void download("md")} className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
+              <Download className="size-4" /> {t("download_md")}
             </Button>
-            <Button variant="outline" size="sm" asChild className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
-              <a href="/api/export/collection.json"><Download className="size-4" /> {t("download_json")}</a>
+            <Button variant="outline" size="sm" onClick={() => void download("json")} className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
+              <Download className="size-4" /> {t("download_json")}
             </Button>
           </div>
         </div>

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { makeT, type Lang } from "@/i18n";
+import { apiFetch, setApiKey } from "@/lib/api";
 import type { Citation, DashboardData, EvidenceChunk, HistoryRun, ToastKind } from "@/types";
 import { AppShell } from "@/components/AppShell";
 import { EvidenceInspector } from "@/components/EvidenceInspector";
@@ -82,14 +83,14 @@ export function App() {
 
   const fetchDashboardPayload = useCallback(async (rid: string): Promise<DashboardData> => {
     const q = rid && rid !== "current" ? `?run=${encodeURIComponent(rid)}` : "";
-    const res = await fetch(`/api/dashboard${q}`);
+    const res = await apiFetch(`/api/dashboard${q}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return (await res.json()) as DashboardData;
   }, []);
 
   const fetchHistory = useCallback(async (prefetch = true) => {
     try {
-      const res = await fetch("/api/history");
+      const res = await apiFetch("/api/history");
       if (res.ok) {
         const j = await res.json();
         const runs: HistoryRun[] = j.runs || [];
@@ -159,16 +160,18 @@ export function App() {
   }, [lang]);
 
   useEffect(() => {
-    refreshDashboard(false, activeRunId);
-    fetchHistory();
+    if (!unlocked) return;
+    void refreshDashboard(true, activeRunId);
+    void fetchHistory();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [unlocked]);
 
   useEffect(() => {
+    if (!unlocked) return;
     if (!dashboardCache[activeRunId]) {
       void refreshDashboard(true, activeRunId);
     }
-  }, [activeRunId, dashboardCache, refreshDashboard]);
+  }, [activeRunId, dashboardCache, refreshDashboard, unlocked]);
 
   useEffect(() => {
     const onHash = () => {
@@ -192,7 +195,7 @@ export function App() {
     if (chunksCache[key]) return;
     try {
       const query = runId && runId !== "current" ? `?run=${encodeURIComponent(runId)}` : "";
-      const res = await fetch(`/api/chunks/${encodeURIComponent(paperId)}${query}`);
+      const res = await apiFetch(`/api/chunks/${encodeURIComponent(paperId)}${query}`);
       if (res.ok) {
         const j = await res.json();
         setChunksCache((prev) => ({ ...prev, [key]: j.chunks || {} }));
@@ -233,7 +236,7 @@ export function App() {
   };
 
   const deleteHistoryRun = async (rid: string) => {
-    await fetch("/api/history/delete", {
+    await apiFetch("/api/history/delete", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ run_id: rid }),
@@ -255,7 +258,7 @@ export function App() {
 
   const startRun = async (sessionId: string, excluded: string[], dryRun: boolean, useCache: boolean) => {
     try {
-      const res = await fetch("/api/run", {
+      const res = await apiFetch("/api/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, exclude_papers: excluded, dry_run: dryRun, use_cache: useCache, async: true, openai_api_key: openAiKey }),
@@ -284,11 +287,13 @@ export function App() {
   const unlockWithOpenAI = async () => {
     setAuthBusy(true); setAuthError("");
     try {
-      const res = await fetch("/api/auth/openai", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ api_key: openAiKey }) });
+      const res = await apiFetch("/api/auth/openai", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ api_key: openAiKey }) });
       const result = await res.json();
       if (!res.ok) throw new Error(result.error || "No se pudo validar la clave.");
+      setApiKey(openAiKey);
       setUnlocked(true);
     } catch (err) {
+      setApiKey("");
       setAuthError(err instanceof TypeError
         ? "No se pudo conectar con PaperAudit. Comprueba que el servidor esté activo en http://127.0.0.1:8765 y vuelve a cargar la página."
         : err instanceof Error ? err.message : "No se pudo validar la clave.");
@@ -355,7 +360,7 @@ export function App() {
       );
     }
     if (activeRoute === "summary") {
-      return <SummaryView data={data} t={t} onOpenPaper={openPaper} />;
+      return <SummaryView data={data} t={t} runId={activeRunId} onOpenPaper={openPaper} onToast={showToast} />;
     }
     if (activeRoute === "metrics") {
       return <MetricsView data={data} t={t} onOpenPaper={openPaper} />;
@@ -376,6 +381,7 @@ export function App() {
         <DossierView
           paper={activePaper}
           t={t}
+          runId={activeRunId}
           onBack={() => { location.hash = withRun("#/collection"); }}
           onInspect={async (citations, idx) => {
             await ensureChunks(paperId);
@@ -398,6 +404,7 @@ export function App() {
         <h1 className="text-2xl font-bold">PaperAudit</h1>
         <p className="text-sm leading-relaxed text-muted-foreground">Sistema de IA para revisar artículos científicos y rastrear cada hallazgo hasta su evidencia.</p>
         <p className="text-sm text-muted-foreground">Para iniciar, introduce tu API key de OpenAI. Se valida con OpenAI y solo se conserva en memoria mientras esta pestaña esté abierta.</p>
+        <p className="text-sm text-muted-foreground">El historial queda asociado a esta clave: si entras con otra, verás un historial distinto.</p>
         <label className="block space-y-2 text-sm font-medium" htmlFor="openai-key">API key de OpenAI
           <input id="openai-key" type="password" autoComplete="off" value={openAiKey} onChange={(e) => setOpenAiKey(e.target.value)} placeholder="sk-…" required className="w-full rounded-lg border bg-background px-3 py-2 font-mono" />
         </label>

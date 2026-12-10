@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import type { DashboardData, RunStatus } from "../types";
 import type { TFunc } from "../i18n";
+import { apiFetch } from "../lib/api";
 import { formatCost, formatNumber, formatSeconds, safeArray } from "../lib/format";
 import { ContingencyBadge } from "../components/Badge";
 import { cn } from "@/lib/utils";
@@ -84,7 +85,7 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard, runStatu
     const runQuery = historical ? `?run=${encodeURIComponent(runId || "")}` : "";
     const poll = async () => {
       try {
-        const [sRes, dRes] = await Promise.all([fetch(`/api/status${runQuery}`), fetch(`/api/dashboard${runQuery}`)]);
+        const [sRes, dRes] = await Promise.all([apiFetch(`/api/status${runQuery}`), apiFetch(`/api/dashboard${runQuery}`)]);
         if (!active) return;
         if (!sRes.ok || !dRes.ok) throw new Error(`HTTP ${sRes.status}/${dRes.status}`);
         const sJson: RunStatus = await sRes.json();

@@ -18,8 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import web as web_mod
 
 
+TEST_API_KEY = "sk-test-history-key"
+
+
 @pytest.fixture()
-def web_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def web_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     out_dir = tmp_path / "outputs"
     uploads_dir = tmp_path / "uploads"
     paper_dir = uploads_dir / "demo_paper"
@@ -43,6 +46,12 @@ def web_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "verification_level_metrics": {"computational_reproduction": {"papers_with_level": 1, "performed": 0, "not_performed": 1}},
         "per_paper": {"demo_paper": {"verified_citations": 1, "total_citations": 2}},
     }), encoding="utf-8")
+    web_mod._archive_run(
+        out_dir,
+        source="sample",
+        mode="dry-run",
+        key_fingerprint=web_mod._key_fingerprint(TEST_API_KEY),
+    )
 
     monkeypatch.setattr(web_mod, "UPLOADS_DIR", uploads_dir)
     server = ThreadingHTTPServer(("127.0.0.1", 0), web_mod.make_handler(out_dir))
@@ -50,13 +59,19 @@ def web_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{port}"
+        yield {"url": f"http://127.0.0.1:{port}", "out_dir": out_dir}
     finally:
         server.shutdown()
         server.server_close()
 
 
+@pytest.fixture()
+def web_server(web_context: dict) -> str:
+    return web_context["url"]
+
+
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_OPENER.addheaders = [("X-PaperAudit-Key", TEST_API_KEY)]
 
 
 def test_api_status_returns_valid_state(web_server: str) -> None:
@@ -244,6 +259,54 @@ def test_history_list_switch_and_delete(web_server: str) -> None:
     assert del_res["deleted"] == run_id
 
 
+def _open_with_key(url: str, api_key: str) -> bytes:
+    request = urllib.request.Request(url, headers={"X-PaperAudit-Key": api_key})
+    return _OPENER.open(request).read()
+
+
+def test_history_is_scoped_to_the_supplied_api_key(web_context: dict) -> None:
+    base = web_context["url"]
+    out_dir = web_context["out_dir"]
+    other_key = "sk-other-user"
+    other_run = web_mod._create_run_record(
+        out_dir,
+        "sample",
+        "openai:test-model",
+        ["other-paper"],
+        key_fingerprint=web_mod._key_fingerprint(other_key),
+    )
+    other_id = other_run["run_id"]
+
+    default_runs = json.loads(_OPENER.open(f"{base}/api/history").read().decode("utf-8"))["runs"]
+    assert other_id not in {run["run_id"] for run in default_runs}
+
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _OPENER.open(f"{base}/api/dashboard?run={other_id}")
+    assert exc_info.value.code == 404
+
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _OPENER.open(f"{base}/api/status?run={other_id}")
+    assert exc_info.value.code == 404
+
+    delete_req = urllib.request.Request(
+        f"{base}/api/history/delete",
+        data=json.dumps({"run_id": other_id}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-PaperAudit-Key": TEST_API_KEY},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _OPENER.open(delete_req)
+    assert exc_info.value.code == 404
+
+    other_runs = json.loads(_open_with_key(f"{base}/api/history", other_key).decode("utf-8"))["runs"]
+    assert {run["run_id"] for run in other_runs} == {other_id}
+
+    no_key_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        no_key_opener.open(f"{base}/api/history")
+    assert exc_info.value.code == 401
+
+
 def test_eval_center_run_history_and_export(web_server: str) -> None:
     req = urllib.request.Request(
         f"{web_server}/api/eval/run",
@@ -387,7 +450,7 @@ def test_async_run_is_in_history_immediately_with_its_unique_id(
     monkeypatch.setattr(web_mod, "run_pipeline", delayed_pipeline)
     req = urllib.request.Request(
         f"{web_server}/api/run",
-        data=json.dumps({"session_id": "demo_paper", "async": True, "dry_run": True, "openai_api_key": "sk-test-dry-run"}).encode("utf-8"),
+        data=json.dumps({"session_id": "demo_paper", "async": True, "dry_run": True, "openai_api_key": TEST_API_KEY}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -412,4 +475,7 @@ def test_async_run_is_in_history_immediately_with_its_unique_id(
             break
         time.sleep(0.05)
     assert row["status"] == "completed"
-    assert web_mod.os.environ.get("OPENAI_API_KEY") != "sk-test-dry-run"
+    assert "key_fingerprint" not in row
+    other_history = json.loads(_open_with_key(f"{web_server}/api/history", "sk-other-user").decode("utf-8"))["runs"]
+    assert all(run["run_id"] != run_id for run in other_history)
+    assert web_mod.os.environ.get("OPENAI_API_KEY") != TEST_API_KEY

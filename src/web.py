@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import importlib.util
 import io
 import json
@@ -63,8 +64,21 @@ RUN_STATE: dict[str, object] = {
     "last_error": None,
     "last_run_id": None,
     "run_id": None,
+    "key_fingerprint": None,
     "status_message": "Listo para auditar",
 }
+
+
+def _key_fingerprint(api_key: str | None) -> str | None:
+    """Return a stable, non-reversible identifier for an API key.
+
+    The raw key is never persisted: history rows only store this digest, so a
+    different key (or a server restart without the key) cannot list them.
+    """
+    key = (api_key or "").strip()
+    if not key:
+        return None
+    return hashlib.sha256(("paperaudit-history-v1:" + key).encode("utf-8")).hexdigest()
 
 
 def cleanup_old_sessions(uploads_dir: Path = UPLOADS_DIR, max_age_seconds: int = SESSION_TTL_SECONDS) -> int:
@@ -468,6 +482,7 @@ def _create_run_record(
     mode: str,
     paper_ids: list[str],
     run_id: str | None = None,
+    key_fingerprint: str | None = None,
 ) -> dict:
     """Persist an audit's unique history row before any paper processing begins."""
     # A deliberate history clear suppresses legacy-output auto-archiving only
@@ -487,6 +502,7 @@ def _create_run_record(
         "source": source,
         "mode": mode,
         "title": title,
+        "key_fingerprint": key_fingerprint,
         "status": "running",
         "stage": "queued",
         "progress_pct": 0,
@@ -530,6 +546,7 @@ def _archive_run(
     run_id: str | None = None,
     status: str = "completed",
     last_error: str | None = None,
+    key_fingerprint: str | None = None,
 ) -> str | None:
     """Snapshot final audit outputs into the same run-specific ID created at start."""
     paper_dirs = [
@@ -547,7 +564,7 @@ def _archive_run(
     if not isinstance(initial_meta, dict):
         initial_meta = {}
 
-    for fname in ("run_metrics.json", "run_stats.json", "collection_summary.json"):
+    for fname in ("run_metrics.json", "run_stats.json", "collection_summary.json", "collection_summary.md"):
         src = out_dir / fname
         if src.is_file():
             shutil.copy2(src, hist_dir / fname)
@@ -598,6 +615,7 @@ def _archive_run(
         "source": source,
         "mode": mode,
         "title": label,
+        "key_fingerprint": initial_meta.get("key_fingerprint") or key_fingerprint,
         "papers_count": len(paper_ids),
         "papers_completed": completed,
         "papers_failed": failed,
@@ -677,10 +695,13 @@ def _ensure_current_in_history(out_dir: Path) -> None:
     _archive_run(out_dir, source="sample", mode="saved")
 
 
-def _list_history_runs(out_dir: Path) -> list[dict]:
+def _list_history_runs(out_dir: Path, key_fingerprint: str | None = None) -> list[dict]:
     _ensure_current_in_history(out_dir)
     # Always resync so totals and backfills stay correct for runs archived by older builds.
-    return _sync_history_db(out_dir)
+    runs = _sync_history_db(out_dir)
+    if key_fingerprint is not None:
+        runs = [run for run in runs if str(run.get("key_fingerprint") or "") == key_fingerprint]
+    return runs
 
 
 def _recover_interrupted_runs(out_dir: Path) -> int:
@@ -733,6 +754,56 @@ def _resolve_run_dir(out_dir: Path, run_id: str | None) -> Path | None:
     return target
 
 
+def _run_fingerprint(out_dir: Path, run_id: str | None) -> str | None:
+    """Return the key fingerprint stored in a run's history metadata."""
+    if not run_id or run_id == "current":
+        return None
+    target = _resolve_run_dir(out_dir, run_id)
+    if target is None:
+        return None
+    meta = _load_json(target / "meta.json")
+    if not isinstance(meta, dict):
+        return None
+    fingerprint = str(meta.get("key_fingerprint") or "")
+    return fingerprint or None
+
+
+def _latest_owned_run_id(out_dir: Path, key_fingerprint: str) -> str | None:
+    for run in _list_history_runs(out_dir, key_fingerprint):
+        run_id = str(run.get("run_id") or "")
+        if run_id:
+            return run_id
+    return None
+
+
+def _resolve_read_run_dir(
+    out_dir: Path,
+    run_id: str | None,
+    key_fingerprint: str | None,
+) -> Path | None:
+    """Resolve a run directory only when it belongs to the supplied API key.
+
+    ``current`` means the live run when the same key started it, otherwise the
+    newest archived run owned by that key. Missing/legacy runs are never exposed.
+    """
+    if not key_fingerprint:
+        return None
+    if not run_id or run_id == "current":
+        with RUN_STATE_LOCK:
+            live = bool(RUN_STATE.get("running"))
+            live_fingerprint = str(RUN_STATE.get("key_fingerprint") or "")
+        if live and live_fingerprint == key_fingerprint:
+            return out_dir
+        latest = _latest_owned_run_id(out_dir, key_fingerprint)
+        return _resolve_run_dir(out_dir, latest) if latest else None
+    target = _resolve_run_dir(out_dir, run_id)
+    if target is None:
+        return None
+    if _run_fingerprint(out_dir, run_id) != key_fingerprint:
+        return None
+    return target
+
+
 def _prepare_filtered_collection(
     collection_root: Path,
     paper_dirs: list[Path],
@@ -764,6 +835,7 @@ def _run_background_audit(
     # Preserve the per-session OpenAI key supplied to /api/run.
     _load_dotenv(override=False)
     previous_api_key = os.environ.get("OPENAI_API_KEY")
+    key_fingerprint = _key_fingerprint(openai_api_key)
     paper_dirs = discover_paper_dirs(collection_dir)
     started = time.perf_counter()
     prov = resolve_provider(model_name)
@@ -786,6 +858,7 @@ def _run_background_audit(
                 "last_error": None,
                 "run_id": run_id,
                 "last_run_id": run_id,
+                "key_fingerprint": key_fingerprint,
             }
         )
 
@@ -859,6 +932,7 @@ def _run_background_audit(
             mode="dry-run" if dry_run else f"{prov}:{model_name}",
             run_id=run_id,
             status="completed",
+            key_fingerprint=key_fingerprint,
         )
         with RUN_STATE_LOCK:
             RUN_STATE["completed_papers"] = len(paper_dirs)
@@ -876,6 +950,7 @@ def _run_background_audit(
             run_id=run_id,
             status="failed",
             last_error=f"{type(exc).__name__}: {exc}",
+            key_fingerprint=key_fingerprint,
         )
         with RUN_STATE_LOCK:
             RUN_STATE["stage"] = "error"
@@ -937,6 +1012,7 @@ def make_handler(out_dir: Path):
             parsed_path, _, query_str = self.path.partition("?")
             req_path = unquote(parsed_path)
             qs = parse_qs(query_str)
+            key_fingerprint = _key_fingerprint(self.headers.get("X-PaperAudit-Key"))
 
             if req_path in ("/", "/index.html"):
                 idx_file = FRONTEND_DIST_DIR / "index.html"
@@ -966,14 +1042,21 @@ def make_handler(out_dir: Path):
                 return
 
             if req_path == "/api/eval/audit-metrics":
-                metrics_path = out_dir / "run_metrics.json"
-                metrics = _load_json(metrics_path) if metrics_path.is_file() else {}
-                self._send_json({"available": bool(metrics_path.is_file()), "metrics": metrics})
+                if not key_fingerprint:
+                    self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                metrics_root = _resolve_read_run_dir(out_dir, None, key_fingerprint)
+                metrics_path = metrics_root / "run_metrics.json" if metrics_root else None
+                metrics = _load_json(metrics_path) if metrics_path and metrics_path.is_file() else {}
+                self._send_json({"available": bool(metrics_path and metrics_path.is_file()), "metrics": metrics})
                 return
 
             if req_path == "/api/eval/performance":
                 import resource
-                hist_runs = _list_history_runs(out_dir)
+                if not key_fingerprint:
+                    self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                hist_runs = _list_history_runs(out_dir, key_fingerprint)
                 hist_root = out_dir / ".history"
                 run_summaries = []
                 for hr in hist_runs[:8]:
@@ -1008,7 +1091,10 @@ def make_handler(out_dir: Path):
             if req_path == "/api/eval/stability":
                 from stability import compare_two_runs, compute_stability_metrics
 
-                hist_runs = _list_history_runs(out_dir)
+                if not key_fingerprint:
+                    self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                hist_runs = _list_history_runs(out_dir, key_fingerprint)
                 hist_root = out_dir / ".history"
                 run_dirs: list[Path] = []
                 run_ids: list[str] = []
@@ -1083,6 +1169,9 @@ def make_handler(out_dir: Path):
                 return
 
             if req_path == "/api/status":
+                if not key_fingerprint:
+                    self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
                 req_run = (qs.get("run") or [""])[0].strip()
                 if req_run and req_run != "current":
                     run_dir = _resolve_run_dir(out_dir, req_run)
@@ -1093,6 +1182,9 @@ def make_handler(out_dir: Path):
                     meta = _load_json(meta_path)
                     if not isinstance(meta, dict):
                         self._send_json({"error": "Invalid run metadata"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                        return
+                    if str(meta.get("key_fingerprint") or "") != key_fingerprint:
+                        self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
                         return
                     statuses = meta.get("paper_statuses") or {}
                     current = next((pid for pid, state in statuses.items() if state in {"processing", "indexing"}), None)
@@ -1121,8 +1213,40 @@ def make_handler(out_dir: Path):
                     return
                 with RUN_STATE_LOCK:
                     snapshot = dict(RUN_STATE)
-                    if snapshot["running"] and snapshot["started_at"]:
+                    live = bool(snapshot.get("running"))
+                    live_fingerprint = str(snapshot.get("key_fingerprint") or "")
+                    if live and snapshot.get("started_at"):
                         snapshot["elapsed_seconds"] = round(time.perf_counter() - float(snapshot["started_at"]), 1)
+                if live and live_fingerprint != key_fingerprint:
+                    self._send_json({
+                        "running": True,
+                        "run_id": None,
+                        "source": "",
+                        "mode": "busy",
+                        "stage": "queued",
+                        "current_paper": None,
+                        "completed_papers": 0,
+                        "total_papers": 0,
+                        "progress_pct": 0,
+                        "elapsed_seconds": snapshot.get("elapsed_seconds", 0.0),
+                        "started_at": None,
+                        "paper_statuses": {},
+                        "last_error": None,
+                        "last_run_id": None,
+                        "status_message": "Otra auditoría está en curso. Espera a que termine.",
+                    })
+                    return
+                if not live:
+                    last_run_id = str(snapshot.get("last_run_id") or "")
+                    if last_run_id and _run_fingerprint(out_dir, last_run_id) != key_fingerprint:
+                        snapshot["last_run_id"] = _latest_owned_run_id(out_dir, key_fingerprint)
+                        snapshot["run_id"] = snapshot["last_run_id"]
+                        snapshot["source"] = ""
+                        snapshot["mode"] = "idle"
+                        snapshot["stage"] = "idle"
+                        snapshot["current_paper"] = None
+                        snapshot["paper_statuses"] = {}
+                        snapshot["status_message"] = "Listo para auditar."
                 self._send_json(snapshot)
                 return
 
@@ -1173,35 +1297,51 @@ def make_handler(out_dir: Path):
                 return
 
             if req_path == "/api/history":
-                self._send_json({"runs": _list_history_runs(out_dir)})
+                if not key_fingerprint:
+                    self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                runs = [
+                    {k: v for k, v in run.items() if k != "key_fingerprint"}
+                    for run in _list_history_runs(out_dir, key_fingerprint)
+                ]
+                self._send_json({"runs": runs})
                 return
 
             if req_path == "/api/dashboard":
+                if not key_fingerprint:
+                    self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
                 req_run = (qs.get("run") or [""])[0].strip() or None
-                target_out = _resolve_run_dir(out_dir, req_run)
-                if target_out is None:
+                target_out = _resolve_read_run_dir(out_dir, req_run, key_fingerprint)
+                if target_out is None and req_run and req_run != "current":
                     self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
                     return
 
-                metrics_path = target_out / "run_metrics.json"
-                stats_path = target_out / "run_stats.json"
-                summary_path = target_out / "collection_summary.json"
-                metrics = _load_json(metrics_path) if metrics_path.is_file() else {}
-                run_stats = _load_json(stats_path) if stats_path.is_file() else metrics
-                summary = _load_json(summary_path) if summary_path.is_file() else {}
+                if target_out is None:
+                    metrics: dict | list = {}
+                    run_stats: dict | list = {}
+                    summary: dict | list = {}
+                    papers: list = []
+                else:
+                    metrics_path = target_out / "run_metrics.json"
+                    stats_path = target_out / "run_stats.json"
+                    summary_path = target_out / "collection_summary.json"
+                    metrics = _load_json(metrics_path) if metrics_path.is_file() else {}
+                    run_stats = _load_json(stats_path) if stats_path.is_file() else metrics
+                    summary = _load_json(summary_path) if summary_path.is_file() else {}
 
-                papers = []
-                if target_out.is_dir():
-                    for p_dir in sorted(target_out.iterdir()):
-                        dossier_path = p_dir / "dossier.json"
-                        if p_dir.is_dir() and not p_dir.name.startswith(".") and dossier_path.is_file():
-                            papers.append(_load_json(dossier_path))
+                    papers = []
+                    if target_out.is_dir():
+                        for p_dir in sorted(target_out.iterdir()):
+                            dossier_path = p_dir / "dossier.json"
+                            if p_dir.is_dir() and not p_dir.name.startswith(".") and dossier_path.is_file():
+                                papers.append(_load_json(dossier_path))
 
                 active_prov = resolve_provider(os.environ.get("PAPERAUDIT_MODEL"))
                 active_model = os.environ.get("PAPERAUDIT_MODEL") or (
                     "gpt-4.1-mini" if active_prov == "openai" else os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
                 )
-                has_key = bool(os.environ.get("OPENAI_API_KEY") if active_prov == "openai" else os.environ.get("GEMINI_API_KEY"))
+                has_key = bool(key_fingerprint)
 
                 self._send_json(
                     {
@@ -1223,7 +1363,10 @@ def make_handler(out_dir: Path):
                     self._send_json({"error": "Invalid paper id"}, status=HTTPStatus.BAD_REQUEST)
                     return
                 req_run = (qs.get("run") or [""])[0].strip() or None
-                target_out = _resolve_run_dir(out_dir, req_run)
+                if not key_fingerprint:
+                    self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                target_out = _resolve_read_run_dir(out_dir, req_run, key_fingerprint)
                 if target_out is None:
                     self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
                     return
@@ -1260,8 +1403,11 @@ def make_handler(out_dir: Path):
                 return
 
             if req_path.startswith("/api/export/"):
+                if not key_fingerprint:
+                    self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
                 req_run = (qs.get("run") or [""])[0].strip() or None
-                target_out = _resolve_run_dir(out_dir, req_run)
+                target_out = _resolve_read_run_dir(out_dir, req_run, key_fingerprint)
                 if target_out is None:
                     self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
                     return
@@ -1310,6 +1456,7 @@ def make_handler(out_dir: Path):
                 )
                 return
             body = self.rfile.read(length) if length > 0 else b""
+            key_fingerprint = _key_fingerprint(self.headers.get("X-PaperAudit-Key"))
 
             if req_path == "/api/auth/openai":
                 try:
@@ -1430,6 +1577,7 @@ def make_handler(out_dir: Path):
                 if not api_key or len(api_key) > 512:
                     self._send_json({"error": "Se requiere una API key válida de OpenAI para ejecutar la auditoría."}, status=HTTPStatus.UNAUTHORIZED)
                     return
+                run_key_fingerprint = _key_fingerprint(api_key)
                 with RUN_STATE_LOCK:
                     if RUN_STATE["running"]:
                         self._send_json({"error": "Ya hay una auditoría en ejecución."}, status=HTTPStatus.CONFLICT)
@@ -1484,6 +1632,7 @@ def make_handler(out_dir: Path):
                     source=source_label,
                     mode=run_mode,
                     paper_ids=[p.name for p in run_paper_dirs],
+                    key_fingerprint=run_key_fingerprint,
                 )
                 run_id = str(run_record["run_id"])
                 with RUN_STATE_LOCK:
@@ -1502,6 +1651,7 @@ def make_handler(out_dir: Path):
                         "last_error": None,
                         "last_run_id": run_id,
                         "run_id": run_id,
+                        "key_fingerprint": run_key_fingerprint,
                         "status_message": f"Indexando {len(run_paper_dirs)} artículos y preparando evidencia...",
                     })
 
@@ -1525,13 +1675,13 @@ def make_handler(out_dir: Path):
                         dry_run=effective_dry_run,
                         use_cache=use_cache,
                     )
-                    _archive_run(out_dir, source=source_label, mode=run_mode, run_id=run_id, status="completed")
+                    _archive_run(out_dir, source=source_label, mode=run_mode, run_id=run_id, status="completed", key_fingerprint=run_key_fingerprint)
                     with RUN_STATE_LOCK:
                         RUN_STATE.update({"running": False, "stage": "done", "progress_pct": 100, "last_run_id": run_id})
                     self._send_json({"ok": True, "metrics": meta, "run_id": run_id})
                 except Exception as exc:
                     error = f"{type(exc).__name__}: {exc}"
-                    _archive_run(out_dir, source=source_label, mode=run_mode, run_id=run_id, status="failed", last_error=error)
+                    _archive_run(out_dir, source=source_label, mode=run_mode, run_id=run_id, status="failed", last_error=error, key_fingerprint=run_key_fingerprint)
                     with RUN_STATE_LOCK:
                         RUN_STATE.update({"running": False, "stage": "error", "last_error": error, "last_run_id": run_id})
                     self._send_json({"error": error, "run_id": run_id}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -1543,13 +1693,16 @@ def make_handler(out_dir: Path):
                 return
 
             if req_path == "/api/history/delete":
+                if not key_fingerprint:
+                    self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
                 try:
                     payload = json.loads(body.decode("utf-8")) if body else {}
                 except json.JSONDecodeError:
                     payload = {}
                 run_id = str(payload.get("run_id") or "").strip()
                 target = _resolve_run_dir(out_dir, run_id)
-                if target is None or target == out_dir:
+                if target is None or target == out_dir or _run_fingerprint(out_dir, run_id) != key_fingerprint:
                     self._send_json({"error": "Run not found"}, status=HTTPStatus.NOT_FOUND)
                     return
                 shutil.rmtree(target, ignore_errors=True)

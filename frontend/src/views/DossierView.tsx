@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import type { Citation, PerPaperStat, ReviewDossier } from "../types";
 import { confidenceKey, type TFunc } from "../i18n";
+import { downloadArtifact } from "../lib/api";
 import { ConfidenceBadge, ContingencyBadge, StatusBadge, statusKind } from "../components/Badge";
 import { PrecisionPanel } from "../components/PrecisionPanel";
 import { formatCost, safeArray } from "../lib/format";
@@ -35,6 +36,7 @@ import { Separator } from "@/components/ui/separator";
 interface Props {
   paper: ReviewDossier;
   t: TFunc;
+  runId: string;
   onBack: () => void;
   onInspect: (citations: Citation[], idx: number) => void;
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
@@ -107,13 +109,22 @@ function StatTile({ icon: Icon, label, value, mono }: { icon: typeof FileText; l
   );
 }
 
-export function DossierView({ paper, t, onBack, onInspect, onToast, contingency, errorCause, paperStat }: Props) {
+export function DossierView({ paper, t, runId, onBack, onInspect, onToast, contingency, errorCause, paperStat }: Props) {
   const [activeSec, setActiveSec] = useState("sec-1");
   const [focusedClaim, setFocusedClaim] = useState(0);
   const [meta, setMeta] = useState<PaperMeta | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const checks = safeArray(paper.evidence_check);
   const isContingency = Boolean(contingency || paper.audit_status === "contingency");
+
+  const download = async (ext: "md" | "json") => {
+    const query = runId && runId !== "current" ? `?run=${encodeURIComponent(runId)}` : "";
+    try {
+      await downloadArtifact(`/api/export/${encodeURIComponent(paper.paper_id)}.${ext}${query}`, `${paper.paper_id}.${ext}`);
+    } catch {
+      onToast(t("download_error"), "error");
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -247,11 +258,11 @@ export function DossierView({ paper, t, onBack, onInspect, onToast, contingency,
               </div>
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" asChild className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
-                <a href={`/api/export/${encodeURIComponent(paper.paper_id)}.md`}><Download className="size-4" /> {t("download_md")}</a>
+              <Button variant="outline" size="sm" onClick={() => void download("md")} className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
+                <Download className="size-4" /> {t("download_md")}
               </Button>
-              <Button variant="outline" size="sm" asChild className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
-                <a href={`/api/export/${encodeURIComponent(paper.paper_id)}.json`}><Download className="size-4" /> {t("download_json")}</a>
+              <Button variant="outline" size="sm" onClick={() => void download("json")} className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
+                <Download className="size-4" /> {t("download_json")}
               </Button>
               <Button variant="outline" size="sm" onClick={() => copy(location.href, t("toast_link_copied"))} className="gap-1.5 rounded-xl bg-background/40 backdrop-blur">
                 <Link2 className="size-4" /> {t("copy_link")}
