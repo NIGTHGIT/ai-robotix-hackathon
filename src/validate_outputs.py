@@ -32,6 +32,7 @@ from models import EvidenceChunk, ReviewDossier  # noqa: E402
 from verifier import (  # noqa: E402
     _expand_truncated_quote,
     _missing_numbers,
+    _page_quote_match,
     _source_not_evidence,
     _substantive_rationale,
     verify_quote_in_chunk,
@@ -96,12 +97,27 @@ def validate_dossier(dossier: ReviewDossier, paper_dir: Path) -> list[str]:
             if chunk is None:
                 problems.append(f"claim {check.claim_number}: citation chunk '{citation.chunk_id}' not in chunks.jsonl")
                 continue
-            if not verify_quote_in_chunk(citation.evidence_quote, chunk):
+            exact_in_chunk = verify_quote_in_chunk(citation.evidence_quote, chunk)
+            exact_on_pdf_page = bool(
+                chunk.source_type == "pdf"
+                and chunk.page is not None
+                and _page_quote_match(
+                    citation.evidence_quote,
+                    chunks,
+                    source_file=chunk.source_file,
+                    page=chunk.page,
+                ) is not None
+            )
+            if not exact_in_chunk and not exact_on_pdf_page:
                 problems.append(
                     f"claim {check.claim_number}: quote is not literal in {citation.chunk_id}: {citation.evidence_quote[:80]!r}"
                 )
                 continue
-            expanded = _expand_truncated_quote(citation.evidence_quote, chunk)
+            expanded = (
+                _expand_truncated_quote(citation.evidence_quote, chunk)
+                if exact_in_chunk
+                else citation.evidence_quote
+            )
             if expanded is None or expanded != citation.evidence_quote:
                 problems.append(
                     f"claim {check.claim_number}: quote is truncated mid-word: {citation.evidence_quote[:80]!r}"
@@ -124,6 +140,11 @@ def validate_dossier(dossier: ReviewDossier, paper_dir: Path) -> list[str]:
         if not _substantive_rationale(check.rationale or ""):
             problems.append(f"claim {check.claim_number}: rationale has no substantive content")
         for sub in check.subclaims or []:
+            sub_quotes = [c.evidence_quote for c in (sub.citations or []) if c.verified]
+            for token in _missing_numbers(sub.rationale or "", sub_quotes):
+                problems.append(
+                    f"claim {check.claim_number} sub {sub.subclaim_id}: rationale number '{token}' has no validated quote"
+                )
             sub_low = (sub.rationale or "").lower()
             if sub.verdict == "Verified" and any(
                 marker in sub_low for marker in ("downgraded", "degradada", "no verified citation")

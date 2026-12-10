@@ -153,7 +153,9 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard, runStatu
   const progressPct = staticHistorical ? 100 : (statusView?.progress_pct ?? 0);
   const progressLabel = staticHistorical
     ? t("run_attempt_finished")
-    : t("run_progress", { done: statusView?.completed_papers ?? 0, total: statusView?.total_papers ?? 0 });
+    : running && statusView?.stage === "summarizing"
+      ? t("run_finalizing_collection", { done: statusView?.completed_papers ?? 0, total: statusView?.total_papers ?? 0 })
+      : t("run_progress", { done: statusView?.completed_papers ?? 0, total: statusView?.total_papers ?? 0 });
 
   return (
     <div className="space-y-4">
@@ -195,7 +197,7 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard, runStatu
             </div>
             <div className="text-right text-sm text-muted-foreground">
               <div className="font-mono text-xs">{formatSeconds(statusView?.elapsed_seconds)}</div>
-              <div className="mt-1 text-[11px]">{t("run_progress", { done: statusView?.completed_papers ?? 0, total: statusView?.total_papers ?? 0 })}</div>
+              <div className="mt-1 text-[11px]">{progressLabel}</div>
             </div>
           </div>
 
@@ -253,7 +255,7 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard, runStatu
             </div>
           )}
 
-          {historical && (
+          {historical && !liveHistorical && (
             <Alert variant="info" className="mt-4 py-2.5">
               <History className="size-4" aria-hidden="true" />
               <AlertDescription className="text-xs">{t("run_historical_hint")}</AlertDescription>
@@ -333,10 +335,14 @@ export function RunView({ t, onOpenPaper, onFinished, runId, dashboard, runStatu
                         </Badge>
                       )}
                       {isContingency && <ContingencyBadge t={t} title={stat?.error_cause || undefined} />}
-                      {isDone ? (
+                      {finished && ready ? (
                         <Button size="sm" className="gap-1.5" onClick={() => onOpenPaper(pid)}>
                           {t("run_open_dossier")}
                         </Button>
+                      ) : isDone ? (
+                        <Badge variant="secondary" className="rounded-full font-normal">
+                          {running ? t("run_dossier_waiting") : t("run_preparing")}
+                        </Badge>
                       ) : (
                         <Badge variant="secondary" className="rounded-full font-normal">
                           {running ? paperStatusLabel(t, st) : t("status_queued")}

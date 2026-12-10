@@ -1,7 +1,7 @@
 # Referencia de módulos de `src/`
 
 > Documento técnico del proyecto PaperAudit (AI Robotix Hackathon 2026).
-> Cubre los **19 módulos Python** de `src/` a fecha de este commit.
+> Cubre los **21 módulos Python** de `src/`.
 > Para el flujo funcional completo, ver [`COMO_AUDITA_UN_ARTICULO.md`](COMO_AUDITA_UN_ARTICULO.md).
 
 ## Vista general
@@ -15,6 +15,8 @@
 | `decision.py` | 285 | Política | Única fuente de verdad para comparar cifras y clasificar resultados. |
 | `eval_benchmark.py` | 328 | Evaluación | Benchmark independiente de 5 disciplinas + casos adversariales. |
 | `benchmark.py` | 350 | Evaluación | Arnés de benchmark reproducible con repeticiones y comparación de versiones. |
+| `baseline_compare.py` | — | Evaluación | Compara dossiers por ID exacto de artículo y empareja claims/hallazgos uno a uno con una puntuación léxica y numérica de revisión. |
+| `reprocess_dossier.py` | — | Post-proceso | Reaplica las verificaciones deterministas a un dossier guardado en una salida nueva, sin llamada LLM ni sobrescritura del original. |
 | `recompute.py` | 400 | Recálculo | Técnicas puras REC/DEN/DTA sobre filas, conteos y valores. |
 | `indexer.py` | 492 | Ingesta | Indexación con procedencia de PDFs, tablas, datos y código. |
 | `stability.py` | 893 | Estabilidad | Registro canónico de claims, hashes, comparación entre corridas e indicadores. |
@@ -28,7 +30,7 @@
 | `verifier.py` | 1799 | Verificación | Grounding determinista de citas y compuertas de veredicto. |
 | `precision.py` | 5016 | Post-proceso | Capa de precisión científica, coherencia, hallazgos y preguntas. |
 
-**Total: 19 077 líneas.**
+El conteo de líneas cambia con cada modificación; la tabla describe la responsabilidad de cada módulo.
 
 ## Mapa de dependencias
 
@@ -153,8 +155,8 @@ Regla de diseño: `decision.py` importa **solo** `models.py`, así que no crea c
 
 - **Rol:** capa de precisión científica y post-proceso final del dossier (el módulo más grande).
 - **Comparabilidad:** `compare_metric_specs`, `apply_metric_comparability`, `_classify_difference_category`, `_comparison_status`, `_is_rounding_difference`.
-- **Claims y evidencia:** recuperación de subclaims, consolidación del registro de recuperación, `_reapply_evidence_floor`, `_rollup_composite_verdict`, `split_measurement_and_significance` (separa una afirmación de significación no reproducida de las mediciones verificadas), `add_main_table_claims` (claim descriptivo y verificado para una tabla principal ya usada por un chequeo), `deduplicate_semantic_claims` (vía `stability`).
-- **Hallazgos:** `classify_findings`, `_finding_from_metric`, `_finding_from_quantitative`, `_finding_from_inconsistency`, `_finding_from_sample`, `_finding_from_economic`, `_finding_from_recovery`, deduplicación y merge.
+- **Claims y evidencia:** recuperación de subclaims, consolidación del registro de recuperación, `_reapply_evidence_floor`, `_rollup_composite_verdict`, `split_measurement_and_significance` (separa una afirmación de significación no reproducida de las mediciones verificadas), `add_main_table_claims` (claim descriptivo y verificado para una tabla principal ya usada por un chequeo), `add_sample_composition_claims` (transcribe divisiones explícitas de la muestra con cita literal), `deduplicate_semantic_claims` (vía `stability`).
+- **Hallazgos:** `add_deterministic_findings` (diferencias descriptivas en controles y redondeo tabular identificable), `classify_findings`, `_finding_from_metric`, `_finding_from_quantitative`, `_finding_from_inconsistency`, `_finding_from_sample`, `_finding_from_economic`, `_finding_from_recovery`, deduplicación y merge.
 - **Preguntas:** `derive_questions_from_findings`, `deduplicate_author_questions`, `sanitize_author_questions`, `refine_editorial_recommendation_and_questions`.
 - **Tamaños de muestra:** `find_sample_size_mentions`, `validate_sample_size_investigations`, `classify_sample_discrepancies`.
 - **Correcciones:** `extract_corrections` (COR-01).

@@ -135,6 +135,57 @@ def test_2_meigs_limited_model_generalization_guard():
     assert chk.verdict == "Cannot be assessed"
 
 
+def test_numeric_mismatch_in_subclaim_is_not_promoted_back_to_verified():
+    c = _chunk(
+        "m::table3::c0",
+        "paper.pdf",
+        8,
+        "Results",
+        "Genotype score odds ratio 1.11 (95% CI 1.05 to 1.17).",
+    )
+    dos = ReviewDossier(
+        paper_id="01_Meigs_2008_Type_2_Diabetes",
+        summary="s",
+        main_claims=["The genotype score is associated with diabetes risk."],
+        evidence_check=[
+            ClaimCheck(
+                claim_number=1,
+                claim_text="The genotype score is associated with diabetes risk.",
+                verdict="Verified",
+                rationale="The result is reported in Table 3.",
+                subclaims=[
+                    SubClaimCheck(
+                        subclaim_id="1a",
+                        text="The odds ratio was 1.12 (95% CI 1.07 to 1.17).",
+                        verdict="Verified",
+                        rationale="Odds ratio 1.12 and interval 1.07 to 1.17.",
+                        citations=[
+                            Citation(
+                                chunk_id=c.chunk_id,
+                                source_file="paper.pdf",
+                                location="PDF p. 8, Table 3",
+                                evidence_quote=c.text,
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+        data_and_code_check=DataCodeCheck(),
+        reporting_gaps=ReportingGaps(),
+        questions_for_authors=[],
+        recommendation="Minor revision",
+        confidence="Medium",
+        recommendation_rationale="r",
+    )
+
+    verified, _ = verify_dossier_grounding(dos, {c.chunk_id: c})
+
+    assert verified.evidence_check[0].subclaims[0].verdict == "Cannot be assessed"
+    assert "1.12" not in verified.evidence_check[0].subclaims[0].rationale
+    assert "no respalda todas las cifras" in verified.evidence_check[0].subclaims[0].rationale
+
+
 def test_3_semantic_deduplication_merges_equivalent_and_preserves_distinct():
     dos = ReviewDossier(
         paper_id="01_Meigs_2008_Type_2_Diabetes",

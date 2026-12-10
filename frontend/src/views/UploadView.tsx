@@ -208,7 +208,7 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
   const [dryRun, setDryRun] = useState(!hasApiKey);
   const [dryRunTouched, setDryRunTouched] = useState(false);
   const [useCache, setUseCache] = useState(false);
-  const [autoStart, setAutoStart] = useState(true);
+  const autoStart = true;
 
   useEffect(() => {
     if (!dryRunTouched) setDryRun(!hasApiKey);
@@ -457,12 +457,6 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
               <Button variant="secondary" size="sm" disabled={busy} onClick={() => scanSession("sample")} className="gap-1.5 rounded-xl">
                 <Sparkles className="size-4" /> {t("sample_btn")}
               </Button>
-            </div>
-            <div className="relative mt-4 flex flex-wrap items-center justify-center gap-4 text-xs text-muted-foreground">
-              <label className="flex cursor-pointer items-center gap-2">
-                <Switch checked={autoStart} onCheckedChange={setAutoStart} />
-                <span>{t("auto_start")}</span>
-              </label>
             </div>
             <input
               ref={folderRef}

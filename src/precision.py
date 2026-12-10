@@ -51,7 +51,7 @@ from models import (
     VerificationRegister,
     VerificationSummary,
 )
-from verifier import verify_precision_citations, verify_quote_in_chunk
+from verifier import verify_dossier_grounding, verify_precision_citations, verify_quote_in_chunk
 from decision import (
     COMPLEMENTARY_ROLES,
     SUBPOPULATION_MARKERS,
@@ -1806,6 +1806,62 @@ def _table_claim_text(
     return text, True
 
 
+def _claim_cites_table(
+    claim: ClaimCheck,
+    label: str,
+    table_chunk: Any,
+    caption_chunk: Any | None,
+    table_text: str,
+) -> bool:
+    """Whether an existing claim actually cites this table's data or caption.
+
+    A PDF chunk may contain the table caption and unrelated prose (for example,
+    a paragraph about tissue localization). Sharing that chunk ID alone does
+    not mean the claim already covers the table; the accepted quote and claim
+    text must point to its label, values, or sample-size caption.
+    """
+    claim_text = _norm_key(claim.claim_text or "")
+    rows = [row for row in csv.reader(io.StringIO(table_text or "")) if row]
+    caption_id = getattr(caption_chunk, "chunk_id", "") if caption_chunk is not None else ""
+    for citation in claim.citations or []:
+        if not citation.verified:
+            continue
+        quote = citation.evidence_quote or ""
+        quote_norm = _norm_key(quote)
+        if citation.chunk_id == getattr(table_chunk, "chunk_id", ""):
+            if _norm_key(label) in claim_text and _norm_key(label) in quote_norm:
+                return True
+            # A result claim may name a row and quote its exact numeric cells
+            # without saying "Table 1". Require a row label and a value to
+            # occur in both the claim and accepted quote.
+            for row in rows[1:]:
+                if not row:
+                    continue
+                row_label = _norm_key(row[0])
+                if not row_label or row_label not in claim_text or row_label not in quote_norm:
+                    continue
+                if any(
+                    _norm_key(value) in claim_text and _norm_key(value) in quote_norm
+                    for value in row[1:]
+                    if value.strip()
+                ):
+                    return True
+        elif caption_id and citation.chunk_id == caption_id:
+            if _norm_key(label) not in quote_norm:
+                continue
+            patient_count = _CAPTION_COUNT_RE.search(quote)
+            family_count = _CAPTION_FAMILY_RE.search(quote)
+            if patient_count and family_count:
+                if (
+                    patient_count.group(1) in claim_text
+                    and family_count.group(1) in claim_text
+                ):
+                    return True
+            if _norm_key(label) in claim_text:
+                return True
+    return False
+
+
 def add_main_table_claims(dossier: ReviewDossier, chunks: Iterable[Any]) -> ReviewDossier:
     """Add one verified descriptive claim for each main data table.
 
@@ -1816,11 +1872,6 @@ def add_main_table_claims(dossier: ReviewDossier, chunks: Iterable[Any]) -> Revi
     result the table does not contain and skips tables a claim already cites.
     """
     chunk_list = list(chunks)
-    cited_chunk_ids = {
-        citation.chunk_id
-        for claim in dossier.evidence_check or []
-        for citation in claim.citations or []
-    }
     next_number = max((claim.claim_number for claim in dossier.evidence_check or []), default=0) + 1
     for check in dossier.data_and_code_check.quantitative_checks or []:
         if check.status != "verified":
@@ -1829,11 +1880,14 @@ def add_main_table_claims(dossier: ReviewDossier, chunks: Iterable[Any]) -> Revi
         if not label:
             continue
         table_chunk = _table_chunk_for_check(check, chunk_list)
-        if table_chunk is None or table_chunk.chunk_id in cited_chunk_ids:
+        if table_chunk is None:
             continue
         table_text = table_chunk.text or ""
         caption_chunk, caption_quote, caption_phrase = _table_caption(label, chunk_list)
-        if caption_chunk is not None and caption_chunk.chunk_id in cited_chunk_ids:
+        if any(
+            _claim_cites_table(claim, label, table_chunk, caption_chunk, table_text)
+            for claim in dossier.evidence_check or []
+        ):
             continue
         claim_text, ok = _table_claim_text(label, table_text, caption_phrase)
         if not ok or not verify_quote_in_chunk(table_text, table_chunk):
@@ -1868,8 +1922,409 @@ def add_main_table_claims(dossier: ReviewDossier, chunks: Iterable[Any]) -> Revi
         dossier.evidence_check.append(claim)
         if claim_text not in (dossier.main_claims or []):
             dossier.main_claims.append(claim_text)
-        cited_chunk_ids.add(table_chunk.chunk_id)
         next_number += 1
+    return dossier
+
+
+_SAMPLE_NOUN = r"(?:families|patients|subjects|participants|cases|individuals|children|adults|women|men)"
+_SAMPLE_SPLIT_RE = re.compile(
+    rf"\b(?:in\s+)?(\d+)\s+of\s+(?:the\s+)?(?:\d+\s+)?(?P<noun>{_SAMPLE_NOUN})\b"
+    rf"(?P<left>[^.;]{{0,180}}?)\band\s+(?:in\s+)?(\d+)\s+of\s+(?:the\s+)?(?:\d+\s+)?{_SAMPLE_NOUN}\b"
+    rf"(?P<right>[^.;]{{0,180}})",
+    re.IGNORECASE | re.DOTALL,
+)
+_SAMPLE_LABEL_RE = re.compile(r"\b([a-z]+(?:-[a-z]+)?)\s+(?:type|onset|disease|group)\b", re.IGNORECASE)
+
+
+def _sentence_around(text: str, start: int, end: int) -> str:
+    """Literal sentence that contains a reported split, with OCR line breaks intact."""
+    left = max(
+        text.rfind(".", 0, start),
+        text.rfind("!", 0, start),
+        text.rfind("?", 0, start),
+        text.rfind("\n\n", 0, start),
+    )
+    right_candidates = [position for position in (text.find(".", end), text.find("!", end), text.find("?", end)) if position != -1]
+    right = min(right_candidates) if right_candidates else len(text) - 1
+    return text[left + 1 : right + 1].strip()
+
+
+def _sample_split_label(part: str) -> str:
+    """Extract a subgroup label such as late-onset or early-onset from a clause."""
+    for match in _SAMPLE_LABEL_RE.finditer(part or ""):
+        label = match.group(1).lower()
+        tail = (part or "")[match.end(1) :].lstrip()
+        if tail.lower().startswith("onset") and not label.endswith("-onset"):
+            label = f"{label}-onset"
+        if label in {"the", "was", "of", "with", "and", "disease", "type", "onset", "mean", "age"}:
+            continue
+        if len(label) < 3:
+            continue
+        return label
+    return ""
+
+
+def add_sample_composition_claims(dossier: ReviewDossier, chunks: Iterable[Any]) -> ReviewDossier:
+    """Add a verified claim for an explicit "N of the sample ... and M ..." split.
+
+    Method sections often report the composition of the sample (for example,
+    onset subgroups) in one sentence. If the reviewer does not turn that into a
+    claim, the split is invisible in the dossier. This pass transcribes the
+    reported counts and labels with a literal citation; it never infers a
+    subgroup that the sentence does not state.
+    """
+    chunk_list = list(chunks)
+    existing_text = " ".join(claim.claim_text.lower() for claim in dossier.evidence_check or [])
+    next_number = max((claim.claim_number for claim in dossier.evidence_check or []), default=0) + 1
+    added = 0
+    for chunk in chunk_list:
+        if getattr(chunk, "source_type", "") not in {"pdf", "text"}:
+            continue
+        text = chunk.text or ""
+        for match in _SAMPLE_SPLIT_RE.finditer(text):
+            first_count, noun, left, second_count, right = (
+                match.group(1),
+                match.group(2),
+                match.group(3),
+                match.group(4),
+                match.group(5),
+            )
+            if first_count == second_count:
+                continue
+            if first_count in existing_text and second_count in existing_text and noun.lower() in existing_text:
+                continue
+            sentence = _sentence_around(text, match.start(), match.end())
+            if not sentence or not verify_quote_in_chunk(sentence, chunk):
+                continue
+            left_label = _sample_split_label(left)
+            right_label = _sample_split_label(right)
+            if left_label and right_label:
+                claim_text = (
+                    f"The study sample includes {first_count} {noun} with {left_label} disease "
+                    f"and {second_count} {noun} with {right_label} disease."
+                )
+            else:
+                claim_text = f"The paper reports the sample composition: {sentence}"
+            citation = _citation_for_quote(
+                chunk,
+                sentence,
+                "Composición muestral reportada literalmente.",
+            )
+            if not citation.verified:
+                continue
+            claim = ClaimCheck(
+                claim_id=f"C{next_number}",
+                claim_number=next_number,
+                claim_text=claim_text,
+                verdict="Verified",
+                scientific_status="SUPPORTED",
+                citation_verification_status="verified",
+                rationale=(
+                    "Transcripción determinista de una división muestral explícita; "
+                    "los conteos y las etiquetas se citan literalmente y no se infiere ningún grupo."
+                ),
+                citations=[citation],
+            )
+            dossier.evidence_check.append(claim)
+            if claim_text not in (dossier.main_claims or []):
+                dossier.main_claims.append(claim_text)
+            existing_text = f"{existing_text} {claim_text.lower()}"
+            next_number += 1
+            added += 1
+            if added >= 3:
+                return dossier
+    return dossier
+
+
+_CONTROL_MATCH_RE = re.compile(
+    r"\b(?:age|sex|gender|race|ethnicity|bmi|weight)[\s-]*matched\b",
+    re.IGNORECASE,
+)
+_CONTROL_DEFINITION_RE = re.compile(
+    r"\bcontrols\b[^.]{0,200}\b(?:were|are|consisted of|comprised|included)\b[^.]{0,320}",
+    re.IGNORECASE,
+)
+_CONTROL_SOURCE_RE = re.compile(
+    r"\b(?:grandparent|parent|sibling|subject|participant|individual|people|person|"
+    r"volunteer|donor|registry|cohort|population|unrelated|healthy)\b",
+    re.IGNORECASE,
+)
+_SIMPLEX_SUM_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9_ ]*?)\s+sum\s*=\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_SIMPLEX_VALUE_LABEL_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*\(([^)]+)\)",
+)
+_SIMPLEX_LABEL_VALUE_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9_ '’/-]*?)\s*[:=]\s*(\d+(?:\.\d+)?)",
+)
+
+
+def _simplex_sums(text: str) -> list[tuple[str, float]]:
+    """Parse the alternative shapes the deterministic sum check can emit."""
+    found: list[tuple[str, float]] = []
+    for match in _SIMPLEX_SUM_RE.finditer(text or ""):
+        found.append((match.group(1).strip(" ;"), float(match.group(2))))
+    if found:
+        return found
+    for match in _SIMPLEX_VALUE_LABEL_RE.finditer(text or ""):
+        found.append((match.group(2).strip(), float(match.group(1))))
+    if found:
+        return found
+    for match in _SIMPLEX_LABEL_VALUE_RE.finditer(text or ""):
+        label = match.group(1).strip()
+        found.append(("" if label.lower() in {"sum", "total"} else label, float(match.group(2))))
+    if found:
+        return found
+    for match in re.finditer(r"\bsum\s*=\s*(\d+(?:\.\d+)?)", text or "", re.IGNORECASE):
+        found.append(("", float(match.group(1))))
+    return found
+
+
+def _csv_columns_matching_sum(text: str, target: float) -> list[str]:
+    """Identify numeric CSV columns whose values produce a reported sum."""
+    try:
+        reader = csv.DictReader(io.StringIO(text or ""))
+        rows = list(reader)
+    except (csv.Error, TypeError):
+        return []
+    if not reader.fieldnames or not rows:
+        return []
+    matches: list[str] = []
+    for field in reader.fieldnames:
+        values: list[float] = []
+        for row in rows:
+            raw = (row.get(field) or "").strip()
+            try:
+                values.append(float(raw))
+            except ValueError:
+                values = []
+                break
+        if values and abs(sum(values) - target) <= 1e-9:
+            matches.append(field)
+    return matches
+
+
+def _finding_statement_exists(dossier: ReviewDossier, *needles: str) -> bool:
+    """Whether an existing finding already covers the same keywords."""
+    for finding in dossier.findings or []:
+        low = _norm(finding.statement)
+        if all(needle in low for needle in needles):
+            return True
+    return False
+
+
+def _control_quote(chunk: Any, match: re.Match[str]) -> str:
+    """Short literal window around a matching phrase, without cutting words."""
+    text = chunk.text or ""
+    start = max(0, match.start() - 25)
+    end = min(len(text), match.end() + 35)
+    while start > 0 and text[start - 1] not in " \n\t":
+        start -= 1
+    while end < len(text) and text[end] not in " \n\t":
+        end += 1
+    quote = text[start:end].strip()
+    return quote or match.group(0)
+
+
+def add_deterministic_findings(dossier: ReviewDossier, chunks: Iterable[Any]) -> ReviewDossier:
+    """Add low-severity findings that a text-only reviewer often misses.
+
+    Two generic checks are intentionally conservative:
+
+    * an abstract that describes controls with a matching variable while the
+      Methods define the control sample without repeating that criterion;
+    * a reported table whose printed proportions sum to 1 within rounding but
+      not exactly, so the rounding is visible to the reader.
+
+    Neither check calls the paper wrong. They record a documentation or
+    rounding observation with literal citations, leaving the interpretation to
+    the author response.
+    """
+    chunk_list = list(chunks)
+
+    if not _finding_statement_exists(dossier, "control", "match"):
+        abstract_chunk: Any | None = None
+        abstract_match: re.Match[str] | None = None
+        for chunk in chunk_list:
+            section = (getattr(chunk, "section", "") or "").lower()
+            location = (_location(chunk) or "").lower()
+            if "abstract" not in section and "abstract" not in location:
+                continue
+            match = _CONTROL_MATCH_RE.search(chunk.text or "")
+            if match:
+                window = (chunk.text or "")[max(0, match.start() - 140) : match.end() + 140].lower()
+                if "control" in window:
+                    abstract_chunk, abstract_match = chunk, match
+                    break
+        if abstract_chunk is not None and abstract_match is not None:
+            property_phrase = _WS_RE.sub(" ", abstract_match.group(0)).strip()
+            for chunk in chunk_list:
+                section = (getattr(chunk, "section", "") or "").lower()
+                location = (_location(chunk) or "").lower()
+                if "abstract" in section or "abstract" in location:
+                    continue
+                for definition in _CONTROL_DEFINITION_RE.finditer(chunk.text or ""):
+                    sentence = _sentence_around(chunk.text or "", definition.start(), definition.end())
+                    if not sentence or not _CONTROL_SOURCE_RE.search(sentence):
+                        continue
+                    context = (chunk.text or "")[
+                        max(0, definition.start() - 240) : definition.end() + 240
+                    ]
+                    if _CONTROL_MATCH_RE.search(context):
+                        continue
+                    methods_label = re.sub(
+                        r"(?i)^controls(?:\s+used\s+in\s+the\s+study)?\s+"
+                        r"(?:were|are|consisted\s+of|comprised|included)\s+",
+                        "",
+                        sentence,
+                    ).strip().rstrip(".")
+                    methods_label = _WS_RE.sub(" ", methods_label)
+                    if not methods_label:
+                        continue
+                    abstract_quote = _control_quote(abstract_chunk, abstract_match)
+                    abstract_citation = _citation_for_quote(
+                        abstract_chunk,
+                        abstract_quote,
+                        "El resumen describe el grupo control con un criterio de emparejamiento.",
+                    )
+                    methods_citation = _citation_for_quote(
+                        chunk,
+                        sentence,
+                        "Los Métodos definen el grupo control sin repetir ese criterio.",
+                    )
+                    if not (abstract_citation.verified and methods_citation.verified):
+                        continue
+                    statement = (
+                        f"The abstract describes controls as {property_phrase}, but the Methods "
+                        f"define them as {methods_label} without stating the matching criterion."
+                    )
+                    dossier.findings.append(
+                        Finding(
+                            finding_id=_stable_finding_id(
+                                Finding(
+                                    finding_type="methodological_limitation",
+                                    statement=statement,
+                                )
+                            ),
+                            finding_type="methodological_limitation",
+                            statement=statement,
+                            evidence_source=(
+                                f"{abstract_chunk.source_file} {_location(abstract_chunk)} vs "
+                                f"{chunk.source_file} {_location(chunk)}"
+                            ),
+                            locations=[
+                                f"{abstract_chunk.source_file} {_location(abstract_chunk)}",
+                                f"{chunk.source_file} {_location(chunk)}",
+                            ],
+                            citations=[abstract_citation, methods_citation],
+                            severity="low",
+                            confidence="Medium",
+                            explanation=(
+                                "The two descriptions are not necessarily contradictory, but the "
+                                "control definition does not record the matching variable used in the "
+                                "abstract. Readers cannot tell whether matching was applied."
+                            ),
+                            recommended_action=(
+                                "Reconcile the control description and state the matching variables "
+                                "in the control definition."
+                            ),
+                            origin="deterministic",
+                        )
+                    )
+                    question = (
+                        f"How were the controls described as {property_phrase.lower()} when the Methods "
+                        f"identify them as {methods_label}? Please state the control ages and matching criteria."
+                    )
+                    dossier.questions_for_authors.append(question)
+                    break
+                else:
+                    continue
+                break
+
+    if not _finding_statement_exists(dossier, "sum", "round"):
+        added = 0
+        seen: set[tuple[str, str, float]] = set()
+        for check in dossier.data_and_code_check.quantitative_checks:
+            if "sum" not in (check.claim_or_metric or "").lower():
+                continue
+            for label, value in _simplex_sums(check.recomputed_result or ""):
+                if not (0.97 <= value <= 1.03) or abs(value - 1.0) < 1e-9:
+                    continue
+                if abs(value - 1.0) > 0.011:
+                    continue
+                chunk = next(
+                    (
+                        candidate
+                        for candidate in chunk_list
+                        if getattr(candidate, "source_file", "") == check.data_used
+                    ),
+                    None,
+                )
+                if chunk is None or getattr(chunk, "source_type", "") != "csv":
+                    continue
+                labels = [label] if label else _csv_columns_matching_sum(chunk.text or "", value)
+                if not label and len(labels) != 1:
+                    continue
+                for column_label in labels:
+                    label_text = re.sub(
+                        r"\s+frequenc(?:y|ies)$", "", column_label.replace("_", " ").strip(), flags=re.IGNORECASE
+                    )
+                    if not label_text or label_text.lower() in {"sum", "total"}:
+                        continue
+                    signature = (check.associated_table_or_figure or "", label_text, value)
+                    if signature in seen:
+                        continue
+                    seen.add(signature)
+                    quote = (chunk.text or "").strip()
+                    if not quote or not verify_quote_in_chunk(quote, chunk):
+                        continue
+                    citation = _citation_for_quote(
+                        chunk,
+                        quote,
+                        "CSV header and values used to identify the rounded column sum.",
+                    )
+                    if not citation.verified:
+                        continue
+                    table = check.associated_table_or_figure or "The reported table"
+                    statement = (
+                        f"{table} {label_text} values sum to {value:g}, consistent with "
+                        "rounding of the printed values."
+                    )
+                    dossier.findings.append(
+                        Finding(
+                            finding_id=_stable_finding_id(
+                                Finding(
+                                    finding_type="apparent_discrepancy",
+                                    statement=statement,
+                                )
+                            ),
+                            finding_type="apparent_discrepancy",
+                            statement=statement,
+                            evidence_source=check.data_used,
+                            locations=[check.data_used],
+                            citations=[citation],
+                            severity="low",
+                            confidence="High",
+                            explanation=(
+                                "The printed proportions add to a value just below one; this is a "
+                                "rounding difference, not a substantive numerical error."
+                            ),
+                            recommended_action=(
+                                "No correction is required; note the rounding if the table is reproduced."
+                            ),
+                            origin="deterministic",
+                        )
+                    )
+                    added += 1
+                    if added >= 2:
+                        break
+                if added >= 2:
+                    break
+            if added >= 2:
+                break
+
     return dossier
 
 
@@ -1922,9 +2377,44 @@ def classify_findings(dossier: ReviewDossier) -> ReviewDossier:
         "columns sum to one" in qc.claim_or_metric.lower()
         for qc in dossier.data_and_code_check.quantitative_checks
     )
+    undeclared_se_z_checks = [
+        qc
+        for qc in dossier.data_and_code_check.quantitative_checks
+        if (
+            qc.status == "discrepancy"
+            and qc.comparability == "not_equivalent"
+            and "standard error" in (qc.calculation_method or "").lower()
+        )
+    ]
 
     def keep_finding(finding: Finding) -> bool:
         """Keep only discrepancies that are same-magnitude and traceable to a confirmed result."""
+        # A reviewer may label a Z mismatch as a confirmed error even when the
+        # deterministic check explicitly says the variance estimator is
+        # undeclared. Keep the linked quantitative check as the authoritative
+        # medium apparent discrepancy and remove the reviewer duplicate.
+        finding_text = " ".join(
+            (finding.statement, finding.explanation, finding.evidence_source)
+        )
+        finding_numbers = set(re.findall(r"\d+(?:\.\d+)?%?", finding_text))
+        if (
+            undeclared_se_z_checks
+            and finding.finding_type in {"confirmed_error", "confirmed_contradiction", "apparent_discrepancy"}
+            and re.search(r"\b(?:z|z-test|z statistic|statistic)\b", finding_text, re.IGNORECASE)
+            and (
+                len(undeclared_se_z_checks) == 1 and not finding_numbers
+                or any(
+                    finding_numbers.intersection(
+                        re.findall(
+                            r"\d+(?:\.\d+)?%?",
+                            f"{qc.published_result} {qc.recomputed_result}",
+                        )
+                    )
+                    for qc in undeclared_se_z_checks
+                )
+            )
+        ):
+            return False
         if "columns sum to one" in finding.statement.lower() and not has_simplex_check:
             return False
         # An "absence of evidence" finding cannot rest on the very abstract/title
@@ -3869,6 +4359,10 @@ _SIGNIFICANCE_TEXT_RE = re.compile(
 )
 _Z_TEXT_RE = re.compile(r"\bZ\s*[=:]?\s*(-?\d+(?:[.,]\d+)?)", re.IGNORECASE)
 _P_TEXT_RE = re.compile(r"\bP\s*[=<>]\s*(\d*[.,]?\d+)", re.IGNORECASE)
+_NEGATED_SIGNIFICANCE_RE = re.compile(
+    r"\b(?:not|no|without|did not|does not|was not|were not)\b[^.;]{0,50}\b(?:significant|significantly|significance)\b",
+    re.IGNORECASE,
+)
 
 
 def _claim_statistic_values(text: str) -> tuple[set[str], set[str]]:
@@ -3903,7 +4397,274 @@ def _join_verified_subclaims(subclaims: list[Any]) -> str:
     return "; ".join(part for part in parts if part) + "."
 
 
-def split_measurement_and_significance(dossier: ReviewDossier) -> ReviewDossier:
+def _value_spelling_in_quote(value: Any, quote: str) -> str | None:
+    """Return the literal numeric spelling matching a transcribed value."""
+    try:
+        target = float(value)
+    except (TypeError, ValueError):
+        return None
+    for match in re.finditer(r"(?<![A-Za-z])\d+(?:[.,]\d+)?", quote or ""):
+        raw = match.group(0)
+        try:
+            if abs(float(raw.replace(",", ".")) - target) < 1e-9:
+                return raw
+        except ValueError:
+            continue
+    return None
+
+
+def _reported_stat_field(item: Any, key: str, default: Any = None) -> Any:
+    return item.get(key, default) if isinstance(item, dict) else getattr(item, key, default)
+
+
+def _reported_stat_source_quote(
+    statistic_input: Any,
+    chunks: list[Any],
+    claim_terms: set[str],
+) -> tuple[Any, str] | None:
+    """Find a literal quote containing all transcribed values, including OCR variants.
+
+    The model's quote is preferred only when it is present in an indexed chunk.
+    If OCR converted a symbol (for example, ``+/-`` to ``t``), retrieve an exact
+    span around the complete numeric signature from one chunk. No approximate
+    quote is accepted or emitted.
+    """
+    supplied_quote = str(_reported_stat_field(statistic_input, "evidence_quote", "") or "").strip()
+    for chunk in chunks:
+        if supplied_quote and verify_quote_in_chunk(supplied_quote, chunk):
+            return chunk, supplied_quote
+
+    values = [
+        *_reported_stat_field(statistic_input, "frequencies", [])[:2],
+        *_reported_stat_field(statistic_input, "standard_errors", [])[:2],
+        _reported_stat_field(statistic_input, "published_value"),
+        _reported_stat_field(statistic_input, "published_p"),
+    ]
+    values = [value for value in values if value is not None]
+    if len(values) < 3:
+        return None
+
+    number_pattern = re.compile(r"(?<![A-Za-z])\d+(?:[.,]\d+)?(?:e[+−-]?\d+)?", re.IGNORECASE)
+    for chunk in chunks:
+        text = getattr(chunk, "text", "") or ""
+        matches = list(number_pattern.finditer(text))
+        locations: list[tuple[int, int]] = []
+        for value in values:
+            try:
+                target = float(value)
+            except (TypeError, ValueError):
+                locations = []
+                break
+            occurrence = next(
+                (
+                    match
+                    for match in matches
+                    if abs(float(match.group(0).replace(",", ".")) - target) < 1e-9
+                ),
+                None,
+            )
+            if occurrence is None:
+                locations = []
+                break
+            locations.append((occurrence.start(), occurrence.end()))
+        if len(locations) != len(values):
+            continue
+        start = max(0, min(left for left, _ in locations) - 180)
+        end = min(len(text), max(right for _, right in locations) + 30)
+        while start > 0 and text[start - 1] not in " \n\t":
+            start -= 1
+        while end < len(text) and text[end] not in " \n\t":
+            end += 1
+        quote = text[start:end].strip()
+        if (
+            len(quote) <= 1200
+            and len(claim_terms & _claim_terms(quote)) >= 3
+            and verify_quote_in_chunk(quote, chunk)
+        ):
+            return chunk, quote
+    return None
+
+
+def _pending_reported_stat_claim(
+    text: str,
+    statistic_inputs: Iterable[Any],
+    checks: list[QuantitativeCheck],
+    chunks: list[Any],
+) -> tuple[str, Citation] | None:
+    """Build a pending statistic claim from a matched check and literal source quote."""
+    terms = _claim_terms(text)
+    if not terms:
+        return None
+    for item in statistic_inputs:
+        statistic = str(_reported_stat_field(item, "statistic", "z") or "z").lower()
+        published_value = _reported_stat_field(item, "published_value")
+        published_p = _reported_stat_field(item, "published_p")
+        if published_value is None:
+            continue
+        source_quote = _reported_stat_source_quote(item, chunks, terms)
+        if source_quote is None:
+            continue
+        chunk, quote = source_quote
+        if not any(
+            check.status == "discrepancy"
+            and check.comparability in {"not_equivalent", "uncertain"}
+            and check.execution_id
+            and _failing_check_supports(quote, [check])
+            for check in checks
+        ):
+            continue
+        literal_statistic = _value_spelling_in_quote(published_value, quote)
+        literal_p = _value_spelling_in_quote(published_p, quote) if published_p is not None else None
+        if literal_statistic is None or (published_p is not None and literal_p is None):
+            continue
+        citation = _citation_for_quote(
+            chunk,
+            quote,
+            "Cita literal con el estadístico publicado cuya equivalencia no se pudo establecer.",
+        )
+        if not citation.verified:
+            continue
+        label = {"z": "Z", "chi2": "chi-square", "fisher": "Fisher exact-test"}.get(statistic, statistic)
+        pending_text = f"The reported {label} statistic was {literal_statistic}"
+        if literal_p is not None:
+            pending_text += f" (P = {literal_p})"
+        return pending_text + ".", citation
+    return None
+
+
+def _split_flat_claims_from_reported_statistics(
+    dossier: ReviewDossier,
+    chunks: list[Any],
+    checks: list[QuantitativeCheck],
+    next_number: int,
+) -> tuple[list[ClaimCheck], list[tuple[str, str]]]:
+    """Split a flat result/significance claim when the source quote grounds both.
+
+    The model can omit subclaims entirely. In that case, only create a separate
+    pending statistic claim when a declared statistic matches an execution-
+    backed failing check and the full literal quote is available in indexed
+    evidence. The measurement claim keeps the quoted estimates; significance
+    is never promoted by this pass.
+    """
+    new_claims: list[ClaimCheck] = []
+    rewrites: list[tuple[str, str]] = []
+    for claim in list(dossier.evidence_check):
+        original_text = claim.claim_text or ""
+        if claim.subclaims or not _SIGNIFICANCE_TEXT_RE.search(original_text):
+            continue
+        if _NEGATED_SIGNIFICANCE_RE.search(original_text):
+            continue
+        claim_terms = _claim_terms(original_text)
+        if not claim_terms:
+            continue
+
+        for statistic_input in dossier.reported_statistics or []:
+            statistic = str(_reported_stat_field(statistic_input, "statistic", "z") or "z").lower()
+            published_value = _reported_stat_field(statistic_input, "published_value")
+            published_p = _reported_stat_field(statistic_input, "published_p")
+            if published_value is None:
+                continue
+            source_quote = _reported_stat_source_quote(statistic_input, chunks, claim_terms)
+            if source_quote is None:
+                continue
+            chunk, quote = source_quote
+            relevant_checks = [
+                check for check in checks
+                if (
+                    check.status == "discrepancy"
+                    and check.comparability in {"not_equivalent", "uncertain"}
+                    and check.execution_id
+                    and _failing_check_supports(quote, [check])
+                )
+            ]
+            if not relevant_checks:
+                continue
+            frequencies = list(_reported_stat_field(statistic_input, "frequencies", []) or [])
+            standard_errors = list(_reported_stat_field(statistic_input, "standard_errors", []) or [])
+            literal_frequencies = [_value_spelling_in_quote(value, quote) for value in frequencies[:2]]
+            literal_errors = [_value_spelling_in_quote(value, quote) for value in standard_errors[:2]]
+            if len(literal_frequencies) != 2 or any(value is None for value in literal_frequencies):
+                continue
+            if standard_errors and (len(literal_errors) != 2 or any(value is None for value in literal_errors)):
+                continue
+
+            citation = _citation_for_quote(
+                chunk,
+                quote,
+                "Cita literal con las estimaciones y el estadístico declarado.",
+            )
+            if not citation.verified:
+                continue
+            old_text = original_text
+            measurement_text = re.sub(
+                r"\b(?:statistically\s+)?significant(?:ly)?\b", "", original_text,
+                flags=re.IGNORECASE,
+            )
+            measurement_text = re.sub(r"\s+([,.;:])", r"\1", measurement_text)
+            measurement_text = re.sub(r"\s{2,}", " ", measurement_text).strip()
+            measurement_text = measurement_text.rstrip(".; ")
+            reported_pair = f"{literal_frequencies[0]} vs {literal_frequencies[1]}"
+            if standard_errors:
+                reported_pair = (
+                    f"{literal_frequencies[0]} ± {literal_errors[0]} vs "
+                    f"{literal_frequencies[1]} ± {literal_errors[1]}"
+                )
+            measurement_text = f"{measurement_text} (reported estimates: {reported_pair})."
+
+            statistic_label = {"z": "Z", "chi2": "chi-square", "fisher": "Fisher exact-test"}.get(
+                statistic, statistic
+            )
+            literal_statistic = _value_spelling_in_quote(published_value, quote)
+            literal_p = _value_spelling_in_quote(published_p, quote) if published_p is not None else None
+            if literal_statistic is None or (published_p is not None and literal_p is None):
+                continue
+            pending_text = f"The reported {statistic_label} statistic was {literal_statistic}"
+            if literal_p is not None:
+                pending_text += f" (P = {literal_p})"
+            pending_text += "."
+            if any(
+                existing.verdict == "Cannot be assessed"
+                and _norm(existing.claim_text) == _norm(pending_text)
+                for existing in dossier.evidence_check
+            ):
+                continue
+
+            claim.claim_text = measurement_text
+            claim.verdict = "Verified"
+            claim.scientific_status = "SUPPORTED"
+            claim.citation_verification_status = "verified"
+            claim.citations = [citation]
+            claim.rationale = (
+                "The reported estimates are transcribed from a literal source quote. "
+                "The associated significance claim is listed separately because the "
+                "declared test was not reproduced and its method is not equivalent or declared."
+            )
+            rewrites.append((old_text, measurement_text))
+            new_claims.append(
+                ClaimCheck(
+                    claim_id=f"C{next_number}",
+                    claim_number=next_number,
+                    claim_text=pending_text,
+                    verdict="Cannot be assessed",
+                    scientific_status="INSUFFICIENT_EVIDENCE",
+                    citation_verification_status="verified",
+                    rationale=(
+                        "The paper reports this statistic, but the linked deterministic "
+                        "recalculation does not reproduce it and the variance/test method "
+                        "is not declared."
+                    ),
+                    citations=[citation],
+                )
+            )
+            next_number += 1
+            break
+    return new_claims, rewrites
+
+
+def split_measurement_and_significance(
+    dossier: ReviewDossier,
+    chunks: Iterable[Any] | None = None,
+) -> ReviewDossier:
     """Give a pending significance assertion its own top-level claim.
 
     A composite claim that bundles verified measurements with a significance
@@ -3914,6 +4675,7 @@ def split_measurement_and_significance(dossier: ReviewDossier) -> ReviewDossier:
     assertion, so a composite claim is still never Verified while a mandatory
     sub-claim remains unverified.
     """
+    chunk_list = list(chunks or [])
     checks = list(dossier.data_and_code_check.quantitative_checks or [])
     if not checks or not dossier.evidence_check:
         return dossier
@@ -3923,6 +4685,31 @@ def split_measurement_and_significance(dossier: ReviewDossier) -> ReviewDossier:
     rewrites: list[tuple[str, str]] = []
     for claim in dossier.evidence_check:
         subclaims = list(claim.subclaims or [])
+        if subclaims and chunks:
+            for subclaim in subclaims:
+                sub_text = getattr(subclaim, "text", "") or ""
+                if (
+                    subclaim.verdict != "Verified"
+                    or not _SIGNIFICANCE_TEXT_RE.search(sub_text)
+                    or _NEGATED_SIGNIFICANCE_RE.search(sub_text)
+                ):
+                    continue
+                pending = _pending_reported_stat_claim(
+                    f"{claim.claim_text} {sub_text} {subclaim.rationale}",
+                    dossier.reported_statistics or [],
+                    checks,
+                    chunk_list,
+                )
+                if pending is None:
+                    continue
+                pending_text, citation = pending
+                subclaim.text = pending_text
+                subclaim.verdict = "Cannot be assessed"
+                subclaim.rationale = (
+                    "El estadístico aparece en una cita literal, pero el chequeo determinista "
+                    "enlazado no lo reproduce y el método no está declarado."
+                )
+                subclaim.citations = [citation]
         if len(subclaims) < 2:
             continue
         verified = [sub for sub in subclaims if sub.verdict == "Verified"]
@@ -3963,6 +4750,11 @@ def split_measurement_and_significance(dossier: ReviewDossier) -> ReviewDossier:
             )
             next_number += 1
 
+    flat_claims, flat_rewrites = _split_flat_claims_from_reported_statistics(
+        dossier, chunk_list, checks, next_number
+    )
+    new_claims.extend(flat_claims)
+    rewrites.extend(flat_rewrites)
     if not new_claims:
         return dossier
     dossier.evidence_check.extend(new_claims)
@@ -5367,6 +6159,7 @@ def finalize_dossier(
     _recovery_fallback(dossier, chunk_list)
     deduplicate_semantic_claims(dossier)
     add_main_table_claims(dossier, chunk_list)
+    add_sample_composition_claims(dossier, chunk_list)
     validate_dossier_consistency(dossier, chunk_list)
     recover_from_omitted_chunks(dossier, chunk_list, initial_chunk_ids=initial_chunk_ids)
     recover_subclaim_evidence(dossier, chunk_list)
@@ -5374,8 +6167,9 @@ def finalize_dossier(
     validate_dossier_consistency(dossier, chunk_list)
     _reapply_evidence_floor(dossier, chunks_by_id)
     extract_corrections(dossier, chunk_list)
+    add_deterministic_findings(dossier, chunk_list)
     classify_findings(dossier)
-    split_measurement_and_significance(dossier)
+    split_measurement_and_significance(dossier, chunk_list)
     derive_questions_from_findings(dossier)
     # Trust only literal citations before deciding which findings still need a
     # deterministic source anchor.
@@ -5392,8 +6186,12 @@ def finalize_dossier(
     # Verify citations added by the deterministic attachment and recovery
     # passes. A quote that is not literally present is dropped here.
     verify_precision_citations(dossier, chunks_by_id)
-    # The gate and the final grounding pass can change verdicts or citations:
-    # regenerate rationales and export indicators that describe the final dossier.
+    # Finalization can add or recover claims after the first grounding pass.
+    # Re-ground every claim citation now, then refresh the pre-publication gate
+    # and its derived counts so exported files describe only evidence that passed.
+    dossier, _final_grounding_stats = verify_dossier_grounding(dossier, chunks_by_id)
     finalize_all_rationales(dossier)
+    compute_dossier_indicators(dossier)
+    run_pre_publication_validator(dossier, chunk_list, assets)
     compute_dossier_indicators(dossier)
     return dossier

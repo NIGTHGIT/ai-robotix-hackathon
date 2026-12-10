@@ -154,6 +154,41 @@ def test_does_not_duplicate_when_the_caption_chunk_is_already_cited():
     assert len(dossier.evidence_check) == 1
 
 
+def test_unrelated_quote_from_caption_chunk_does_not_hide_a_table_claim():
+    table = _chunk("p::data/table_1.csv::L1-4", "data/table_1.csv", CSV_TEXT)
+    caption_and_discussion = _chunk(
+        "p::paper.pdf::p4::c1",
+        "paper.pdf",
+        PDF_TEXT + "\nApoE is found in senile plaques and neurofibrillary tangles.",
+        "pdf",
+        page=4,
+        section="Discussion",
+    )
+    existing = ClaimCheck(
+        claim_id="C1",
+        claim_number=1,
+        claim_text="ApoE is localized in senile plaques and neurofibrillary tangles.",
+        verdict="Verified",
+        rationale="literal",
+        citations=[
+            Citation(
+                chunk_id=caption_and_discussion.chunk_id,
+                source_file=caption_and_discussion.source_file,
+                location="PDF p. 4, Discussion",
+                evidence_quote="ApoE is found in senile plaques and neurofibrillary tangles.",
+                verified=True,
+            )
+        ],
+    )
+    dossier = _dossier([existing])
+    dossier.data_and_code_check.quantitative_checks = [_table_check()]
+
+    add_main_table_claims(dossier, [table, caption_and_discussion])
+
+    assert len(dossier.evidence_check) == 2
+    assert any("Table 1" in claim.claim_text for claim in dossier.evidence_check)
+
+
 def test_skips_checks_that_are_not_verified_or_have_no_table_label():
     table = _chunk("p::data/table_1.csv::L1-4", "data/table_1.csv", CSV_TEXT)
     not_verified = _table_check()

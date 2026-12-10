@@ -181,9 +181,14 @@ export function CollectionView({ data, t, onOpenPaper }: Props) {
               <Button asChild className="gap-2 rounded-xl bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-lg shadow-blue-600/20 dark:from-blue-500 dark:to-cyan-400 dark:text-slate-950">
                 <a href="#/upload"><UploadCloud className="size-4" aria-hidden="true" /> {t("hero_cta_upload")}</a>
               </Button>
-              <Button variant="outline" asChild className="gap-2 rounded-xl bg-background/40 backdrop-blur">
-                <a href="#/summary"><Layers className="size-4" aria-hidden="true" /> {t("hero_cta_summary")}</a>
-              </Button>
+              {papers.length > 0 && <>
+                <Button variant="outline" asChild className="gap-2 rounded-xl bg-background/40 backdrop-blur">
+                  <a href="#/summary"><Layers className="size-4" aria-hidden="true" /> {t("nav_summary")}</a>
+                </Button>
+                <Button variant="outline" asChild className="gap-2 rounded-xl bg-background/40 backdrop-blur">
+                  <a href="#/metrics"><CircleDollarSign className="size-4" aria-hidden="true" /> {t("nav_metrics")}</a>
+                </Button>
+              </>}
             </div>
           </div>
 

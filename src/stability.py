@@ -27,7 +27,7 @@ from models import (
 from reviewer import build_collection_summary, review_paper_dry_run
 from verifier import normalize_quote, verify_dossier_grounding
 
-PROMPT_VERSION = "2026-12-07.phase5.v1"
+PROMPT_VERSION = "2026-12-09.phase6.v1"
 
 LLM_DETERMINISTIC_CONFIG: dict[str, Any] = {
     "temperature": 0.0,

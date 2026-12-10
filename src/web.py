@@ -14,6 +14,8 @@ import shutil
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 import zipfile
 from email.parser import BytesParser
@@ -468,6 +470,9 @@ def _create_run_record(
     run_id: str | None = None,
 ) -> dict:
     """Persist an audit's unique history row before any paper processing begins."""
+    # A deliberate history clear suppresses legacy-output auto-archiving only
+    # until the next explicit run is started.
+    (out_dir / ".db" / "history_cleared.json").unlink(missing_ok=True)
     rid = run_id or _new_run_id()
     now = time.time()
     title = (
@@ -661,6 +666,8 @@ def _sync_history_db(out_dir: Path) -> list[dict]:
 
 def _ensure_current_in_history(out_dir: Path) -> None:
     """If outputs exist on disk without a .history entry yet, snapshot them once."""
+    if (out_dir / ".db" / "history_cleared.json").is_file():
+        return
     if not out_dir.is_dir():
         return
     hist_root = out_dir / ".history"
@@ -751,13 +758,16 @@ def _run_background_audit(
     dry_run: bool,
     use_cache: bool,
     run_id: str,
+    openai_api_key: str | None = None,
 ) -> None:
     """Execute a run while updating its durable history row and per-run snapshots."""
-    _load_dotenv(override=True)
+    # Preserve the per-session OpenAI key supplied to /api/run.
+    _load_dotenv(override=False)
+    previous_api_key = os.environ.get("OPENAI_API_KEY")
     paper_dirs = discover_paper_dirs(collection_dir)
     started = time.perf_counter()
     prov = resolve_provider(model_name)
-    has_key = bool(os.environ.get("OPENAI_API_KEY") if prov == "openai" else os.environ.get("GEMINI_API_KEY"))
+    has_key = bool((openai_api_key or os.environ.get("OPENAI_API_KEY")) if prov == "openai" else os.environ.get("GEMINI_API_KEY"))
     with RUN_STATE_LOCK:
         RUN_STATE.update(
             {
@@ -834,6 +844,8 @@ def _run_background_audit(
     mon = threading.Thread(target=_monitor, daemon=True)
     mon.start()
     try:
+        if openai_api_key:
+            os.environ["OPENAI_API_KEY"] = openai_api_key
         run_pipeline(
             collection_dir=collection_dir,
             out_dir=out_dir,
@@ -873,6 +885,11 @@ def _run_background_audit(
     finally:
         stop_monitor.set()
         mon.join(timeout=1.0)
+        if openai_api_key:
+            if previous_api_key is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = previous_api_key
         with RUN_STATE_LOCK:
             RUN_STATE["running"] = False
             RUN_STATE["elapsed_seconds"] = round(time.perf_counter() - started, 2)
@@ -1294,6 +1311,64 @@ def make_handler(out_dir: Path):
                 return
             body = self.rfile.read(length) if length > 0 else b""
 
+            if req_path == "/api/auth/openai":
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except json.JSONDecodeError:
+                    payload = {}
+                api_key = str(payload.get("api_key") or "").strip()
+                if not api_key or len(api_key) > 512:
+                    self._send_json({"error": "Introduce una API key válida de OpenAI."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                base_url = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+                probe = json.dumps({
+                    "model": "gpt-4.1-mini",
+                    "messages": [{"role": "user", "content": "Reply OK."}],
+                    "max_tokens": 1,
+                }).encode("utf-8")
+                request = urllib.request.Request(
+                    f"{base_url}/chat/completions",
+                    data=probe,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=12) as response:
+                        if response.status != 200:
+                            raise RuntimeError("OpenAI no pudo validar el acceso al modelo.")
+                except urllib.error.HTTPError as exc:
+                    try:
+                        details = json.loads(exc.read().decode("utf-8", errors="replace"))
+                        api_error = details.get("error", {}) if isinstance(details, dict) else {}
+                        api_code = str(api_error.get("code") or "") if isinstance(api_error, dict) else ""
+                    except (json.JSONDecodeError, AttributeError):
+                        api_code = ""
+                    if exc.code == HTTPStatus.UNAUTHORIZED:
+                        message, status = "OpenAI rechazó la clave. Comprueba que esté completa y activa.", HTTPStatus.UNAUTHORIZED
+                    elif exc.code == HTTPStatus.FORBIDDEN:
+                        message, status = "La clave es reconocida, pero no tiene permiso para usar gpt-4.1-mini en Chat Completions.", HTTPStatus.FORBIDDEN
+                    elif exc.code == HTTPStatus.TOO_MANY_REQUESTS:
+                        message = "OpenAI reconoció la solicitud, pero la cuenta alcanzó un límite de uso o no tiene cuota disponible. Revisa Billing y Limits en OpenAI."
+                        status = HTTPStatus.TOO_MANY_REQUESTS
+                    elif exc.code == HTTPStatus.NOT_FOUND:
+                        message, status = "La clave fue recibida, pero gpt-4.1-mini no está disponible para este proyecto.", HTTPStatus.BAD_REQUEST
+                    else:
+                        message = f"OpenAI no pudo validar el acceso (HTTP {exc.code}, código {api_code or 'sin detalle'})."
+                        status = HTTPStatus.BAD_GATEWAY
+                    self._send_json({"error": message}, status=status)
+                    return
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    self._send_json(
+                        {"error": "El servidor no pudo contactar con OpenAI. Revisa la conexión a internet y vuelve a intentar."},
+                        status=HTTPStatus.BAD_GATEWAY,
+                    )
+                    return
+                self._send_json({"ok": True, "provider": "openai"})
+                return
+
             if req_path == "/api/upload":
                 fields, files = _parse_multipart(self.headers.get("Content-Type", ""), body)
                 if not files:
@@ -1351,10 +1426,15 @@ def make_handler(out_dir: Path):
                 except json.JSONDecodeError:
                     payload = {}
 
+                api_key = str(payload.get("openai_api_key") or "").strip()
+                if not api_key or len(api_key) > 512:
+                    self._send_json({"error": "Se requiere una API key válida de OpenAI para ejecutar la auditoría."}, status=HTTPStatus.UNAUTHORIZED)
+                    return
                 with RUN_STATE_LOCK:
                     if RUN_STATE["running"]:
                         self._send_json({"error": "Ya hay una auditoría en ejecución."}, status=HTTPStatus.CONFLICT)
                         return
+                os.environ["PAPERAUDIT_MODEL"] = "gpt-4.1-mini"
 
                 session_id = str(payload.get("session_id") or payload.get("source") or "sample").strip()
                 if session_id in ("sample", "data"):
@@ -1390,8 +1470,8 @@ def make_handler(out_dir: Path):
                 use_cache = bool(payload.get("use_cache", False))
                 run_async = bool(payload.get("async", False))
                 prov_used = resolve_provider(model_name)
-                has_key = bool(os.environ.get("OPENAI_API_KEY") if prov_used == "openai" else os.environ.get("GEMINI_API_KEY"))
-                effective_dry_run = dry_run or not has_key
+                has_key = bool(api_key)
+                effective_dry_run = dry_run
                 run_mode = "dry-run" if effective_dry_run else f"{prov_used}:{model_name}"
                 run_paper_dirs = discover_paper_dirs(run_dir)
                 if not run_paper_dirs:
@@ -1428,13 +1508,15 @@ def make_handler(out_dir: Path):
                 if run_async:
                     t = threading.Thread(
                         target=_run_background_audit,
-                        args=(run_dir, out_dir, source_label, model_name, effective_dry_run, use_cache, run_id),
+                        args=(run_dir, out_dir, source_label, model_name, effective_dry_run, use_cache, run_id, api_key),
                         daemon=True,
                     )
                     t.start()
                     self._send_json({"ok": True, "started": True, "run_id": run_id, "run": run_record}, status=HTTPStatus.ACCEPTED)
                     return
 
+                previous_api_key = os.environ.get("OPENAI_API_KEY")
+                os.environ["OPENAI_API_KEY"] = api_key
                 try:
                     meta = run_pipeline(
                         collection_dir=run_dir,
@@ -1453,6 +1535,11 @@ def make_handler(out_dir: Path):
                     with RUN_STATE_LOCK:
                         RUN_STATE.update({"running": False, "stage": "error", "last_error": error, "last_run_id": run_id})
                     self._send_json({"error": error, "run_id": run_id}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                finally:
+                    if previous_api_key is None:
+                        os.environ.pop("OPENAI_API_KEY", None)
+                    else:
+                        os.environ["OPENAI_API_KEY"] = previous_api_key
                 return
 
             if req_path == "/api/history/delete":
@@ -1536,8 +1623,8 @@ def main() -> None:
     cleanup_old_sessions()
     parser = argparse.ArgumentParser(description="Serve PaperAudit Web Dashboard")
     parser.add_argument("--out", type=Path, default=PROJECT_DIR / "outputs", help="Outputs directory")
-    parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host")
-    parser.add_argument("--port", type=int, default=8765, help="Bind port")
+    parser.add_argument("--host", type=str, default=os.environ.get("HOST", "127.0.0.1"), help="Bind host")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")), help="Bind port")
     args = parser.parse_args()
     _recover_interrupted_runs(args.out)
 

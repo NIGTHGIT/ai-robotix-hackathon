@@ -64,13 +64,31 @@ def run_budget_spent() -> float:
         return float(_RUN_BUDGET["spent"] or 0.0)
 
 
-def charge_run_budget(cost_usd: float, *, telemetry: dict[str, object] | None = None, input_tokens: int = 0, output_tokens: int = 0) -> None:
+def run_budget_limit() -> float | None:
+    """Return the configured per-run cap, if budget enforcement is enabled."""
+    with _BUDGET_LOCK:
+        limit = _RUN_BUDGET["limit"]
+        return float(limit) if limit is not None else None
+
+
+def charge_run_budget(
+    cost_usd: float,
+    *,
+    telemetry: dict[str, object] | None = None,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    keep_current_response: bool = False,
+) -> None:
     """Accumulate cost and abort (without retries) once the run cap is exceeded."""
     with _BUDGET_LOCK:
         limit = _RUN_BUDGET["limit"]
         _RUN_BUDGET["spent"] = round(float(_RUN_BUDGET["spent"] or 0.0) + max(0.0, float(cost_usd)), 6)
         spent = float(_RUN_BUDGET["spent"])
     if limit is not None and spent > float(limit):
+        if keep_current_response:
+            if telemetry is not None:
+                telemetry["budget_exceeded"] = True
+            return
         err = RunBudgetExceeded(
             f"MAX_RUN_COST_USD={float(limit):.4f} exceeded (spent ${spent:.4f}); aborting without retries."
         )
@@ -385,14 +403,19 @@ def _generate_with_backoff(
     client: object,
     telemetry: dict[str, object] | None = None,
     est_tokens: int = 4000,
+    fast_mode: bool = False,
     **kwargs: object,
 ) -> object:
     """Call Gemini generate_content with rate limiting, Retry-After support, and exponential backoff + jitter."""
     max_retries = max(0, int(os.environ.get("PAPERAUDIT_MAX_RETRIES", "5")))
+    if fast_mode:
+        max_retries = min(max_retries, 1)
     base_delays = (2.0, 5.0, 10.0, 20.0, 35.0)
     last_exc: Exception | None = None
 
     for attempt in range(max_retries + 1):
+        if telemetry is not None:
+            telemetry["api_attempts"] = int(telemetry.get("api_attempts", 0)) + 1
         wait_rl = _RATE_LIMITER.acquire(est_tokens=est_tokens)
         if telemetry is not None and wait_rl > 0:
             telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + wait_rl, 3)
@@ -425,11 +448,15 @@ def _call_with_model_fallback(
     fallback_model: str | None,
     telemetry: dict[str, object] | None = None,
     est_tokens: int = 4000,
+    fast_mode: bool = False,
     **kwargs: object,
 ) -> tuple[object, str, bool]:
     """Call primary model; on 404/403 model-access error, switch to fallback_model and warn."""
     try:
-        resp = _generate_with_backoff(client, telemetry=telemetry, est_tokens=est_tokens, model=primary_model, **kwargs)
+        resp = _generate_with_backoff(
+            client, telemetry=telemetry, est_tokens=est_tokens, fast_mode=fast_mode,
+            model=primary_model, **kwargs
+        )
         return resp, primary_model, False
     except Exception as exc:
         msg = str(exc)
@@ -439,7 +466,10 @@ def _call_with_model_fallback(
                 f"WARNING: Primary model '{primary_model}' unavailable ({exc}); switching to fallback '{fallback_model}'.",
                 file=sys.stderr,
             )
-            resp = _generate_with_backoff(client, telemetry=telemetry, est_tokens=est_tokens, model=fallback_model, **kwargs)
+            resp = _generate_with_backoff(
+                client, telemetry=telemetry, est_tokens=est_tokens, fast_mode=fast_mode,
+                model=fallback_model, **kwargs
+            )
             return resp, fallback_model, True
         raise
 
@@ -493,6 +523,7 @@ def _openai_chat_json(
     model_name: str,
     telemetry: dict[str, object],
     est_tokens: int,
+    fast_mode: bool = False,
 ) -> tuple[BaseModel, int, int]:
     """Call an OpenAI-compatible /chat/completions endpoint.
 
@@ -518,6 +549,8 @@ def _openai_chat_json(
     ]
 
     max_retries = max(0, int(os.environ.get("PAPERAUDIT_MAX_RETRIES", "5")))
+    if fast_mode:
+        max_retries = min(max_retries, 1)
     base_delays = (2.0, 5.0, 10.0, 20.0, 35.0)
     last_exc: Exception | None = None
 
@@ -540,6 +573,7 @@ def _openai_chat_json(
             return parsed_cached, 0, 0
 
     for attempt in range(max_retries + 1):
+        telemetry["api_attempts"] = int(telemetry.get("api_attempts", 0)) + 1
         wait_rl = _RATE_LIMITER.acquire(est_tokens=est_tokens)
         if wait_rl > 0:
             telemetry["retry_wait_seconds"] = round(float(telemetry.get("retry_wait_seconds", 0.0)) + wait_rl, 3)
@@ -645,6 +679,7 @@ def _openai_chat_json(
             telemetry=telemetry,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            keep_current_response=fast_mode,
         )
         return parsed, in_tok, out_tok
 
@@ -663,12 +698,12 @@ Review paper `{paper_id}` using ONLY the indexed evidence fragments and determin
 
 STRICT EVIDENCE RULES:
 - NEVER invent citations, page numbers, figures, tables, code lines, statistical tests, or computations.
-- Do NOT use web search or other people's assessments, including peer reviews, replications, commentaries, corrections, errata, reanalyses, or retractions.
-- Ignore files that contain those assessments even if they appear in the paper folder; reach conclusions only from the paper, its data, code, and ordinary supplementary materials.
+- Do NOT search the web for other people's assessments or use assessments found outside the supplied paper folder.
+- Use the paper, data, code, supplements, and any correction or erratum included in the supplied paper folder. Do not seek external peer reviews, replications, commentaries, reanalyses, or retraction notices.
 - If a metric cannot be recomputed from the supplied files, mark it as `not_reproducible` or `Cannot be assessed` and state exactly what is missing.
 
 Deterministic asset & quantitative inspection (actually executed on local files):
-- Prohibited external assessments: excluded from indexing and analysis.
+- External assessments are not searched for or used; supplied folder contents, including included corrections and errata, are eligible evidence.
 - CSV checks: {assets['csv_checks']}
 - Excel checks: {assets['excel_checks']}
 - R/Code checks: {assets['r_and_code_checks']}
@@ -683,7 +718,8 @@ Deterministic asset & quantitative inspection (actually executed on local files)
 - Automatically detected economic/cost statements: {assets.get('economic_hints', [])}
 
 SCIENTIFIC PRECISION RULES (apply to every paper and discipline):
-A. Metric comparability: before calling two values a discrepancy, verify that they share definition, unit, denominator, population, inclusion criteria, calculation method, aggregation level, and (when applicable) confidence interval. If any dimension differs, set `comparability` to `not_equivalent` and `status` to `not_comparable`; explain the difference. If dimensions are missing, set `comparability` to `uncertain` and `status` to `inconclusive`. NEVER declare a discrepancy between different metrics just because their names look similar.
+A. Citation precision: attach each citation to the specific statement it supports. Use a literal quote from the cited indexed chunk, and cite the smallest exact location available. A nearby passage, table caption, or general description does not support a numerical result unless it contains that result. Split claims when distinct parts rely on different evidence. If no supplied chunk directly supports a statement, say `Cannot be assessed` and identify the missing evidence; never add a citation just to make a claim look sourced.
+B. Metric comparability: before calling two values a discrepancy, verify that they share definition, unit, denominator, population, inclusion criteria, calculation method, aggregation level, and (when applicable) confidence interval. If any dimension differs, set `comparability` to `not_equivalent` and `status` to `not_comparable`; explain the difference. If dimensions are missing, set `comparability` to `uncertain` and `status` to `inconclusive`. NEVER declare a discrepancy between different metrics just because their names look similar.
 B. Cost vs cost-effectiveness: distinguish (1) an intervention cost/price estimate, (2) a cost comparison, (3) cost-benefit analysis, (4) cost-effectiveness analysis, and (5) cost-utility analysis. A paper that only estimates a price/cost does NOT demonstrate cost-effectiveness. Only mark cost-effectiveness supported when the source documents a comparator, a health outcome, and an incremental analysis (ICER/QALY, perspective, time horizon as applicable). Otherwise use `cannot_be_assessed` or `not_supported` and add a `missing_information` or `methodological_limitation` finding.
 C. Sample sizes: when several N values appear, identify each population, the exact location of each number, which analysis uses it, exclusions, and subcohorts. Distinguish `different_populations`, `apparent_discrepancy`, `confirmed_contradiction`, and `insufficient_info`. A confirmed contradiction requires the same population and analysis, plus at least two verified citations. Do not turn a subcohort difference into an error.
 D. Findings classification: use exactly `confirmed_error`, `confirmed_contradiction`, `apparent_discrepancy`, `methodological_limitation`, `missing_information`, `not_reproducible`, or `insufficient_evidence`. Do not put methodological limitations or missing information in `documented_problems` or `confirmed_error`. Confirmed errors/contradictions require verified citations or a concrete file/table location.
@@ -709,6 +745,9 @@ Requirements:
 13. {"A previous citation attempt failed deterministic grounding; repair citations using exact source substrings only. Reassess any claim for which recovered evidence is provided." if repair_invalid_citations else "Do not cite text outside the indexed chunks."}
 14. `reported_statistics`: ONLY when the paper explicitly gives two group frequencies with a test statistic (Z, chi-square or Fisher), transcribe `frequencies`, `denominators` (or `standard_errors` when the paper reports mean ± SE and no denominator), `statistic`, `published_value`, `published_p`, `estimator_declared` and a literal `evidence_quote`. NEVER compute the statistic yourself and never invent a denominator; leave the list empty otherwise. The engine will recompute it and may ask the authors about an undeclared estimator.
 15. `main_claims` and `evidence_check`: when the paper supplies a main results table (CSV, Excel or a PDF table) and the text discusses its values, add one claim that summarizes the table's principal result and cite the exact table chunk with a literal row or cell quote. Do not enumerate every table or every cell, and never introduce a value that is not in the supplied file or PDF.
+   Coverage: capture each distinct primary endpoint or key result that materially supports the abstract/conclusion, including separate cohorts and outcomes when they answer different questions. Do not merge unrelated outcomes into one vague claim. Include essential effect sizes, denominators, uncertainty intervals, and p-values only when stated in the evidence. Keep secondary/exploratory results concise, and do not create a claim for every table row or cite a broad chunk that does not literally support the result.
+16. `main_claims` and `evidence_check`: when the paper reports the composition of its study sample (subgroups, onset types, family counts or strata), add one claim that states the reported counts and labels exactly, with a literal citation. Do not infer a split, merge populations or round counts. This is separate from the main table claim when the table reports different variables.
+17. `findings`: when the Methods define the control group (source, relatedness or matching variables) and the paper describes it differently elsewhere (for example "age-matched" in the abstract versus a named registry or grandparents in the Methods), record a low-severity finding with both literal descriptions. Do not call it a confirmed error; if the descriptions are compatible, do not create a finding. Add a concise author question asking to reconcile the definitions.
 
 Indexed Evidence Chunks:
 {context_text}
@@ -722,8 +761,9 @@ def review_paper_openai_with_usage(
     model_name: str = "gpt-4.1-mini",
     critic_model_name: str | None = None,
     repair_invalid_citations: bool = False,
+    fast_mode: bool = False,
 ) -> tuple[ReviewDossier, dict[str, object]]:
-    """Generate a structured ReviewDossier + adversarial critic pass via OpenAI Chat Completions."""
+    """Generate a structured ReviewDossier via OpenAI Chat Completions."""
     selected, ctx_meta = _select_context_chunks(chunks)
     context_text = _format_chunks_for_prompt(selected)
     est_tokens = max(1000, len(context_text) // 4)
@@ -740,7 +780,9 @@ def review_paper_openai_with_usage(
 
     prompt = _build_review_prompt(paper_id, context_text, assets, repair_invalid_citations=repair_invalid_citations)
     try:
-        dossier_obj, in_tok, out_tok = _openai_chat_json(prompt, ReviewDossier, model_name, telemetry, est_tokens)
+        dossier_obj, in_tok, out_tok = _openai_chat_json(
+            prompt, ReviewDossier, model_name, telemetry, est_tokens, fast_mode=fast_mode
+        )
     except Exception as exc:
         existing = getattr(exc, "paper_telemetry", {}) or {}
         setattr(exc, "paper_telemetry", {**telemetry, **existing})
@@ -748,7 +790,7 @@ def review_paper_openai_with_usage(
 
     dossier = ReviewDossier.model_validate(dossier_obj)
 
-    if not repair_invalid_citations:
+    if not repair_invalid_citations and not fast_mode:
         critic_model = critic_model_name or os.environ.get("OPENAI_CRITIC_MODEL") or model_name
         critic_prompt = f"""You are an adversarial methodological critic.
 Inspect this draft review of `{paper_id}` and the deterministic checks.
@@ -757,7 +799,9 @@ Draft summary: {dossier.summary}
 Deterministic checks: {assets.get('generic_checks', [])}
 """
         try:
-            critic_obj, c_in, c_out = _openai_chat_json(critic_prompt, CriticPassOutput, critic_model, telemetry, 1500)
+            critic_obj, c_in, c_out = _openai_chat_json(
+                critic_prompt, CriticPassOutput, critic_model, telemetry, 1500
+            )
             in_tok += c_in
             out_tok += c_out
             critic_out = CriticPassOutput.model_validate(critic_obj)
@@ -780,6 +824,8 @@ Deterministic checks: {assets.get('generic_checks', [])}
         "model_used": model_name,
         "fallback_used": False,
         "retries": int(telemetry["retries"]),
+        "api_attempts": int(telemetry.get("api_attempts", 0)),
+        "budget_exceeded": bool(telemetry.get("budget_exceeded", False)),
         "retry_wait_seconds": float(telemetry["retry_wait_seconds"]),
         "rate_limit_429_count": int(telemetry["rate_limit_429_count"]),
         "llm_cache_hits": int(telemetry.get("llm_cache_hit", 0)),
@@ -797,6 +843,7 @@ def review_paper_llm_with_usage(
     model_name: str = "gemini-3.5-flash-lite",
     critic_model_name: str | None = None,
     repair_invalid_citations: bool = False,
+    fast_mode: bool = False,
 ) -> tuple[ReviewDossier, dict[str, object]]:
     """Route review generation to OpenAI or Google Gemini based on env/model."""
     if resolve_provider(model_name) == "openai":
@@ -807,6 +854,7 @@ def review_paper_llm_with_usage(
             model_name=model_name,
             critic_model_name=critic_model_name,
             repair_invalid_citations=repair_invalid_citations,
+            fast_mode=fast_mode,
         )
     return review_paper_gemini_with_usage(
         paper_id,
@@ -815,6 +863,7 @@ def review_paper_llm_with_usage(
         model_name=model_name,
         critic_model_name=critic_model_name,
         repair_invalid_citations=repair_invalid_citations,
+        fast_mode=fast_mode,
     )
 
 
@@ -825,6 +874,7 @@ def review_paper_gemini_with_usage(
     model_name: str = "gemini-3.5-flash-lite",
     critic_model_name: str | None = None,
     repair_invalid_citations: bool = False,
+    fast_mode: bool = False,
 ) -> tuple[ReviewDossier, dict[str, int | float]]:
     """Generate a structured ReviewDossier + adversarial critic pass and return token usage."""
     from google import genai
@@ -854,6 +904,7 @@ def review_paper_gemini_with_usage(
             fallback_model=fallback_model,
             telemetry=telemetry,
             est_tokens=est_tokens,
+            fast_mode=fast_mode,
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -873,7 +924,7 @@ def review_paper_gemini_with_usage(
         raise
 
     # Adversarial critic second pass (skip during citation-repair retry to save cost)
-    if not repair_invalid_citations:
+    if not repair_invalid_citations and not fast_mode:
         critic_model = critic_model_name or os.environ.get("GEMINI_CRITIC_MODEL") or model_name
         critic_prompt = f"""You are an adversarial methodological critic.
 Inspect this draft review of `{paper_id}` and the deterministic checks.
@@ -886,6 +937,7 @@ Deterministic checks: {assets.get('generic_checks', [])}
                 client,
                 telemetry=telemetry,
                 est_tokens=1500,
+                fast_mode=fast_mode,
                 model=critic_model,
                 contents=critic_prompt,
                 config=types.GenerateContentConfig(
@@ -910,7 +962,13 @@ Deterministic checks: {assets.get('generic_checks', [])}
 
     # Approximate Gemini Flash-Lite pricing ($0.075 / 1M input, $0.30 / 1M output)
     cost_usd = estimate_cost_usd(model_used, in_tok, out_tok)
-    charge_run_budget(cost_usd, telemetry=telemetry, input_tokens=in_tok, output_tokens=out_tok)
+    charge_run_budget(
+        cost_usd,
+        telemetry=telemetry,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        keep_current_response=fast_mode,
+    )
     return dossier, {
         "input_tokens": in_tok,
         "output_tokens": out_tok,
@@ -918,6 +976,8 @@ Deterministic checks: {assets.get('generic_checks', [])}
         "model_used": model_used,
         "fallback_used": fallback_used,
         "retries": int(telemetry["retries"]),
+        "api_attempts": int(telemetry.get("api_attempts", 0)),
+        "budget_exceeded": bool(telemetry.get("budget_exceeded", False)),
         "retry_wait_seconds": float(telemetry["retry_wait_seconds"]),
         "rate_limit_429_count": int(telemetry["rate_limit_429_count"]),
         "omitted_chunks": int(telemetry["omitted_chunks"]),

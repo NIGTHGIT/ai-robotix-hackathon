@@ -1,0 +1,26 @@
+services:
+  paperaudit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    expose:
+      - "8765"
+    volumes:
+      - paperaudit_outputs:/app/outputs
+      - paperaudit_uploads:/app/uploads
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/status', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  paperaudit_outputs:
+  paperaudit_uploads:

@@ -16,7 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from dispatch import dispatch_reported_statistics, dispatch_text
-from models import Citation, DataCodeCheck, ExecutionRecord, QuantitativeCheck, ReportingGaps, ReviewDossier
+from models import Citation, ClaimCheck, DataCodeCheck, EvidenceChunk, ExecutionRecord, QuantitativeCheck, ReportingGaps, ReviewDossier
 from recompute import difference_from_reported_se
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -221,6 +221,56 @@ def test_composite_claim_is_split_into_description_and_significance():
     assert any("Z = 2.44" in item for item in dossier.main_claims)
     assert not any("significan" in item.lower() and "0.50" in item for item in dossier.main_claims)
 
+
+def test_verified_significance_subclaim_is_demoted_when_execution_check_disagrees():
+    from precision import split_measurement_and_significance
+    from models import ReportedStatisticInput
+
+    source = (
+        "The allele frequency in the 30 patients (0.50 t 0.06) differed significantly "
+        "from the frequency found in the 91 controls (0.16 ± 0.03; Z = 2.44, P = 0.014)."
+    )
+    chunk = EvidenceChunk(
+        chunk_id="paper::p3::c2",
+        paper_id="se-check",
+        source_file="paper.pdf",
+        source_type="pdf",
+        page=3,
+        section="Results",
+        text=source,
+    )
+    claim = _composite_claim()
+    claim.subclaims[2].verdict = "Verified"
+    claim.subclaims[2].text = "The difference between patients and controls is statistically significant."
+    claim.subclaims[2].rationale = "The paper reports Z=2.44 and P=0.014."
+    dossier = _dossier(
+        evidence_check=[claim],
+        main_claims=[claim.claim_text],
+        data_and_code_check=DataCodeCheck(quantitative_checks=[_failing_se_check()]),
+        reported_statistics=[
+            ReportedStatisticInput(
+                statistic="z",
+                published_value=2.44,
+                published_p=0.014,
+                frequencies=[0.50, 0.16],
+                denominators=[30, 91],
+                standard_errors=[0.06, 0.03],
+                evidence_quote="not literal because OCR changed the plus-minus glyph",
+            )
+        ],
+    )
+
+    split_measurement_and_significance(dossier, [chunk])
+
+    assert len(dossier.evidence_check) == 2
+    assert dossier.evidence_check[0].verdict == "Verified"
+    assert "significan" not in dossier.evidence_check[0].claim_text.lower()
+    pending = dossier.evidence_check[1]
+    assert pending.verdict == "Cannot be assessed"
+    assert "Z statistic was 2.44" in pending.claim_text
+    assert pending.citations[0].evidence_quote in source
+    assert pending.citations[0].verified
+
     # Idempotent: the pending sub-claim is no longer inside the parent.
     split_measurement_and_significance(dossier)
     assert len(dossier.evidence_check) == 2
@@ -266,6 +316,68 @@ def test_composite_claim_is_not_split_without_pending_measurements():
     )
     split_measurement_and_significance(dossier)
     assert len(dossier.evidence_check) == 1
+
+
+def test_flat_significance_claim_is_split_only_from_a_literal_reported_statistic():
+    from precision import split_measurement_and_significance
+
+    quote = HARD_WRAPPED
+    chunk = EvidenceChunk(
+        chunk_id="paper::p1::c0",
+        paper_id="se-check",
+        source_file="paper.pdf",
+        source_type="pdf",
+        page=1,
+        section="Abstract",
+        text=quote,
+    )
+    citation = Citation(
+        chunk_id=chunk.chunk_id,
+        source_file=chunk.source_file,
+        location="PDF p. 1, Abstract",
+        evidence_quote=quote,
+        verified=True,
+    )
+    claim = ClaimCheck(
+        claim_id="C1",
+        claim_number=1,
+        claim_text="The APOE-e4 allele frequency significantly increased in affected patients versus controls.",
+        verdict="Verified",
+        scientific_status="SUPPORTED",
+        rationale="The abstract reports the association.",
+        citations=[citation],
+    )
+    dossier = _dossier(
+        main_claims=[claim.claim_text],
+        evidence_check=[claim],
+        reported_statistics=[
+            {
+                "statistic": "z",
+                "published_value": 2.44,
+                "published_p": 0.014,
+                "frequencies": [0.50, 0.16],
+                "standard_errors": [0.06, 0.03],
+                "evidence_quote": quote,
+            }
+        ],
+        data_and_code_check=DataCodeCheck(quantitative_checks=[_failing_se_check()]),
+    )
+
+    split_measurement_and_significance(dossier, [chunk])
+
+    assert len(dossier.evidence_check) == 2
+    measurement, significance = dossier.evidence_check
+    assert measurement.verdict == "Verified"
+    assert "significantly" not in measurement.claim_text.lower()
+    assert "0.50 ± 0.06" in measurement.claim_text
+    assert "0.16 ± 0.03" in measurement.claim_text
+    assert significance.verdict == "Cannot be assessed"
+    assert significance.claim_text == "The reported Z statistic was 2.44 (P = 0.014)."
+    assert all(c.verified for c in significance.citations)
+    assert any(significance.claim_text == claim_text for claim_text in dossier.main_claims)
+
+    split_measurement_and_significance(dossier, [chunk])
+    assert len(dossier.evidence_check) == 2
 
 
 @pytest.mark.skipif(not PAPER_03.exists(), reason="paper dataset not present")

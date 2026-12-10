@@ -6,9 +6,17 @@ Sistema automatizado de auditoría científica que revisa colecciones de artícu
 
 ## 1. Estructura del repositorio
 
+### Recorrido de la interfaz
+
+Al abrir PaperAudit, la interfaz solicita una clave de OpenAI y valida que sea aceptada por la API. La clave se conserva en memoria del navegador y se envía al servidor local solo para ejecutar el modelo `gpt-4.1-mini`; el servidor restaura su valor anterior al terminar la ejecución, y no la escribe en archivos ni la incluye en este repositorio. Después, el recorrido es secuencial: cargar una carpeta o ZIP, iniciar la auditoría, ver el progreso y, al terminar, abrir el artículo para inspeccionar su dossier, resumen de colección y métricas. El servidor también exige la clave para iniciar una ejecución. Para el Writeup, indica que el proveedor es OpenAI, el modelo `gpt-4.1-mini` y que la variable de ejecución del motor es `OPENAI_API_KEY`; los jueces introducen su propia clave en la pantalla inicial.
+
 ```text
 ai-robotix-hackathon/
 ├── Makefile                        # Ejecución con un solo comando: `make run COLLECTION=./collection`
+├── Dockerfile                      # Imagen multi-stage: frontend compilado + servidor Python
+├── compose.yaml                    # Compose para Dokploy, con volúmenes persistentes
+├── compose.local.yaml              # Publica localhost:8765 solo para desarrollo local
+├── .dockerignore                   # Excluye claves, datos del concurso y outputs del contexto Docker
 ├── requirements.txt                # Dependencias fijadas (google-genai, pydantic, pymupdf, openpyxl, xlrd, pytest)
 ├── README.md                       # Documentación técnica y guía de uso
 ├── FAILURE.md                      # Fallo real observado en el verificador de citas y su mitigación
@@ -63,7 +71,7 @@ No delega la aritmética al LLM; ejecuta comprobaciones en Python puro:
   - Sumas de conteos y prueba **chi-cuadrado (`scipy.stats.chi2_contingency`)** cuando existen columnas de casos y totales.
 - **Chequeos genéricos de PDF (`_generic_pdf_checks`)**: detecta porcentajes `>100%` y estimadores fuera de sus intervalos de confianza reportados en el texto.
 - **Código suministrado**: identifica scripts y notebooks, pero no los ejecuta. El runner actual no proporciona aislamiento seguro para código no confiable; esos resultados se reportan como `Cannot be assessed` salvo que puedan reproducirse desde los datos con verificaciones deterministas.
-- **Exclusión de evaluaciones externas**: no indexa ni analiza archivos identificados por nombre o título como peer reviews, correcciones, erratas, retractaciones, replicaciones, reanálisis o comentarios. La evaluación usa el artículo, sus datos/código y suplementos ordinarios permitidos por las reglas del hackathon.
+- **Uso de la evidencia permitida**: no busca ni utiliza evaluaciones externas. Analiza los archivos suministrados en la carpeta del artículo, incluidas las correcciones o erratas incluidas allí, además del artículo, datos, código y suplementos.
 
 ### 4) Selección BM25, Revisión y Crítica Adversarial ([`src/reviewer.py`](src/reviewer.py))
 - **`_select_context_chunks` + `_bm25_score`**: prioriza datos/código permitidos, primeras páginas (`Abstract`/introducción) y ordena el resto del PDF mediante un score tipo **BM25** sobre términos de evidencia (`table`, `figure`, `ci`, `p<`, `odds`, `ratio`, `limitation`, `bias`, etc.).
@@ -106,7 +114,7 @@ La auditoría de causas raíz, el alcance de las métricas y las limitaciones pe
 
 ## 3. Modelos, proveedores y claves
 
-Las claves se leen únicamente desde variables de entorno (nunca en el repositorio; ver [`.env.example`](.env.example)).
+La CLI lee las claves desde variables de entorno (nunca las incluyas en el repositorio; ver [`.env.example`](.env.example)). La interfaz web solicita y valida una clave OpenAI por sesión y la pasa al motor en tiempo de ejecución. La interfaz usa OpenAI `gpt-4.1-mini`; Gemini sigue disponible para la CLI.
 
 | Variable | Valor por defecto | Proveedor / Modelo exacto | Uso |
 | :--- | :--- | :--- | :--- |
@@ -116,18 +124,34 @@ Las claves se leen únicamente desde variables de entorno (nunca en el repositor
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Endpoint compatible con OpenAI | Proxy o gateway opcional |
 | `GEMINI_API_KEY` | — | Google Gemini API | Alternativa (`PAPERAUDIT_PROVIDER=gemini`) |
 | `PAPERAUDIT_FALLBACK_MODEL` | `gemini-2.5-flash-lite` | Google Gemini | Respaldo automático en la ruta Gemini ante `404`/`403` |
-| `PAPERAUDIT_CONCURRENCY` | `2` | Local (`asyncio`) | Papers concurrentes (respeta límites RPM) |
+| `PAPERAUDIT_CONCURRENCY` | `5` | Local (ThreadPoolExecutor) | Papers concurrentes (ajustable y sujeto a límites RPM/TPM) |
 
 ---
 
 ## 4. Instalación y ejecución
 
-> **Nota sobre los datos**: Por las reglas de la competición, los artículos de prueba no se redistribuyen en este repositorio. Coloca tu carpeta de colección en `./collection` (un subdirectorio por paper con `paper.pdf` y opcionalmente `data/`, suplementos ordinarios, `code/`, `README.md`). Los archivos de evaluaciones externas —incluidos peer reviews, correcciones, erratas, retractaciones, replicaciones, reanálisis o comentarios— se excluyen por nombre y título del análisis.
+> **Nota sobre los datos**: Por las reglas de la competición, los artículos de prueba no se redistribuyen en este repositorio. Coloca tu carpeta de colección en `./collection` (un subdirectorio por paper con `paper.pdf` y opcionalmente `data/`, `supplements/`, `code/`, `README.md` y correcciones o erratas suministradas). El sistema no busca evaluaciones externas; las correcciones o erratas incluidas en la carpeta suministrada sí pueden usarse, conforme a la aclaración oficial del host.
 
 ### Instalación y ejecución en un comando
 ```bash
 pip install -r requirements.txt && export OPENAI_API_KEY="tu_clave" && make run COLLECTION=./collection
 ```
+
+### Instalación reproducible desde la terminal
+
+Desde la raíz del repositorio, en Linux/macOS:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+export OPENAI_API_KEY="tu_clave"
+PAPERAUDIT_CONCURRENCY=5 PYTHONPATH=src python src/main.py \
+  --collection ./collection --out ./outputs/demo
+```
+
+En Windows PowerShell, activa el entorno con `.venv\Scripts\Activate.ps1` y define la clave con `$env:OPENAI_API_KEY="tu_clave"`; el resto del comando Python es el mismo. Descarga la colección desde la pestaña Data de Kaggle y descomprímela localmente en `./collection`. No subas los papers del hackathon al repositorio público. Para procesar un solo artículo, apunta `--collection` a su carpeta, por ejemplo `./collection/01_Meigs_2008_Type_2_Diabetes`. Para probar la interfaz, compila primero el frontend (`cd frontend && npm ci && npm run build`), vuelve a la raíz y ejecuta `PYTHONPATH=src python src/web.py --out outputs --port 8765`; abre `http://127.0.0.1:8765`.
 
 > Para usar Google Gemini en su lugar: `export GEMINI_API_KEY="tu_clave" PAPERAUDIT_MODEL="gemini-3.5-flash-lite"`.
 
@@ -152,17 +176,49 @@ python src/benchmark.py --compare outputs/.benchmarks/v1/benchmark.json outputs/
 python src/web.py --out outputs --port 8765
 
 # Tests (pasan en clon limpio sin datos de la competición)
-pytest -v
+python -m pytest -q
+
+# Caso negativo reproducible: el texto afirma OR 1.12 / IC 1.07–1.17,
+# pero la cita fuente contiene OR 1.11 / IC 1.05–1.17. Debe quedar Cannot be assessed.
+python -m pytest -q tests/test_phase6_precision.py -k numeric_mismatch
 
 # Validar invariantes de los dossiers generados (falla con código != 0)
-python src/validate_outputs.py --out outputs
+PYTHONPATH=src python src/validate_outputs.py --out outputs/demo
 ```
+
+El caso negativo es sintético y no redistribuye los papers del concurso. Comprueba que PaperAudit no marque como `Verified` un resultado cuando las cifras de la afirmación no coinciden con la cita. La prueba documenta el fallo detectado durante las corridas pagadas y el comportamiento corregido. Para una prueba integrada de solo lectura, ejecuta el pipeline con `--dry-run`; para medir calidad del modelo se necesita `OPENAI_API_KEY` y cada llamada puede generar costo.
 
 Cada corrida escribe además `outputs/paper_metrics.json` con tiempo, tokens y costo por paper (tiempo y tokens medidos; costo estimado a partir de tokens y precio del modelo).
 
+## 5. Docker y despliegue en Dokploy
+
+La imagen compila React y lo sirve desde el mismo contenedor que el servidor Python. El contexto Docker excluye `.env`, la colección del concurso, `data/`, `uploads/` y `outputs/`; la imagen no contiene la colección ni API keys. Los resultados y archivos subidos se guardan en volúmenes persistentes.
+
+### Probar con Docker local
+
+Requiere Docker Engine y Docker Compose v2. Desde la raíz del repositorio:
+
+```bash
+PAPERAUDIT_LOCAL_PORT=18765 docker compose -f compose.yaml -f compose.local.yaml up --build -d
+docker compose -f compose.yaml -f compose.local.yaml ps
+curl -fsS http://127.0.0.1:18765/api/status
+```
+
+Abre `http://127.0.0.1:18765`. Si ese puerto está ocupado, cambia `PAPERAUDIT_LOCAL_PORT`. La interfaz pedirá la clave OpenAI cuando entres; no hace falta crear un `.env` con la clave. Para ver los logs usa `docker compose -f compose.yaml -f compose.local.yaml logs -f paperaudit`; para parar sin borrar datos ejecuta `docker compose -f compose.yaml -f compose.local.yaml down`. Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios.
+
+### Subir a Dokploy
+
+1. Sube el código a un repositorio GitHub accesible para tu servidor. No añadas papers, claves, `.env`, `outputs/` ni `uploads/` al repositorio.
+2. En Dokploy crea un **Project** y añade un servicio **Docker Compose** (no Docker Stack), conectado al repositorio y la rama. Define el Compose Path como `./compose.yaml` y despliega.
+3. En la pestaña **Domains** del servicio añade tu dominio y selecciona el servicio `paperaudit` con puerto de contenedor `8765`. Configura el DNS del dominio hacia tu servidor antes de pedir HTTPS y vuelve a desplegar después de cambiar el dominio.
+4. Cuando el despliegue esté saludable, abre el dominio. Cada usuario introduce su propia clave OpenAI en PaperAudit. No definas `OPENAI_API_KEY` en las variables de Dokploy ni en el Compose.
+5. Protege el dominio con Cloudflare Access, VPN u otra capa de autenticación. La pantalla de API key autoriza llamadas a OpenAI; **no** es una cuenta de usuario ni protege por sí sola los dossiers y archivos cargados frente a otras personas que alcancen el dominio.
+
+Dokploy permite configurar el dominio de Compose desde su interfaz y enrutar al puerto interno del servicio; no hace falta publicar el puerto del contenedor directamente al host. Los cambios de dominio requieren un nuevo despliegue y los volúmenes deben ser persistentes para conservar archivos entre despliegues. Consulta la [guía oficial de Compose](https://docs.dokploy.com/docs/core/docker-compose), [dominios de Compose](https://docs.dokploy.com/docs/core/docker-compose/domains) y [solución de problemas de dominios](https://docs.dokploy.com/docs/core/troubleshooting/domains).
+
 ---
 
-## 5. Créditos y licencias
+## 6. Créditos y licencias
 
 | Componente | Versión / Fuente | Licencia | Notas |
 | :--- | :--- | :--- | :--- |
@@ -217,4 +273,6 @@ Solo un hallazgo **confirmado** cuenta para la severidad: una `apparent_discrepa
 
 ### Tiempo y costo por paper (medidos)
 
-Corrida real de 5 artículos con `gpt-4.1-mini`: **502 s** y **$0.094** en total (≈100 s y ≈$0.019 por paper). Benchmark de 3 repeticiones sobre Meigs: **$0.0195 ± 0.0006** y **259 s ± 173 s** de pared. Los tokens son medidos de la respuesta del proveedor; el costo USD es estimado con el precio del modelo ($0.40/1M entrada, $1.60/1M salida).
+Última corrida pagada completa documentada en [`RUN_DETAILS.md`](RUN_DETAILS.md): cinco artículos con `gpt-4.1-mini`, concurrencia 5, **94.8 s de pared** y costo estimado **$0.102502** (≈**$0.020500 por paper**). El costo se calcula con los tokens medidos por el proveedor y el precio configurado del modelo ($0.40/1M tokens de entrada, $1.60/1M de salida); puede cambiar si cambia la tarifa. La comparación con OpenCode es una heurística léxica revisable, no una calificación del jurado. El registro incluye métricas, limitaciones y un fallo documentado de cita/valor.
+
+Guion de demostración en español, alineado con el flujo y los entregables del hackathon: [`docs/GUION_VIDEO_DEMO.md`](docs/GUION_VIDEO_DEMO.md).

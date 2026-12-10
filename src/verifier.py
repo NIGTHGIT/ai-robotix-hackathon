@@ -1674,18 +1674,36 @@ def verify_dossier_grounding(
 
         # Numbers asserted by the claim must appear in its validated quotes.
         claim_level_block = False
-        missing_main = _missing_numbers(check.claim_text, [c.evidence_quote for c in valid_cits if c.verified])
-        if missing_main:
+        main_quotes = [c.evidence_quote for c in valid_cits if c.verified]
+        missing_claim_numbers = _missing_numbers(check.claim_text, main_quotes)
+        missing_rationale_numbers = _missing_numbers(check.rationale or "", main_quotes)
+        missing_main = sorted(set(missing_claim_numbers + missing_rationale_numbers))
+        if missing_claim_numbers or (missing_rationale_numbers and not check.subclaims):
             claim_level_block = True
             if check.verdict == "Verified":
                 check.verdict = "Cannot be assessed"
                 check.scientific_status = "INSUFFICIENT_EVIDENCE"
                 check.rationale = f"{check.rationale} [Cifras del claim sin cita validada: {', '.join(missing_main[:6])}.]"
+        elif missing_rationale_numbers and check.subclaims:
+            # A composite verdict is derived from its individually cited
+            # subclaims. Do not let unsupported numbers in narrative rationale
+            # overturn those checks; remove the numbers from the exported text.
+            check.rationale = (
+                "El veredicto global se deriva de las subafirmaciones evaluadas por separado; "
+                "los detalles numéricos adicionales de la justificación original no quedaron respaldados."
+            )
         for sub in check.subclaims:
-            missing_sub = _missing_numbers(sub.text, [c.evidence_quote for c in (sub.citations or []) if c.verified])
+            sub_quotes = [c.evidence_quote for c in (sub.citations or []) if c.verified]
+            missing_sub = sorted(set(
+                _missing_numbers(sub.text, sub_quotes)
+                + _missing_numbers(sub.rationale or "", sub_quotes)
+            ))
             if missing_sub and sub.verdict == "Verified":
                 sub.verdict = "Cannot be assessed"
-                sub.rationale = f"{sub.rationale} [Cifras sin cita validada: {', '.join(missing_sub[:6])}.]"
+                sub.rationale = (
+                    "La cita localizada no respalda todas las cifras de esta subafirmación; "
+                    "se necesita una fuente que coincida con los valores declarados."
+                )
 
         # The paper's own abstract is not evidence of its results. Design or
         # metadata claims are exempt: the cap targets asserted findings.
@@ -1708,7 +1726,16 @@ def verify_dossier_grounding(
 
         # A sub-claim whose evidence fully supports it cannot stay Cannot.
         for sub in check.subclaims:
-            if sub.verdict == "Cannot be assessed" and any(c.claim_supported for c in (sub.citations or [])):
+            sub_quotes = [c.evidence_quote for c in (sub.citations or []) if c.verified]
+            missing_sub = (
+                _missing_numbers(sub.text, sub_quotes)
+                + _missing_numbers(sub.rationale or "", sub_quotes)
+            )
+            if (
+                sub.verdict == "Cannot be assessed"
+                and not missing_sub
+                and any(c.claim_supported for c in (sub.citations or []))
+            ):
                 sub.verdict = "Verified"
 
         # Re-apply the single composite policy after sub-claim downgrades.

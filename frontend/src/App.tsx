@@ -16,7 +16,6 @@ import { CollectionView } from "@/views/CollectionView";
 import { DossierView } from "@/views/DossierView";
 import { SummaryView } from "@/views/SummaryView";
 import { MetricsView } from "@/views/MetricsView";
-import { EvaluationCenterView } from "@/views/EvaluationCenterView";
 
 type DashState = "loading" | "error" | "ready";
 
@@ -35,13 +34,17 @@ function parseHash(rawHash: string): ParsedHash {
   const paperId = route === "paper" && segments[1] ? decodeURIComponent(segments.slice(1).join("/")) : null;
   const params = new URLSearchParams(queryPart);
   return {
-    route: route === "inicio" ? "upload" : route,
+    route: route === "inicio" || route === "eval" ? "upload" : route,
     paperId,
     runParam: params.get("run"),
   };
 }
 
 export function App() {
+  const [openAiKey, setOpenAiKey] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [unlocked, setUnlocked] = useState(false);
   const initialHash = location.hash || "#/upload";
   const [hash, setHash] = useState(initialHash);
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem("pa_lang") as Lang) || "es");
@@ -184,11 +187,12 @@ export function App() {
     return () => { window.removeEventListener("hashchange", onHash); window.removeEventListener("keydown", onEsc); };
   }, []);
 
-  const ensureChunks = async (paperId: string) => {
-    const key = `${activeRunId}:${paperId}`;
+  const ensureChunks = async (paperId: string, runId: string = activeRunId) => {
+    const key = `${runId}:${paperId}`;
     if (chunksCache[key]) return;
     try {
-      const res = await fetch(`/api/chunks/${encodeURIComponent(paperId)}${runQuery()}`);
+      const query = runId && runId !== "current" ? `?run=${encodeURIComponent(runId)}` : "";
+      const res = await fetch(`/api/chunks/${encodeURIComponent(paperId)}${query}`);
       if (res.ok) {
         const j = await res.json();
         setChunksCache((prev) => ({ ...prev, [key]: j.chunks || {} }));
@@ -198,12 +202,15 @@ export function App() {
     }
   };
 
-  const openPaper = (paperId: string) => {
-    void ensureChunks(paperId);
-    if (!dashboardCache[activeRunId]) {
-      void refreshDashboard(true, activeRunId);
+  const openPaper = async (paperId: string) => {
+    const runId = activeRunId;
+    const latest = await refreshDashboard(true, runId);
+    if (!latest?.papers.some((paper) => paper.paper_id === paperId)) {
+      showToast("El dossier todavía no está disponible. Espera a que termine la ejecución.", "info");
+      return;
     }
-    location.hash = withRun(`#/paper/${encodeURIComponent(paperId)}`);
+    await ensureChunks(paperId, runId);
+    location.hash = withRun(`#/paper/${encodeURIComponent(paperId)}`, runId);
   };
 
   const selectHistoryRun = async (rid: string) => {
@@ -251,7 +258,7 @@ export function App() {
       const res = await fetch("/api/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, exclude_papers: excluded, dry_run: dryRun, use_cache: useCache, async: true }),
+        body: JSON.stringify({ session_id: sessionId, exclude_papers: excluded, dry_run: dryRun, use_cache: useCache, async: true, openai_api_key: openAiKey }),
       });
       const json = await res.json();
       if (!res.ok) { showToast(json.error || "Error", "error"); return; }
@@ -274,6 +281,21 @@ export function App() {
     }
   };
 
+  const unlockWithOpenAI = async () => {
+    setAuthBusy(true); setAuthError("");
+    try {
+      const res = await fetch("/api/auth/openai", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ api_key: openAiKey }) });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || "No se pudo validar la clave.");
+      setUnlocked(true);
+    } catch (err) {
+      setAuthError(err instanceof TypeError
+        ? "No se pudo conectar con PaperAudit. Comprueba que el servidor esté activo en http://127.0.0.1:8765 y vuelve a cargar la página."
+        : err instanceof Error ? err.message : "No se pudo validar la clave.");
+    }
+    finally { setAuthBusy(false); }
+  };
+
   const parsedHash = parseHash(hash);
   const activeRoute = parsedHash.paperId ? "collection" : parsedHash.route;
   const paperId = parsedHash.paperId;
@@ -288,9 +310,6 @@ export function App() {
   }, [hash, activeRoute, activePaper, t]);
 
   const renderView = () => {
-    if (activeRoute === "eval") {
-      return <EvaluationCenterView lang={lang} onToast={showToast} />;
-    }
     if (activeRoute === "run") {
       return (
         <RunView
@@ -308,7 +327,7 @@ export function App() {
       );
     }
     if (activeRoute === "upload") {
-      return <UploadView hasApiKey={data ? data.has_api_key : true} t={t} onStartRun={startRun} onToast={showToast} />;
+      return <UploadView hasApiKey={unlocked} t={t} onStartRun={startRun} onToast={showToast} />;
     }
     if (dashState === "error" && !data) {
       return (
@@ -372,6 +391,23 @@ export function App() {
     return <CollectionView data={data} t={t} onOpenPaper={openPaper} />;
   };
 
+  if (!unlocked) return (
+    <main className="flex min-h-dvh items-center justify-center bg-background p-5">
+      <form className="w-full max-w-md space-y-5 rounded-2xl border bg-card p-7 shadow-xl" onSubmit={(e) => { e.preventDefault(); void unlockWithOpenAI(); }}>
+        <div className="text-xs font-semibold uppercase tracking-[.18em] text-primary">AI Robotix Hackathon</div>
+        <h1 className="text-2xl font-bold">PaperAudit</h1>
+        <p className="text-sm leading-relaxed text-muted-foreground">Sistema de IA para revisar artículos científicos y rastrear cada hallazgo hasta su evidencia.</p>
+        <p className="text-sm text-muted-foreground">Para iniciar, introduce tu API key de OpenAI. Se valida con OpenAI y solo se conserva en memoria mientras esta pestaña esté abierta.</p>
+        <label className="block space-y-2 text-sm font-medium" htmlFor="openai-key">API key de OpenAI
+          <input id="openai-key" type="password" autoComplete="off" value={openAiKey} onChange={(e) => setOpenAiKey(e.target.value)} placeholder="sk-…" required className="w-full rounded-lg border bg-background px-3 py-2 font-mono" />
+        </label>
+        {authError && <p role="alert" className="text-sm text-destructive">{authError}</p>}
+        <Button type="submit" disabled={!openAiKey.trim() || authBusy} className="w-full">{authBusy ? "Validando…" : "Validar y entrar"}</Button>
+        <p className="text-xs text-muted-foreground">No incluyas esta clave en el repositorio ni en tu Writeup.</p>
+      </form>
+    </main>
+  );
+
   return (
     <AppShell
       t={t}
@@ -384,7 +420,6 @@ export function App() {
       providerBadge={data?.active_provider ? `${data.active_provider}:${data.active_model || ""}` : undefined}
       onSelectRun={selectHistoryRun}
       onDeleteRun={deleteHistoryRun}
-      onNewAudit={() => { location.hash = "#/upload"; }}
       onToggleLang={() => setLang((l) => (l === "es" ? "en" : "es"))}
       onToggleTheme={() => setTheme((th) => (th === "dark" ? "light" : "dark"))}
     >

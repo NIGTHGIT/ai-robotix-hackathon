@@ -1,21 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
-  Activity,
   BadgeCheck,
   ChevronRight,
   FileCheck2,
-  FolderPlus,
-  Gauge,
   Home,
   Languages,
-  Layers,
-  LayoutDashboard,
   Menu,
   Moon,
   ShieldCheck,
   Sun,
   Trash2,
-  UploadCloud,
 } from "lucide-react";
 import type { Lang, TFunc } from "@/i18n";
 import type { HistoryRun } from "@/types";
@@ -38,12 +32,10 @@ interface Props {
   providerBadge?: string;
   onSelectRun: (runId: string) => void;
   onDeleteRun: (runId: string) => void;
-  onNewAudit: () => void;
   onToggleLang: () => void;
   onToggleTheme: () => void;
   children: ReactNode;
 }
-
 export function AppShell({
   t,
   lang,
@@ -55,7 +47,6 @@ export function AppShell({
   providerBadge,
   onSelectRun,
   onDeleteRun,
-  onNewAudit,
   onToggleLang,
   onToggleTheme,
   children,
@@ -79,26 +70,18 @@ export function AppShell({
   const runTitle = (run: HistoryRun) =>
     lang === "en" ? (run.title || run.source).replace(/^Colección\b/, "Collection") : (run.title || run.source);
 
-  const subTabs = [
-    { href: "#/collection", key: "collection", label: t("nav_collection"), icon: LayoutDashboard },
-    { href: "#/summary", key: "summary", label: t("nav_summary"), icon: Layers },
-    { href: "#/metrics", key: "metrics", label: t("nav_metrics"), icon: Gauge },
-    { href: "#/run", key: "run", label: t("nav_run"), icon: Activity },
-  ];
 
   const sectionLabel = activePaperId
     ? activePaperId
-    : activeRoute === "eval"
-      ? t("nav_eval")
-      : activeRoute === "collection"
-        ? t("nav_collection")
-        : t(`nav_${activeRoute}`) || t("nav_upload");
+    : activeRoute === "collection"
+      ? t("nav_collection")
+      : t(`nav_${activeRoute}`) || t("nav_upload");
 
   const sidebarBody = (onClose?: () => void) => (
     <div className="space-y-5">
       <a
         href="#/upload"
-        onClick={() => { onNewAudit(); onClose?.(); }}
+        onClick={onClose}
         className={cn(
           "group flex items-center gap-3 rounded-xl border px-3 py-2.5 text-sm font-medium transition-all",
           activeRoute === "upload"
@@ -116,28 +99,6 @@ export function AppShell({
         </span>
         <span className="flex-1">{lang === "es" ? "Inicio" : "Home"}</span>
         {activeRoute === "upload" && <ChevronRight className="size-3.5 text-primary" aria-hidden="true" />}
-      </a>
-
-      <a
-        href="#/eval"
-        onClick={onClose}
-        className={cn(
-          "group flex items-center gap-3 rounded-xl border px-3 py-2 text-xs font-medium transition-all",
-          activeRoute === "eval"
-            ? "border-primary/30 bg-primary/10 text-foreground"
-            : "border-transparent text-sidebar-foreground hover:border-border/60 hover:bg-muted/60",
-        )}
-      >
-        <span className={cn(
-          "flex size-7 items-center justify-center rounded-lg border transition-colors",
-          activeRoute === "eval"
-            ? "border-primary/25 bg-primary/15 text-primary"
-            : "border-border/60 bg-muted/50 text-muted-foreground group-hover:text-foreground",
-        )}>
-          <BadgeCheck className="size-3.5" aria-hidden="true" />
-        </span>
-        <span className="flex-1">{t("nav_eval")}</span>
-        {activeRoute === "eval" && <ChevronRight className="size-3.5 text-primary" aria-hidden="true" />}
       </a>
 
       <div>
@@ -275,19 +236,6 @@ export function AppShell({
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-72 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar/80 text-sidebar-foreground backdrop-blur-2xl lg:flex">
         <div className="flex h-16 shrink-0 items-center border-b border-sidebar-border/80 px-4">{brand}</div>
 
-        <div className="shrink-0 px-3 pt-4 pb-2">
-          <Button
-            asChild
-            className="group w-full justify-start gap-2 rounded-xl bg-gradient-to-r from-blue-600 via-blue-500 to-cyan-500 text-white shadow-lg shadow-blue-600/20 transition-all hover:shadow-blue-500/30 dark:from-blue-500 dark:via-blue-400 dark:to-cyan-400 dark:text-slate-950"
-          >
-            <a href="#/upload" onClick={onNewAudit}>
-              <FolderPlus className="size-4" aria-hidden="true" />
-              {lang === "es" ? "Nueva auditoría" : "New audit"}
-              <Sparkline />
-            </a>
-          </Button>
-        </div>
-
         <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">{sidebarBody()}</div>
 
         <div className="shrink-0 space-y-3 border-t border-sidebar-border/80 p-4">
@@ -353,30 +301,6 @@ export function AppShell({
           </div>
 
           <div className="ml-auto flex items-center gap-1.5">
-            {activeRoute !== "upload" && activeRoute !== "eval" && (
-              <div className="flex items-center gap-0.5 overflow-x-auto rounded-xl border border-border/70 bg-muted/40 p-1 shadow-inner">
-                {subTabs.map(({ href, key, label, icon: Icon }) => {
-                  const active = activeRoute === key;
-                  return (
-                    <a
-                      key={key}
-                      href={withRun(href)}
-                      aria-current={active ? "page" : undefined}
-                      title={activeRun ? `${label} · ${runTitle(activeRun)}` : label}
-                      className={cn(
-                        "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition-all sm:px-2.5",
-                        active
-                          ? "bg-background text-foreground shadow-sm ring-1 ring-border/60"
-                          : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
-                      )}
-                    >
-                      <Icon className={cn("size-3.5", active && "text-primary")} aria-hidden="true" />
-                      <span className="hidden sm:inline">{label}</span>
-                    </a>
-                  );
-                })}
-              </div>
-            )}
             <Separator orientation="vertical" className="mx-1 hidden h-5 md:block" />
             <Tooltip>
               <TooltipTrigger asChild>
@@ -395,12 +319,6 @@ export function AppShell({
               </TooltipTrigger>
               <TooltipContent>{t("toggle_theme")}</TooltipContent>
             </Tooltip>
-            <Button asChild size="sm" className="ml-1 hidden gap-1.5 rounded-lg sm:inline-flex">
-              <a href="#/upload">
-                <UploadCloud className="size-3.5" aria-hidden="true" />
-                {lang === "es" ? "Subir" : "Upload"}
-              </a>
-            </Button>
           </div>
         </header>
 
@@ -419,14 +337,5 @@ export function AppShell({
         </main>
       </div>
     </div>
-  );
-}
-
-/** Tiny decorative sparkline for the primary sidebar action. */
-function Sparkline() {
-  return (
-    <svg viewBox="0 0 40 14" className="ml-auto h-3 w-9 opacity-70" aria-hidden="true">
-      <path d="M1 11 L8 8 L14 9 L21 4 L28 6 L34 2 L39 3" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
   );
 }

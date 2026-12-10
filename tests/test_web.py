@@ -299,6 +299,27 @@ def test_history_meta_uses_run_metrics_totals(tmp_path: Path) -> None:
     assert synced[0]["papers_failed"] == 1
 
 
+def test_cleared_history_does_not_rearchive_legacy_outputs(tmp_path: Path) -> None:
+    out_dir = tmp_path / "outputs"
+    (out_dir / "paper-x").mkdir(parents=True)
+    (out_dir / "paper-x" / "dossier.json").write_text(
+        json.dumps({"paper_id": "paper-x"}), encoding="utf-8"
+    )
+    db_dir = out_dir / ".db"
+    db_dir.mkdir()
+    marker = db_dir / "history_cleared.json"
+    marker.write_text("{}", encoding="utf-8")
+
+    assert web_mod._list_history_runs(out_dir) == []
+    assert marker.is_file()
+    assert not (out_dir / ".history").exists()
+
+    web_mod._create_run_record(out_dir, "paper-x", "dry-run", ["paper-x"])
+
+    assert not marker.exists()
+    assert len(web_mod._list_history_runs(out_dir)) == 1
+
+
 def test_audit_history_record_is_persisted_before_completion(tmp_path: Path) -> None:
     out_dir = tmp_path / "outputs"
     first = web_mod._create_run_record(out_dir, "sample", "openai:test-model", ["p1", "p2"])
@@ -366,7 +387,7 @@ def test_async_run_is_in_history_immediately_with_its_unique_id(
     monkeypatch.setattr(web_mod, "run_pipeline", delayed_pipeline)
     req = urllib.request.Request(
         f"{web_server}/api/run",
-        data=json.dumps({"session_id": "demo_paper", "async": True, "dry_run": True}).encode("utf-8"),
+        data=json.dumps({"session_id": "demo_paper", "async": True, "dry_run": True, "openai_api_key": "sk-test-dry-run"}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -391,3 +412,4 @@ def test_async_run_is_in_history_immediately_with_its_unique_id(
             break
         time.sleep(0.05)
     assert row["status"] == "completed"
+    assert web_mod.os.environ.get("OPENAI_API_KEY") != "sk-test-dry-run"

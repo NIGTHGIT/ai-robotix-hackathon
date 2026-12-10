@@ -1,0 +1,4 @@
+services:
+  paperaudit:
+    ports:
+      - "127.0.0.1:${PAPERAUDIT_LOCAL_PORT:-8765}:8765"

@@ -27,6 +27,7 @@ from reviewer import (
     estimate_cost_usd,
     render_dossier_markdown,
     resolve_provider,
+    run_budget_limit,
     review_paper_dry_run,
     review_paper_llm_with_usage,
     run_budget_spent,
@@ -131,6 +132,35 @@ def _is_contingency_dossier(dossier: ReviewDossier) -> bool:
     return dossier.audit_status == "contingency" or "fallback" in (dossier.recommendation_rationale or "").lower()
 
 
+def _llm_skipped_dossier(
+    paper_id: str,
+    chunks: list[EvidenceChunk],
+    assets: dict[str, list[str]],
+    reason: str,
+) -> ReviewDossier:
+    """Keep deterministic checks while explicitly abstaining from an LLM review."""
+    dossier = review_paper_dry_run(paper_id, chunks, assets)
+    dossier.audit_status = "contingency"
+    dossier.summary = f"Deterministic checks completed for {paper_id}; semantic claim review was not started. {reason}"
+    dossier.main_claims = ["No scientific claims were assessed by the LLM reviewer; see deterministic checks below."]
+    dossier.evidence_check = [
+        ClaimCheck(
+            claim_number=1,
+            claim_text="Scientific claim review status",
+            verdict="Cannot be assessed",
+            rationale=f"The LLM evidence review was skipped: {reason} Deterministic checks remain listed separately.",
+            citations=[],
+        )
+    ]
+    dossier.recommendation = "Major revision"
+    dossier.confidence = "Low"
+    dossier.recommendation_rationale = f"Technical stop only; no editorial recommendation was made. {reason}"
+    note = reason
+    dossier.data_and_code_check.could_not_run.append(note)
+    dossier.reporting_gaps.missing_information.append(note)
+    return dossier
+
+
 def _process_single_paper(
     paper_dir: Path,
     out_dir: Path,
@@ -138,6 +168,8 @@ def _process_single_paper(
     use_dry_run: bool,
     use_cache: bool,
     agent_plan: bool = False,
+    fast_mode: bool = False,
+    llm_skip_reason: str | None = None,
 ) -> tuple[ReviewDossier, dict[str, float | None], float, dict[str, object]]:
     """Index, inspect, review, verify, cache, and export one paper."""
     paper_started = time.perf_counter()
@@ -186,6 +218,8 @@ def _process_single_paper(
         "repaired_on_retry": False,
         "omitted_chunks": 0,
         "llm_calls": 0,
+        "llm_attempts": 0,
+        "selected_chunk_ids": set(),
         "llm_cache_hits": 0,
         "stage_timings": {"extract_and_assets_s": 0.0, "review_s": 0.0, "verify_s": 0.0},
     }
@@ -197,6 +231,7 @@ def _process_single_paper(
         "generic_checks": [],
         "golden_findings": [],
     }
+    t_rev0: float | None = None
     try:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -214,8 +249,21 @@ def _process_single_paper(
             dossier = review_paper_dry_run(paper_id, chunks, assets)
         elif use_dry_run:
             dossier = review_paper_dry_run(paper_id, chunks, assets)
+        elif fast_mode and llm_skip_reason:
+            usage["error_cause"] = "timeout_circuit_open"
+            usage["is_contingency"] = True
+            dossier = _llm_skipped_dossier(paper_id, chunks, assets, llm_skip_reason)
+        elif fast_mode and run_budget_limit() is not None and run_budget_spent() >= float(run_budget_limit() or 0.0):
+            limit = float(run_budget_limit() or 0.0)
+            reason = f"LLM review was not performed because MAX_RUN_COST_USD=${limit:.2f} was reached."
+            usage["error_cause"] = "budget_exceeded"
+            usage["budget_exceeded"] = True
+            usage["is_contingency"] = True
+            dossier = _llm_skipped_dossier(paper_id, chunks, assets, reason)
         else:
-            dossier, g_usage = review_paper_llm_with_usage(paper_id, chunks, assets, model_name=model_name)
+            dossier, g_usage = review_paper_llm_with_usage(
+                paper_id, chunks, assets, model_name=model_name, fast_mode=fast_mode
+            )
             usage["input_tokens"] = int(usage["input_tokens"]) + int(g_usage["input_tokens"])
             usage["output_tokens"] = int(usage["output_tokens"]) + int(g_usage["output_tokens"])
             usage["cost_usd"] = round(float(usage["cost_usd"]) + float(g_usage["cost_usd"]), 6)
@@ -225,6 +273,8 @@ def _process_single_paper(
             usage["retry_wait_seconds"] = float(g_usage.get("retry_wait_seconds", 0.0))
             usage["rate_limit_429_count"] = int(g_usage.get("rate_limit_429_count", 0))
             usage["llm_calls"] = int(g_usage.get("llm_calls", 1) or 1)
+            usage["llm_attempts"] = int(g_usage.get("api_attempts", 0) or 0)
+            usage["budget_exceeded"] = bool(g_usage.get("budget_exceeded", False))
             usage["llm_cache_hits"] = int(g_usage.get("llm_cache_hits", 0) or 0)
             omitted_n = int(g_usage.get("omitted_chunks", 0))
             usage["omitted_chunks"] = omitted_n
@@ -235,7 +285,8 @@ def _process_single_paper(
                     f"Initial prompt context selected {len(usage['selected_chunk_ids'])} chunks and omitted "
                     f"{omitted_n} chunks ({sample}); all {len(chunks)} chunks remained available for staged recovery."
                 )
-        usage["stage_timings"]["review_s"] = round(time.perf_counter() - t_rev0, 3)  # type: ignore[index]
+        if t_rev0 is not None:
+            usage["stage_timings"]["review_s"] = round(time.perf_counter() - t_rev0, 3)  # type: ignore[index]
     except Exception as exc:
         chunks_by_id = {c.chunk_id: c for c in chunks}
         cause, is_transient = classify_api_error(exc)
@@ -243,6 +294,18 @@ def _process_single_paper(
         usage["retries"] = int(tele.get("retries", 0))
         usage["retry_wait_seconds"] = float(tele.get("retry_wait_seconds", 0.0))
         usage["rate_limit_429_count"] = int(tele.get("rate_limit_429_count", 0))
+        usage["llm_attempts"] = int(tele.get("api_attempts", 0) or 0)
+        usage["omitted_chunks"] = int(tele.get("omitted_chunks", 0) or 0)
+        usage["selected_chunk_ids"] = set(tele.get("selected_chunk_ids") or [])
+        usage["context_chars"] = int(tele.get("context_chars", 0) or 0)
+        if t_rev0 is not None:
+            usage["stage_timings"]["review_s"] = round(time.perf_counter() - t_rev0, 3)  # type: ignore[index]
+        if usage["omitted_chunks"]:
+            sample = ", ".join(tele.get("omitted_files_sample") or [])
+            usage["context_note"] = (
+                f"Initial prompt context selected {len(usage['selected_chunk_ids'])} chunks and omitted "
+                f"{usage['omitted_chunks']} chunks ({sample}); all {len(chunks)} chunks remained available for staged recovery."
+            )
         # A rejected response still consumed tokens; keep them in the ledger instead of reporting $0.
         failed_in = int(tele.get("input_tokens", 0) or 0)
         failed_out = int(tele.get("output_tokens", 0) or 0)
@@ -286,7 +349,10 @@ def _process_single_paper(
     candidate = copy.deepcopy(dossier)
     dossier, stats = verify_dossier_grounding(dossier, chunks_by_id)
     usage["stage_timings"]["verify_s"] = round(time.perf_counter() - t_ver0, 3)  # type: ignore[index]
-    if not use_dry_run and stats["verified_citations"] == 0 and (stats["total_citations"] or 0) > 0:
+    if (
+        not use_dry_run and not fast_mode
+        and stats["verified_citations"] == 0 and (stats["total_citations"] or 0) > 0
+    ):
         try:
             retry, r_usage = review_paper_llm_with_usage(
                 paper_id, chunks, assets, model_name=model_name, repair_invalid_citations=True
@@ -361,8 +427,10 @@ def run_pipeline(
     use_cache: bool = False,
     max_concurrency: int | None = None,
     agent_plan: bool = False,
+    fast_mode: bool = False,
 ) -> dict[str, object]:
     """Index, review, ground-verify, and export dossiers for all papers concurrently."""
+    fast_mode = fast_mode or os.environ.get("PAPERAUDIT_FAST_MODE", "").strip().lower() in {"1", "true", "yes", "on"}
     provider = resolve_provider(model_name)
     if not dry_run:
         if provider == "openai" and not os.environ.get("OPENAI_API_KEY"):
@@ -377,7 +445,14 @@ def run_pipeline(
     paper_dirs = discover_paper_dirs(collection_dir)
 
     default_conc = "5" if provider == "openai" else "3"
-    conc = max_concurrency or max(1, int(os.environ.get("PAPERAUDIT_CONCURRENCY", default_conc)))
+    if fast_mode:
+        # Serialize model calls in the bounded-spend profile: once the cap is
+        # reached, no concurrent request can already be in flight.
+        conc = 1
+    elif max_concurrency is not None:
+        conc = max(1, max_concurrency)
+    else:
+        conc = max(1, int(os.environ.get("PAPERAUDIT_CONCURRENCY", default_conc)))
     use_dry_run = dry_run
     # A synchronous bounded pool is sufficient here: each paper worker is
     # already I/O-bound and owns its own extraction/data-check executors. This
@@ -385,24 +460,56 @@ def run_pipeline(
     # keeps returned results in deterministic input order.
     from concurrent.futures import ThreadPoolExecutor
 
-    with ThreadPoolExecutor(max_workers=conc, thread_name_prefix="paper-audit") as pool:
-        futures = [
-            pool.submit(_process_single_paper, p_dir, out_dir, model_name, use_dry_run, use_cache, agent_plan)
-            for p_dir in paper_dirs
-        ]
-        results = [future.result() for future in futures]
+    if fast_mode:
+        results = []
+        fast_timeout_circuit_open = False
+        for p_dir in paper_dirs:
+            skip_reason = (
+                "LLM review skipped because a previous paper exhausted its fast-mode timeout retries."
+                if fast_timeout_circuit_open
+                else None
+            )
+            result = _process_single_paper(
+                p_dir,
+                out_dir,
+                model_name,
+                use_dry_run,
+                use_cache,
+                agent_plan,
+                fast_mode,
+                skip_reason,
+            )
+            results.append(result)
+            if str(result[3].get("error_cause")) == "timeout":
+                fast_timeout_circuit_open = True
+    else:
+        with ThreadPoolExecutor(max_workers=conc, thread_name_prefix="paper-audit") as pool:
+            futures = [
+                pool.submit(
+                    _process_single_paper, p_dir, out_dir, model_name, use_dry_run,
+                    use_cache, agent_plan, fast_mode
+                )
+                for p_dir in paper_dirs
+            ]
+            results = [future.result() for future in futures]
 
-    budget_exceeded = any(str((result[3] or {}).get("error_cause")) == "budget_exceeded" for result in results)
+    budget_exceeded = any(
+        bool((result[3] or {}).get("budget_exceeded"))
+        or str((result[3] or {}).get("error_cause")) == "budget_exceeded"
+        for result in results
+    )
 
     # Retry transient contingency papers once sequentially at the end (effective concurrency = 1)
-    if not use_dry_run and not budget_exceeded:
+    if not use_dry_run and not budget_exceeded and not fast_mode:
         for idx, (dossier, stats, p_sec, usage) in enumerate(results):
             if usage.get("is_contingency") and usage.get("is_transient_error"):
                 time.sleep(5.0)
                 r_dossier, r_stats, r_sec, r_usage = _process_single_paper(
-                    paper_dirs[idx], out_dir, model_name, use_dry_run, use_cache=False, agent_plan=agent_plan
+                    paper_dirs[idx], out_dir, model_name, use_dry_run,
+                    use_cache=False, agent_plan=agent_plan, fast_mode=fast_mode
                 )
                 r_usage["retries"] = int(usage.get("retries", 0)) + int(r_usage.get("retries", 0)) + 1
+                r_usage["llm_attempts"] = int(usage.get("llm_attempts", 0)) + int(r_usage.get("llm_attempts", 0))
                 r_usage["retry_wait_seconds"] = round(
                     float(usage.get("retry_wait_seconds", 0.0)) + float(r_usage.get("retry_wait_seconds", 0.0)) + 5.0,
                     3,
@@ -669,6 +776,7 @@ def run_pipeline(
             "wall_time_seconds": p_sec,
             "retry_wait_seconds": round(p_wait, 3),
             "retries": p_retries,
+            "llm_attempts": int(usage.get("llm_attempts", 0) or 0),
             "rate_limit_429_count": p_429,
             "input_tokens": p_in,
             "output_tokens": p_out,
@@ -788,7 +896,7 @@ def run_pipeline(
         created_at_iso=datetime.now(timezone.utc).isoformat(),
         model="dry-run" if use_dry_run else f"{provider}:{model_name}",
         prompt_version=PROMPT_VERSION,
-        config=LLM_DETERMINISTIC_CONFIG,
+        config={**LLM_DETERMINISTIC_CONFIG, "fast_mode": fast_mode},
         documents_hash=docs_hash,
         chunks_hash=chunks_hash,
     )
@@ -801,6 +909,7 @@ def run_pipeline(
 
     peak_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
     total_llm_calls = sum(int(r[3].get("llm_calls", 0) or 0) for r in results)
+    total_llm_attempts = sum(int(r[3].get("llm_attempts", 0) or 0) for r in results)
     stage_totals = {
         "extract_and_assets_s": round(sum(float((r[3].get("stage_timings") or {}).get("extract_and_assets_s", 0.0)) for r in results), 3),
         "review_s": round(sum(float((r[3].get("stage_timings") or {}).get("review_s", 0.0)) for r in results), 3),
@@ -819,6 +928,11 @@ def run_pipeline(
         "documents_hash": docs_hash,
         "chunks_hash": chunks_hash,
         "llm_config": LLM_DETERMINISTIC_CONFIG,
+        "fast_mode": fast_mode,
+        "fast_timeout_circuit_open": any(
+            str(result[3].get("error_cause")) == "timeout_circuit_open"
+            for result in results
+        ),
         "concurrency": conc,
         "fallback_used": fallback_any,
         "papers_count": len(dossiers),
@@ -830,6 +944,7 @@ def run_pipeline(
         "run_cost_spent_usd": spent_usd,
         "budget_exceeded": budget_exceeded,
         "total_llm_calls": total_llm_calls,
+        "total_llm_attempts": total_llm_attempts,
         "peak_memory_mb": peak_mb,
         "stage_timings": stage_totals,
         "elapsed_seconds": elapsed,
@@ -874,6 +989,7 @@ def run_pipeline(
     run_log = {
         "run_kind": run_kind,
         "mode": run_meta["mode"],
+        "fast_mode": fast_mode,
         "engine_version": ENGINE_VERSION,
         "prompt_version": PROMPT_VERSION,
         "max_run_cost_usd": max_run_cost,
@@ -885,6 +1001,7 @@ def run_pipeline(
                 "paper_id": paper_id,
                 "model": row.get("model"),
                 "engine_version": ENGINE_VERSION,
+                "llm_attempts": row.get("llm_attempts", 0),
                 "input_tokens": row.get("input_tokens"),
                 "output_tokens": row.get("output_tokens"),
                 "cost_usd": row.get("cost_usd"),
@@ -897,6 +1014,7 @@ def run_pipeline(
         ],
         "totals": {
             "papers": len(per_paper),
+            "llm_attempts": total_llm_attempts,
             "input_tokens": total_in_tokens,
             "output_tokens": total_out_tokens,
             "cost_usd": round(total_cost, 6),
@@ -905,6 +1023,7 @@ def run_pipeline(
     (out_dir / "run_log.json").write_text(json.dumps(run_log, indent=2), encoding="utf-8")
     paper_metrics = {
         "mode": run_meta["mode"],
+        "fast_mode": fast_mode,
         "engine_version": ENGINE_VERSION,
         "measurement_kind": {
             "elapsed_seconds": "measured",
@@ -1013,6 +1132,10 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("outputs"), help="Output directory")
     parser.add_argument("--model", type=str, default=default_model, help="Gemini model")
     parser.add_argument("--dry-run", action="store_true", help="Run offline without LLM API calls")
+    parser.add_argument(
+        "--fast", action="store_true",
+        help="Fast LLM mode: one review pass, at most one request retry, no whole-paper timeout retry",
+    )
     parser.add_argument("--use-cache", action="store_true", help="Enable disk hash cache")
     parser.add_argument("--bench", action="store_true", help="Sequential no-cache benchmark and update RUN_DETAILS.md")
     parser.add_argument("--fetch-cited-data", action="store_true", help="Opt-in download of public cited accessions (off by default)")
@@ -1036,6 +1159,7 @@ def main() -> None:
         use_cache=False if args.bench else args.use_cache,
         max_concurrency=1 if args.bench else None,
         agent_plan=args.agent_plan,
+        fast_mode=args.fast,
     )
     if args.bench:
         write_bench_report(meta, Path(__file__).resolve().parent.parent / "RUN_DETAILS.md")

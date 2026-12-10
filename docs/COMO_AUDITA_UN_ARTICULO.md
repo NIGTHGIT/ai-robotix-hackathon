@@ -128,6 +128,8 @@ En modo híbrido, el modelo puede transcribir cifras declaradas (frecuencias, n 
 
 Si el modelo deja una tabla principal solo en los chequeos, `add_main_table_claims` añade un claim descriptivo `Verified` a partir de la tabla suministrada ya usada por un chequeo verificado: cita literalmente el CSV y el pie de tabla (tamaño de la serie), y no infiere ningún resultado que la tabla no contenga. Si ya hay un claim que cita esa tabla, no la duplica.
 
+El postproceso también extrae claims verificados para divisiones de muestra expresas en el texto, como los conteos por subgrupo. `add_deterministic_findings` registra por separado una falta de detalle cuando el resumen y Métodos describen los controles con criterios distintos, y señala sumas tabulares próximas a uno cuando la columna CSV correspondiente se identifica sin ambigüedad. Ambos casos usan citas literales; la suma redondeada es una observación de baja severidad, no un error confirmado.
+
 Cuando un claim compuesto mezcla mediciones verificadas con una afirmación de significación que un chequeo determinista enlazado no reproduce, `split_measurement_and_significance` separa la afirmación en un claim propio con su veredicto pendiente y reconstruye el claim descriptivo solo con las mediciones verificadas. Es una descomposición: la afirmación pendiente no se eleva ni se oculta, y el claim compuesto nunca queda `Verified` con una subafirmación obligatoria sin resolver.
 
 ---
@@ -203,9 +205,35 @@ Se exporta como `dossier.json`, `report.json`, `report.md` y `dossier.md`, más 
 - Caché en disco por paper (hash de contenido + modelo + modo): repetir no cuesta.
 - Caché de respuestas LLM por hash de modelo + prompt + esquema + parámetros (`PAPERAUDIT_LLM_CACHE`).
 - Tope `MAX_RUN_COST_USD` (0.10 por defecto): al superarlo se aborta sin reintentos y se conserva un dossier parcial marcado.
+- Perfil `--fast`: mantiene todas las comprobaciones deterministas, solicita una sola revisión LLM sin pase crítico ni reparación LLM de citas, limita cada petición a un reintento y abre un circuit breaker tras dos timeouts consecutivos de una petición. Procesa artículos de uno en uno y, al alcanzar el tope de costo, sigue con las comprobaciones deterministas sin nuevas llamadas LLM. Configurable también para la web con `PAPERAUDIT_FAST_MODE=1` al iniciar el backend.
 - `run_log.json` registra modelo, versión del motor, tokens, costo, tiempo y cache hits por paper.
 - `src/benchmark.py` mide repeticiones controladas y compara versiones del motor.
+- `src/baseline_compare.py` compara dossiers por el mismo ID de carpeta del artículo, y exporta emparejamientos candidatos de claims y hallazgos con métricas y veredictos. La puntuación léxica/numérica sirve para priorizar revisión; no demuestra equivalencia semántica.
 - Modo `--dry-run`: todo el pipeline sin LLM, para validar indexación, datos y coherencia.
+
+Revisión rápida de una colección y reprocesamiento determinista sin una llamada nueva al modelo:
+
+```bash
+MAX_RUN_COST_USD=0.05 PYTHONPATH=src python src/main.py --collection ./data/AI_Robotix_Hackathon_Papers --out ./outputs/fast --fast
+PYTHONPATH=src python src/reprocess_dossier.py \
+  --dossier ./outputs/.history/ID/carpeta_paper/dossier.json \
+  --chunks ./outputs/.history/ID/carpeta_paper/chunks.jsonl \
+  --out ./outputs/reprocessed/ID/carpeta_paper
+```
+
+El reprocesamiento solo acepta dossiers que ya tengan un borrador de revisión; rechaza fallbacks técnicos y nunca sobrescribe los archivos fuente. Registra que no llamó al LLM.
+
+El tope de costo se contabiliza al recibir una respuesta; por eso una última llamada ya iniciada puede cruzarlo. En `--fast` solo hay una llamada activa y el siguiente artículo no se inicia después de alcanzar el tope.
+
+Ejemplo de comparación offline:
+
+```bash
+PYTHONPATH=src python src/baseline_compare.py \
+  --baseline ./baseline \
+  --system ./outputs/.history/ID_DE_CORRIDA \
+  --markdown-out ./outputs/baseline_comparisons/ID_DE_CORRIDA.md \
+  --json-out ./outputs/baseline_comparisons/ID_DE_CORRIDA.json
+```
 
 ---
 
