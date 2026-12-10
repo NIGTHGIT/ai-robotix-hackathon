@@ -4,11 +4,57 @@ Sistema automatizado de auditoría científica que revisa colecciones de artícu
 
 ---
 
-## 1. Estructura del repositorio
+## 1. Inicio rápido: cómo lo usan los jueces
 
-### Recorrido de la interfaz
+El repositorio contiene solo el código: la colección de papers no viaja en Git. La ruta recomendada es Docker + subir los papers por la interfaz, y funciona igual en Windows, Linux y macOS.
+
+### 1.1 Docker (recomendado)
+
+La única dependencia es Docker Desktop (Windows/macOS) o Docker Engine con Compose v2 (Linux). No hace falta instalar Python ni Node, ni crear un `.env`: la imagen compila el frontend y la interfaz solicita la clave OpenAI al entrar.
+
+```bash
+git clone https://github.com/NIGTHGIT/ai-robotix-hackathon.git
+cd ai-robotix-hackathon
+docker compose -f compose.yaml -f compose.local.yaml up --build -d
+```
+
+Abre **http://127.0.0.1:8765**. Si el puerto está ocupado, elige otro antes del comando:
+
+- Linux/macOS: `PAPERAUDIT_LOCAL_PORT=18765 docker compose -f compose.yaml -f compose.local.yaml up --build -d`
+- Windows PowerShell: `$env:PAPERAUDIT_LOCAL_PORT="18765"; docker compose -f compose.yaml -f compose.local.yaml up --build -d`
+
+Comandos de operación:
+
+```bash
+docker compose -f compose.yaml -f compose.local.yaml ps
+docker compose -f compose.yaml -f compose.local.yaml logs -f paperaudit
+docker compose -f compose.yaml -f compose.local.yaml down
+```
+
+Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios. El healthcheck consulta `/api/status`.
+
+### 1.2 Pasos para los jueces
+
+1. Clona y levanta el contenedor con los comandos de arriba.
+2. Abre `http://127.0.0.1:8765`, introduce una clave `OPENAI_API_KEY` válida y sube una carpeta o ZIP con los papers.
+3. Ejecuta la auditoría y abre el dossier y el inspector de evidencia.
+
+Para la CLI (requiere la instalación manual de la sección 4), crea la colección o apunta `COLLECTION` a los papers descomprimidos:
+
+```bash
+mkdir collection   # un subdirectorio por paper, o descomprimir el ZIP de Kaggle
+make run COLLECTION=./collection
+make run COLLECTION=./data/AI_Robotix_Hackathon_Papers   # alternativa
+make run COLLECTION=./collection DRY_RUN=--dry-run       # sin clave
+```
+
+La clave `OPENAI_API_KEY` solo es obligatoria sin `--dry-run`. No subas los papers del hackathon al repositorio público.
+
+### 1.3 Recorrido de la interfaz
 
 Al abrir PaperAudit, la interfaz solicita una clave de OpenAI y valida que sea aceptada por la API. La clave se conserva en memoria del navegador y se envía al servidor local solo para ejecutar el modelo `gpt-4.1-mini`; el servidor restaura su valor anterior al terminar la ejecución, y no la escribe en archivos ni la incluye en este repositorio. Después, el recorrido es secuencial: cargar una carpeta o ZIP, iniciar la auditoría, ver el progreso y, al terminar, abrir el artículo para inspeccionar su dossier, resumen de colección y métricas. El servidor también exige la clave para iniciar una ejecución. Para el Writeup, indica que el proveedor es OpenAI, el modelo `gpt-4.1-mini` y que la variable de ejecución del motor es `OPENAI_API_KEY`; los jueces introducen su propia clave en la pantalla inicial.
+
+### 1.4 Estructura del repositorio
 
 ```text
 ai-robotix-hackathon/
@@ -126,53 +172,11 @@ La CLI lee las claves desde variables de entorno (nunca las incluyas en el repos
 
 ---
 
-## 4. Instalación y ejecución
+## 4. Instalación manual y ejecución
+
+Para usar Docker no necesitas esta sección: el inicio rápido está en la [sección 1.1](#11-docker-recomendado). Esta es la alternativa con Python (y Node solo si recompilas la interfaz).
 
 > **Nota sobre los datos**: Por las reglas de la competición, los artículos de prueba no se redistribuyen en este repositorio. Coloca tu carpeta de colección en `./collection` (un subdirectorio por paper con `paper.pdf` y opcionalmente `data/`, `supplements/`, `code/`, `README.md` y correcciones o erratas suministradas). El sistema no busca evaluaciones externas; las correcciones o erratas incluidas en la carpeta suministrada sí pueden usarse, conforme a la aclaración oficial del host.
-
-### Docker (recomendado — Windows, Linux y macOS)
-
-La única dependencia es Docker Desktop (Windows/macOS) o Docker Engine con Compose v2 (Linux). No hace falta instalar Python ni Node, ni crear un `.env`: la imagen compila el frontend y la interfaz solicita la clave OpenAI al entrar.
-
-```bash
-git clone https://github.com/NIGTHGIT/ai-robotix-hackathon.git
-cd ai-robotix-hackathon
-docker compose -f compose.yaml -f compose.local.yaml up --build -d
-```
-
-Abre **http://127.0.0.1:8765**. Si el puerto está ocupado, elige otro antes del comando:
-
-- Linux/macOS: `PAPERAUDIT_LOCAL_PORT=18765 docker compose -f compose.yaml -f compose.local.yaml up --build -d`
-- Windows PowerShell: `$env:PAPERAUDIT_LOCAL_PORT="18765"; docker compose -f compose.yaml -f compose.local.yaml up --build -d`
-
-Comandos de operación:
-
-```bash
-docker compose -f compose.yaml -f compose.local.yaml ps
-docker compose -f compose.yaml -f compose.local.yaml logs -f paperaudit
-docker compose -f compose.yaml -f compose.local.yaml down
-```
-
-Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios. El healthcheck consulta `/api/status`.
-
-### Cómo lo usan los jueces
-
-El repositorio contiene solo el código: la colección de papers no viaja en Git. Desde cero, la ruta recomendada es Docker + subida por la interfaz:
-
-1. Clona y levanta el contenedor con los comandos de arriba.
-2. Abre `http://127.0.0.1:8765`, introduce una clave `OPENAI_API_KEY` válida y sube una carpeta o ZIP con los papers.
-3. Ejecuta la auditoría y abre el dossier y el inspector de evidencia.
-
-Para la CLI (requiere la instalación manual de la siguiente sección), crea la colección o apunta `COLLECTION` a los papers descomprimidos:
-
-```bash
-mkdir collection   # un subdirectorio por paper, o descomprimir el ZIP de Kaggle
-make run COLLECTION=./collection
-make run COLLECTION=./data/AI_Robotix_Hackathon_Papers   # alternativa
-make run COLLECTION=./collection DRY_RUN=--dry-run       # sin clave
-```
-
-La clave `OPENAI_API_KEY` solo es obligatoria sin `--dry-run`. No subas los papers del hackathon al repositorio público.
 
 ### Instalación manual (alternativa sin Docker)
 
@@ -236,20 +240,11 @@ El caso negativo es sintético y no redistribuye los papers del concurso. Compru
 
 Cada corrida escribe además `outputs/paper_metrics.json` con tiempo, tokens y costo por paper (tiempo y tokens medidos; costo estimado a partir de tokens y precio del modelo).
 
-## 5. Docker y despliegue en Dokploy
+## 5. Despliegue en Dokploy
 
 La imagen compila React y lo sirve desde el mismo contenedor que el servidor Python. El contexto Docker excluye `.env`, la colección del concurso, `data/`, `uploads/` y `outputs/`; la imagen no contiene la colección ni API keys. Los resultados y archivos subidos se guardan en volúmenes persistentes.
 
-### Probar con Docker local
-
-El arranque local está descrito en la sección 4 (`docker compose -f compose.yaml -f compose.local.yaml up --build -d`). Para comprobar el estado del contenedor y de la API:
-
-```bash
-docker compose -f compose.yaml -f compose.local.yaml ps
-curl -fsS http://127.0.0.1:8765/api/status
-```
-
-Abre `http://127.0.0.1:8765` (o el puerto que hayas definido en `PAPERAUDIT_LOCAL_PORT`). La interfaz pedirá la clave OpenAI cuando entres; no hace falta crear un `.env` con la clave. Para ver los logs usa `docker compose -f compose.yaml -f compose.local.yaml logs -f paperaudit`; para parar sin borrar datos ejecuta `docker compose -f compose.yaml -f compose.local.yaml down`. Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios.
+El despliegue local con Docker está descrito en la [sección 1.1](#11-docker-recomendado). Esta sección cubre el despliegue en un servidor.
 
 ### Subir a Dokploy
 
@@ -278,14 +273,14 @@ Dokploy permite configurar el dominio de Compose desde su interfaz y enrutar al 
 
 ---
 
-## 6. Documentación adicional
+## 7. Documentación adicional
 
 - **Tests (`pytest -v`)**: la suite está en `tests/`; ejecutar localmente después de instalar `requirements.txt`.
 - Ver [`FAILURE.md`](FAILURE.md), [`docs/DOCUMENTED_FAILURE.md`](docs/DOCUMENTED_FAILURE.md) (fallo real documentado), [`docs/FASE_15_AUDITORIA_VERIFICACION.md`](docs/FASE_15_AUDITORIA_VERIFICACION.md) (auditoría de grounding y consistencia de métricas), [`docs/FASE_16_PROCEDENCIA_BENCHMARK.md`](docs/FASE_16_PROCEDENCIA_BENCHMARK.md) (procedencia estructurada y benchmark reproducible), [`docs/FASE_17_AUDITORIA.md`](docs/FASE_17_AUDITORIA.md) (motor de decisión y consistencia de evidencias) y [`VIDEO_SCRIPT.md`](VIDEO_SCRIPT.md).
 
 ---
 
-## 7. Reglas de decisión
+## 8. Reglas de decisión
 
 ### Veredictos de afirmaciones (3 valores finales)
 
