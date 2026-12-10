@@ -49,7 +49,19 @@ MAX_RUN_COST_USD=0.20 PAPERAUDIT_CONCURRENCY=5 PAPERAUDIT_MAX_RETRIES=2 \
   PYTHONPATH=src python src/main.py --collection ./collection --out outputs/run
 ```
 
-`make run` requiere la instalación manual de la sección 4; con Docker usa la interfaz web de la sección 1.1. La clave `OPENAI_API_KEY` es obligatoria para ejecutar la auditoría, y los resultados quedan en `outputs/`.
+`make run` se ejecuta en el host y requiere la instalación manual de la sección 4. La clave `OPENAI_API_KEY` es obligatoria para ejecutar la auditoría, y los resultados quedan en `outputs/`.
+
+Si no quieres instalar Python, puedes ejecutar la misma CLI dentro del contenedor (Linux/macOS/WSL):
+
+```bash
+docker compose run --rm -e OPENAI_API_KEY \
+  -v "$PWD/collection:/collection:ro" \
+  -v "$PWD/outputs:/app/outputs" \
+  --user "$(id -u):$(id -g)" paperaudit \
+  python src/main.py --collection /collection --out /app/outputs/run
+```
+
+Es el equivalente a `make run` pero usando la imagen Docker; la colección se monta en solo lectura y los dossiers aparecen en `outputs/run/`.
 
 ### 1.3 Pasos para los jueces
 
