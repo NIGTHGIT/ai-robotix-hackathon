@@ -39,8 +39,7 @@ Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados 
 
 ```bash
 mkdir collection   # un subdirectorio por paper, o descomprimir el ZIP de Kaggle
-make run COLLECTION=./collection                     # auditoría completa (requiere OPENAI_API_KEY)
-make run COLLECTION=./collection DRY_RUN=--dry-run   # offline, sin clave ni costo
+make run COLLECTION=./collection   # auditoría completa (requiere OPENAI_API_KEY)
 ```
 
 Para **reproducir la corrida medida** en la sección de resultados (mismos ajustes de costo, concurrencia y reintentos), ejecuta el comando completo con sus variables de entorno:
@@ -50,7 +49,7 @@ MAX_RUN_COST_USD=0.20 PAPERAUDIT_CONCURRENCY=5 PAPERAUDIT_MAX_RETRIES=2 \
   PYTHONPATH=src python src/main.py --collection ./collection --out outputs/run
 ```
 
-`make run` requiere la instalación manual de la sección 4; con Docker usa la interfaz web de la sección 1.1. La clave `OPENAI_API_KEY` solo es obligatoria sin `--dry-run`, y los resultados quedan en `outputs/`.
+`make run` requiere la instalación manual de la sección 4; con Docker usa la interfaz web de la sección 1.1. La clave `OPENAI_API_KEY` es obligatoria para ejecutar la auditoría, y los resultados quedan en `outputs/`.
 
 ### 1.3 Pasos para los jueces
 
@@ -172,7 +171,7 @@ La CLI lee las claves desde variables de entorno (nunca las incluyas en el repos
 
 | Variable | Valor por defecto | Proveedor / Modelo exacto | Uso |
 | :--- | :--- | :--- | :--- |
-| `OPENAI_API_KEY` | *(obligatoria sin `--dry-run`)* | OpenAI API | Autenticación de `/chat/completions` |
+| `OPENAI_API_KEY` | *(obligatoria)* | OpenAI API | Autenticación de `/chat/completions` |
 | `PAPERAUDIT_MODEL` | `gpt-4.1-mini` | OpenAI (`gpt-4.1-mini`) | Extracción, veredictos y crítica |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Endpoint compatible con OpenAI | Proxy o gateway opcional |
 | `PAPERAUDIT_CONCURRENCY` | `5` | Local (ThreadPoolExecutor) | Papers concurrentes (ajustable y sujeto a límites RPM/TPM) |
@@ -215,15 +214,11 @@ En Windows PowerShell, activa el entorno con `.venv\Scripts\Activate.ps1` y defi
 Estos comandos usan Python directamente y requieren la instalación manual; con Docker la interfaz ya queda servida y normalmente no hacen falta.
 
 ```bash
-# Modo offline (--dry-run, sin API key)
-make run COLLECTION=./collection DRY_RUN=--dry-run
-
 # Benchmark secuencial sin caché (escribe outputs/bench_details.md con la tabla medida)
 make bench COLLECTION=./collection
 
 # Benchmark reproducible: 3 repeticiones del mismo conjunto y configuración
 make benchmark COLLECTION=./collection REPEATS=3
-make benchmark COLLECTION=./collection REPEATS=3 DRY_RUN=--dry-run
 
 # Comparar dos registros de benchmark (mismos documentos y configuración)
 python src/benchmark.py --compare outputs/.benchmarks/v1/benchmark.json outputs/.benchmarks/v2/benchmark.json
@@ -242,7 +237,7 @@ python -m pytest -q tests/test_phase6_precision.py -k numeric_mismatch
 PYTHONPATH=src python src/validate_outputs.py --out outputs/demo
 ```
 
-El caso negativo es sintético y no redistribuye los papers del concurso. Comprueba que PaperAudit no marque como `Verified` un resultado cuando las cifras de la afirmación no coinciden con la cita. La prueba documenta el fallo detectado durante las corridas pagadas y el comportamiento corregido. Para una prueba integrada de solo lectura, ejecuta el pipeline con `--dry-run`; para medir calidad del modelo se necesita `OPENAI_API_KEY` y cada llamada puede generar costo.
+El caso negativo es sintético y no redistribuye los papers del concurso. Comprueba que PaperAudit no marque como `Verified` un resultado cuando las cifras de la afirmación no coinciden con la cita. La prueba documenta el fallo detectado durante las corridas pagadas y el comportamiento corregido. Para una prueba integrada de solo lectura, ejecuta la suite de pruebas (`pytest -q`); para medir calidad del modelo se necesita `OPENAI_API_KEY` y cada llamada puede generar costo.
 
 Cada corrida escribe además `outputs/paper_metrics.json` con tiempo, tokens y costo por paper (tiempo y tokens medidos; costo estimado a partir de tokens y precio del modelo).
 

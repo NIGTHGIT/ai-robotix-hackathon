@@ -836,8 +836,8 @@ export function EvaluationCenterView({ lang, onToast }: Props) {
           {!benchmarks?.available ? (
             <p className="text-xs text-muted-foreground">
               {lang === "es"
-                ? "Sin benchmarks registrados. Ejecuta `make benchmark COLLECTION=./collection REPEATS=3` (o añade DRY_RUN=--dry-run)."
-                : "No benchmarks recorded. Run `make benchmark COLLECTION=./collection REPEATS=3` (or add DRY_RUN=--dry-run)."}
+                ? "Sin benchmarks registrados. Ejecuta `make benchmark COLLECTION=./collection REPEATS=3`."
+                : "No benchmarks recorded. Run `make benchmark COLLECTION=./collection REPEATS=3`."}
             </p>
           ) : (
             <>
