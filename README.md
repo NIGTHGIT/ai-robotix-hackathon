@@ -31,7 +31,7 @@ docker compose -f compose.yaml -f compose.local.yaml logs -f paperaudit
 docker compose -f compose.yaml -f compose.local.yaml down
 ```
 
-Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios. El healthcheck consulta `/api/status`.
+Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios. El healthcheck consulta `/api/health`, que no requiere API key.
 
 ### 1.2 `make run`: auditoría desde la terminal
 

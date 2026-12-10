@@ -1168,6 +1168,10 @@ def make_handler(out_dir: Path):
                 self._send_json({"error": "Evaluation export not found"}, status=HTTPStatus.NOT_FOUND)
                 return
 
+            if req_path == "/api/health":
+                self._send_json({"ok": True, "service": "paperaudit"})
+                return
+
             if req_path == "/api/status":
                 if not key_fingerprint:
                     self._send_json({"error": "API key required"}, status=HTTPStatus.UNAUTHORIZED)

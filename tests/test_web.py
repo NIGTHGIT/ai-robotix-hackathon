@@ -74,6 +74,15 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _OPENER.addheaders = [("X-PaperAudit-Key", TEST_API_KEY)]
 
 
+def test_api_health_works_without_api_key(web_server: str) -> None:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"{web_server}/api/health") as resp:
+        assert resp.status == 200
+        data = json.loads(resp.read().decode("utf-8"))
+    assert data["ok"] is True
+    assert data["service"] == "paperaudit"
+
+
 def test_api_status_returns_valid_state(web_server: str) -> None:
     with _OPENER.open(f"{web_server}/api/status") as resp:
         assert resp.status == 200
