@@ -130,6 +130,20 @@ La CLI lee las claves desde variables de entorno (nunca las incluyas en el repos
 
 > **Nota sobre los datos**: Por las reglas de la competición, los artículos de prueba no se redistribuyen en este repositorio. Coloca tu carpeta de colección en `./collection` (un subdirectorio por paper con `paper.pdf` y opcionalmente `data/`, `supplements/`, `code/`, `README.md` y correcciones o erratas suministradas). El sistema no busca evaluaciones externas; las correcciones o erratas incluidas en la carpeta suministrada sí pueden usarse, conforme a la aclaración oficial del host.
 
+### Cómo lo usan los jueces
+
+El repositorio contiene solo el código: la colección de papers no viaja en Git. Para probarlo desde cero:
+
+```bash
+git clone https://github.com/NIGTHGIT/ai-robotix-hackathon.git
+cd ai-robotix-hackathon
+mkdir collection
+# colocar ahí un subdirectorio por paper, o descomprimir el ZIP de Kaggle
+make run COLLECTION=./collection
+```
+
+También pueden apuntar `COLLECTION` directamente a donde descompriman los papers (por ejemplo `./data/AI_Robotix_Hackathon_Papers`) o subir una carpeta/ZIP desde la interfaz web, que es la ruta recomendada para la demo. En ambos casos se necesita una clave `OPENAI_API_KEY` válida, salvo que se use `--dry-run`.
+
 ### Instalación y ejecución en un comando
 ```bash
 pip install -r requirements.txt && export OPENAI_API_KEY="tu_clave" && make run COLLECTION=./collection
