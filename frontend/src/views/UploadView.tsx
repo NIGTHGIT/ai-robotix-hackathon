@@ -454,9 +454,6 @@ export function UploadView({ hasApiKey, t, onStartRun, onToast }: Props) {
               <Button variant="outline" size="sm" disabled={busy} onClick={() => zipRef.current?.click()} className="gap-1.5 rounded-xl bg-background/60 backdrop-blur">
                 <FileArchive className="size-4" /> {t("pick_zip")}
               </Button>
-              <Button variant="secondary" size="sm" disabled={busy} onClick={() => scanSession("sample")} className="gap-1.5 rounded-xl">
-                <Sparkles className="size-4" /> {t("sample_btn")}
-              </Button>
             </div>
             <input
               ref={folderRef}
