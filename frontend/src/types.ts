@@ -342,6 +342,8 @@ export interface DashboardData {
   has_api_key: boolean;
   active_provider?: string;
   active_model?: string;
+  /** Where the reported engine comes from: the run on disk or the next-run default. */
+  model_source?: "run" | "default";
 }
 
 export interface PaperMeta {

@@ -30,6 +30,9 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIST_DIR = PROJECT_DIR / "frontend" / "dist"
 UPLOADS_DIR = PROJECT_DIR / "uploads"
 
+# Model the web audit pipeline runs with; the UI reports this instead of guessing from env.
+DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
+
 MAX_FILE_BYTES = 35 * 1024 * 1024  # 35 MB per individual file (supports ~24-30 MB Excel supplements)
 MAX_ZIP_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB for full collection .zip archives
 MAX_ZIP_BYTES = 500 * 1024 * 1024  # 500 MB uncompressed limit
@@ -109,6 +112,48 @@ def _load_json(path: Path) -> dict | list:
         return json.loads(text)
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+def _parse_model_label(label: object) -> tuple[str, str] | None:
+    """Parse a ``provider:model`` label written by the orchestrator, rejecting dry runs."""
+    recorded = str(label or "").strip()
+    if not recorded or recorded == "dry-run" or ":" not in recorded:
+        return None
+    provider, _, model = recorded.partition(":")
+    provider = provider.strip().lower()
+    model = model.strip()
+    if provider not in {"openai", "gemini"} or not model:
+        return None
+    return provider, model
+
+
+def _recorded_run_model(run_dir: Path | None) -> tuple[str, str] | None:
+    """Return the ``(provider, model)`` an audit actually used, as recorded on disk.
+
+    The dashboard badge must never guess: the run manifest and the history row
+    both store the exact ``provider:model`` pair that produced the results.
+    """
+    if run_dir is None:
+        return None
+    manifest = _load_json(run_dir / "manifest.json")
+    if isinstance(manifest, dict):
+        parsed = _parse_model_label(manifest.get("model"))
+        if parsed is not None:
+            return parsed
+    meta = _load_json(run_dir / "meta.json")
+    if isinstance(meta, dict):
+        return _parse_model_label(meta.get("mode"))
+    return None
+
+
+def _active_engine(run_dir: Path | None) -> tuple[str, str, str]:
+    """Resolve the engine shown in the UI: live run, last run on disk, else next run's default."""
+    with RUN_STATE_LOCK:
+        live_mode = str(RUN_STATE.get("mode") or "") if RUN_STATE.get("running") else ""
+    parsed = _parse_model_label(live_mode) or _recorded_run_model(run_dir)
+    if parsed is not None:
+        return parsed[0], parsed[1], "run"
+    return "openai", DEFAULT_OPENAI_MODEL, "default"
 
 
 def _load_chunks(path: Path) -> dict[str, dict]:
@@ -1341,10 +1386,7 @@ def make_handler(out_dir: Path):
                             if p_dir.is_dir() and not p_dir.name.startswith(".") and dossier_path.is_file():
                                 papers.append(_load_json(dossier_path))
 
-                active_prov = resolve_provider(os.environ.get("PAPERAUDIT_MODEL"))
-                active_model = os.environ.get("PAPERAUDIT_MODEL") or (
-                    "gpt-4.1-mini" if active_prov == "openai" else os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-                )
+                active_prov, active_model, model_source = _active_engine(target_out)
                 has_key = bool(key_fingerprint)
 
                 self._send_json(
@@ -1357,6 +1399,7 @@ def make_handler(out_dir: Path):
                         "has_api_key": has_key,
                         "active_provider": active_prov,
                         "active_model": active_model,
+                        "model_source": model_source,
                     }
                 )
                 return
@@ -1586,7 +1629,7 @@ def make_handler(out_dir: Path):
                     if RUN_STATE["running"]:
                         self._send_json({"error": "Ya hay una auditoría en ejecución."}, status=HTTPStatus.CONFLICT)
                         return
-                os.environ["PAPERAUDIT_MODEL"] = "gpt-4.1-mini"
+                os.environ["PAPERAUDIT_MODEL"] = DEFAULT_OPENAI_MODEL
 
                 session_id = str(payload.get("session_id") or payload.get("source") or "sample").strip()
                 if session_id in ("sample", "data"):
@@ -1614,10 +1657,9 @@ def make_handler(out_dir: Path):
                     )
 
                 dry_run = bool(payload.get("dry_run", False))
-                default_prov = resolve_provider(os.environ.get("PAPERAUDIT_MODEL"))
-                default_model = os.environ.get("PAPERAUDIT_MODEL") or (
-                    "gpt-4.1-mini" if default_prov == "openai" else os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-                )
+                # The web audit always runs on the OpenAI model the interface prompts a key for.
+                default_prov = "openai"
+                default_model = DEFAULT_OPENAI_MODEL
                 model_name = str(payload.get("model") or default_model)
                 use_cache = bool(payload.get("use_cache", False))
                 run_async = bool(payload.get("async", False))

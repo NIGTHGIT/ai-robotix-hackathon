@@ -488,3 +488,46 @@ def test_async_run_is_in_history_immediately_with_its_unique_id(
     other_history = json.loads(_open_with_key(f"{web_server}/api/history", "sk-other-user").decode("utf-8"))["runs"]
     assert all(run["run_id"] != run_id for run in other_history)
     assert web_mod.os.environ.get("OPENAI_API_KEY") != TEST_API_KEY
+
+
+def test_active_engine_prefers_the_model_recorded_on_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "manifest.json").write_text(json.dumps({"model": "gemini:gemini-3.5-flash-lite"}), encoding="utf-8")
+    monkeypatch.setenv("PAPERAUDIT_PROVIDER", "openai")
+    monkeypatch.setenv("PAPERAUDIT_MODEL", "gpt-4.1-mini")
+    assert web_mod._active_engine(run_dir) == ("gemini", "gemini-3.5-flash-lite", "run")
+
+
+def test_active_engine_ignores_dry_run_and_env_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "meta.json").write_text(json.dumps({"mode": "dry-run"}), encoding="utf-8")
+    monkeypatch.setenv("PAPERAUDIT_PROVIDER", "gemini")
+    monkeypatch.delenv("PAPERAUDIT_MODEL", raising=False)
+    assert web_mod._active_engine(run_dir) == ("openai", web_mod.DEFAULT_OPENAI_MODEL, "default")
+
+
+def test_dashboard_reports_the_model_the_run_used(web_context: dict) -> None:
+    base = web_context["url"]
+    out_dir = web_context["out_dir"]
+    run = web_mod._create_run_record(
+        out_dir,
+        "sample",
+        "openai:gpt-4.1-mini",
+        ["demo_paper"],
+        key_fingerprint=web_mod._key_fingerprint(TEST_API_KEY),
+    )
+    dash = json.loads(_OPENER.open(f"{base}/api/dashboard?run={run['run_id']}").read().decode("utf-8"))
+    assert dash["active_provider"] == "openai"
+    assert dash["active_model"] == "gpt-4.1-mini"
+    assert dash["model_source"] == "run"
+
+
+def test_dashboard_does_not_advertise_an_unused_gemini_default(web_context: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PAPERAUDIT_PROVIDER", "gemini")
+    monkeypatch.delenv("PAPERAUDIT_MODEL", raising=False)
+    dash = json.loads(_OPENER.open(f"{web_context['url']}/api/dashboard").read().decode("utf-8"))
+    assert dash["active_provider"] == "openai"
+    assert dash["active_model"] == web_mod.DEFAULT_OPENAI_MODEL
+    assert dash["model_source"] == "default"
