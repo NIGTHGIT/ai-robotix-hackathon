@@ -33,28 +33,38 @@ docker compose -f compose.yaml -f compose.local.yaml down
 
 Los volúmenes `paperaudit_outputs` y `paperaudit_uploads` conservan resultados y subidas entre reinicios. El healthcheck consulta `/api/status`.
 
-### 1.2 Pasos para los jueces
+### 1.2 `make run`: auditoría desde la terminal
+
+`make run` es el atajo de CLI para ejecutar el pipeline completo sobre una carpeta de papers: indexa cada archivo con procedencia, corre las comprobaciones deterministas de datos y código, genera el dossier con el LLM, verifica cada cita contra el texto indexado y escribe `outputs/<paper_id>/dossier.json`, `report.md` y las métricas de la corrida. Sirve para auditar por lotes o en un servidor sin abrir la interfaz web.
+
+```bash
+mkdir collection   # un subdirectorio por paper, o descomprimir el ZIP de Kaggle
+make run COLLECTION=./collection                     # auditoría completa (requiere OPENAI_API_KEY)
+make run COLLECTION=./collection DRY_RUN=--dry-run   # offline, sin clave ni costo
+```
+
+Para **reproducir la corrida medida** en la sección de resultados (mismos ajustes de costo, concurrencia y reintentos), ejecuta el comando completo con sus variables de entorno:
+
+```bash
+MAX_RUN_COST_USD=0.20 PAPERAUDIT_CONCURRENCY=5 PAPERAUDIT_MAX_RETRIES=2 \
+  PYTHONPATH=src python src/main.py --collection ./collection --out outputs/run
+```
+
+`make run` requiere la instalación manual de la sección 4; con Docker usa la interfaz web de la sección 1.1. La clave `OPENAI_API_KEY` solo es obligatoria sin `--dry-run`, y los resultados quedan en `outputs/`.
+
+### 1.3 Pasos para los jueces
 
 1. Clona y levanta el contenedor con los comandos de arriba.
 2. Abre `http://127.0.0.1:8765`, introduce una clave `OPENAI_API_KEY` válida y sube una carpeta o ZIP con los papers.
 3. Ejecuta la auditoría y abre el dossier y el inspector de evidencia.
 
-Para la CLI (requiere la instalación manual de la sección 4), crea la colección o apunta `COLLECTION` a los papers descomprimidos:
+No subas los papers del hackathon al repositorio público.
 
-```bash
-mkdir collection   # un subdirectorio por paper, o descomprimir el ZIP de Kaggle
-make run COLLECTION=./collection
-make run COLLECTION=./data/AI_Robotix_Hackathon_Papers   # alternativa
-make run COLLECTION=./collection DRY_RUN=--dry-run       # sin clave
-```
-
-La clave `OPENAI_API_KEY` solo es obligatoria sin `--dry-run`. No subas los papers del hackathon al repositorio público.
-
-### 1.3 Recorrido de la interfaz
+### 1.4 Recorrido de la interfaz
 
 Al abrir PaperAudit, la interfaz solicita una clave de OpenAI y valida que sea aceptada por la API. La clave se conserva en memoria del navegador y se envía al servidor local solo para ejecutar el modelo `gpt-4.1-mini`; el servidor restaura su valor anterior al terminar la ejecución, y no la escribe en archivos ni la incluye en este repositorio. Después, el recorrido es secuencial: cargar una carpeta o ZIP, iniciar la auditoría, ver el progreso y, al terminar, abrir el artículo para inspeccionar su dossier, resumen de colección y métricas. El servidor también exige la clave para iniciar una ejecución. Para el Writeup, indica que el proveedor es OpenAI, el modelo `gpt-4.1-mini` y que la variable de ejecución del motor es `OPENAI_API_KEY`; los jueces introducen su propia clave en la pantalla inicial.
 
-### 1.4 Estructura del repositorio
+### 1.5 Estructura del repositorio
 
 ```text
 ai-robotix-hackathon/
@@ -63,7 +73,7 @@ ai-robotix-hackathon/
 ├── compose.yaml                    # Compose para Dokploy, con volúmenes persistentes
 ├── compose.local.yaml              # Publica localhost:8765 solo para desarrollo local
 ├── .dockerignore                   # Excluye claves, datos del concurso y outputs del contexto Docker
-├── requirements.txt                # Dependencias fijadas (google-genai, pydantic, pymupdf, openpyxl, xlrd, pytest)
+├── requirements.txt                # Dependencias fijadas (pydantic, pymupdf, openpyxl, xlrd, scipy, pytest)
 ├── README.md                       # Documentación técnica y guía de uso
 ├── FAILURE.md                      # Fallo real observado en el verificador de citas y su mitigación
 ├── VIDEO_SCRIPT.md                 # Guion de presentación (3–4 min)
@@ -72,7 +82,7 @@ ai-robotix-hackathon/
 │   ├── indexer.py                  # Indexador con proveniencia exacta (PDF, OCR fallback, CSV, Excel, .Rd, código)
 │   ├── data_checker.py             # Verificaciones deterministas (CSV, PDF, chi², IC95); el código suministrado no se ejecuta
 │   ├── verifier.py                 # Verificador determinista anti-alucinación de citas literales
-│   ├── reviewer.py                 # Ranking BM25, generación de dossier con Gemini, pasada de Revisor-Crítico y resumen
+│   ├── reviewer.py                 # Ranking BM25, generación de dossier con LLM, pasada de Revisor-Crítico y resumen
 │   ├── main.py                     # Orquestador CLI asíncrono, caché en disco por hash, reintentos y exportación
 │   └── web.py                      # Servidor HTTP local (/api/dashboard, /api/chunks, /api/upload, /api/run)
 ├── frontend/
@@ -119,7 +129,7 @@ No delega la aritmética al LLM; ejecuta comprobaciones en Python puro:
 
 ### 4) Selección BM25, Revisión y Crítica Adversarial ([`src/reviewer.py`](src/reviewer.py))
 - **`_select_context_chunks` + `_bm25_score`**: prioriza datos/código permitidos, primeras páginas (`Abstract`/introducción) y ordena el resto del PDF mediante un score tipo **BM25** sobre términos de evidencia (`table`, `figure`, `ci`, `p<`, `odds`, `ratio`, `limitation`, `bias`, etc.).
-- **`review_paper_llm_with_usage`**: llama al proveedor activo (OpenAI `gpt-4.1-mini` por defecto si `OPENAI_API_KEY` está presente; Google Gemini como alternativa) con búsqueda web deshabilitada, pidiendo salida estructurada `ReviewDossier` + los hallazgos deterministas de `data_checker.py`. En OpenAI usa JSON mode y valida localmente; si el esquema falla, reintenta con el error de validación como instrucción de reparación. Extrae tokens reales de `usage` y calcula `cost_usd`, conservando el consumo incluso cuando la respuesta es rechazada.
+- **`review_paper_llm_with_usage`**: llama a OpenAI `gpt-4.1-mini` (cuando `OPENAI_API_KEY` está presente) con búsqueda web deshabilitada, pidiendo salida estructurada `ReviewDossier` + los hallazgos deterministas de `data_checker.py`. Usa JSON mode y valida localmente; si el esquema falla, reintenta con el error de validación como instrucción de reparación. Extrae tokens reales de `usage` y calcula `cost_usd`, conservando el consumo incluso cuando la respuesta es rechazada.
 - **Segunda pasada de Revisor-Crítico (`CriticPassOutput`)**: evalúa el borrador en busca de sesgos metodológicos (selección, confusión, multiplicidad, sobreajuste, generalización) o afirmaciones sobrestimadas, añadiendo hallazgos `[Critic]` a `reporting_gaps` y nuevas preguntas a `questions_for_authors`.
 - **`review_paper_dry_run`**: modo determinista offline para pruebas sin API key.
 - **`build_collection_summary`**: cruza afirmaciones entre papers para detectar posibles desacuerdos numéricos y entidades/cohortes compartidas.
@@ -158,16 +168,13 @@ La auditoría de causas raíz, el alcance de las métricas y las limitaciones pe
 
 ## 3. Modelos, proveedores y claves
 
-La CLI lee las claves desde variables de entorno (nunca las incluyas en el repositorio; ver [`.env.example`](.env.example)). La interfaz web solicita y valida una clave OpenAI por sesión y la pasa al motor en tiempo de ejecución. La interfaz usa OpenAI `gpt-4.1-mini`; Gemini sigue disponible para la CLI.
+La CLI lee las claves desde variables de entorno (nunca las incluyas en el repositorio; ver [`.env.example`](.env.example)). La interfaz web solicita y valida una clave OpenAI por sesión y la pasa al motor en tiempo de ejecución. La interfaz y la CLI usan OpenAI `gpt-4.1-mini`.
 
 | Variable | Valor por defecto | Proveedor / Modelo exacto | Uso |
 | :--- | :--- | :--- | :--- |
-| `OPENAI_API_KEY` | *(obligatoria sin `--dry-run` si usas OpenAI)* | OpenAI API | Autenticación de `/chat/completions` (ruta principal) |
-| `PAPERAUDIT_PROVIDER` | auto | `openai` o `gemini` | Fuerza el proveedor si hay ambas claves |
-| `PAPERAUDIT_MODEL` | `gpt-4.1-mini` si hay `OPENAI_API_KEY` | OpenAI (`gpt-4.1-mini`) | Extracción, veredictos y crítica |
+| `OPENAI_API_KEY` | *(obligatoria sin `--dry-run`)* | OpenAI API | Autenticación de `/chat/completions` |
+| `PAPERAUDIT_MODEL` | `gpt-4.1-mini` | OpenAI (`gpt-4.1-mini`) | Extracción, veredictos y crítica |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Endpoint compatible con OpenAI | Proxy o gateway opcional |
-| `GEMINI_API_KEY` | — | Google Gemini API | Alternativa (`PAPERAUDIT_PROVIDER=gemini`) |
-| `PAPERAUDIT_FALLBACK_MODEL` | `gemini-2.5-flash-lite` | Google Gemini | Respaldo automático en la ruta Gemini ante `404`/`403` |
 | `PAPERAUDIT_CONCURRENCY` | `5` | Local (ThreadPoolExecutor) | Papers concurrentes (ajustable y sujeto a límites RPM/TPM) |
 
 ---
@@ -200,7 +207,6 @@ PAPERAUDIT_CONCURRENCY=5 PYTHONPATH=src python src/main.py \
 
 En Windows PowerShell, activa el entorno con `.venv\Scripts\Activate.ps1` y define la clave con `$env:OPENAI_API_KEY="tu_clave"`; el resto del comando Python es el mismo. Descarga la colección desde la pestaña Data de Kaggle y descomprímela localmente en `./collection`. Para procesar un solo artículo, apunta `--collection` a su carpeta, por ejemplo `./collection/01_Meigs_2008_Type_2_Diabetes`. Para probar la interfaz sin Docker, compila primero el frontend (`cd frontend && npm ci && npm run build`), vuelve a la raíz y ejecuta `PYTHONPATH=src python src/web.py --out outputs --port 8765`; abre `http://127.0.0.1:8765`.
 
-> Para usar Google Gemini en su lugar: `export GEMINI_API_KEY="tu_clave" PAPERAUDIT_MODEL="gemini-3.5-flash-lite"`.
 
 > El mismo comando sirve para un solo artículo: `make run COLLECTION=./data/AI_Robotix_Hackathon_Papers/01_Meigs_2008_Type_2_Diabetes`. `COLLECTION` puede apuntar a una carpeta de paper individual o a una colección completa; el pipeline detecta la estructura.
 
@@ -264,7 +270,6 @@ Dokploy permite configurar el dominio de Compose desde su interfaz y enrutar al 
 | :--- | :--- | :--- | :--- |
 | `PyMuPDF` | `1.26.3` | **AGPL-3.0** | Motor PDF principal (con respaldo automático a `pdfplumber` MIT) |
 | `pdfplumber` | `0.11.11` | **MIT** | Motor PDF de respaldo si `PyMuPDF` no está instalado |
-| `google-genai` | `3.7.0` | **Apache-2.0** | Cliente oficial de Google Gemini |
 | `pydantic` | `2.14.4` | **MIT** | Validación estricta de esquemas JSON |
 | `openpyxl` | `3.1.5` | **MIT** | Lectura de libros `.xlsx` |
 | `xlrd` | `2.0.2` | **BSD-3-Clause** | Lectura de libros `.xls` legacy |
@@ -332,15 +337,6 @@ Corrida pagada más reciente: 9 de diciembre de 2026 (America/Santo_Domingo), ci
 La comparación con OpenCode es una heurística léxica revisable (emparejamiento por términos y números), no una calificación del jurado: en la última comparación se emparejaron 18/35 afirmaciones y 9/41 hallazgos.
 
 **Fallo documentado y corrección:** en la subafirmación C1 de Meigs el texto afirmaba OR 1,12 e IC 1,07–1,17, pero la cita de la Table 3 decía OR 1,11 e IC 1,05–1,17. La primera pasada marcó la cita como pertinente sin detectar la diferencia; se corrigió la verificación numérica para degradar la subafirmación a `Cannot be assessed`, quitar los números no respaldados y evitar que una cita genérica la promoviera de nuevo. Se añadió una prueba de regresión; el detalle está en [`FAILURE.md`](FAILURE.md) y [`docs/DOCUMENTED_FAILURE.md`](docs/DOCUMENTED_FAILURE.md).
-
-### Cómo reproducir
-
-Desde la raíz del repositorio, con Python y las dependencias de `requirements.txt` instaladas y la clave en el entorno (no en el repositorio):
-
-```bash
-MAX_RUN_COST_USD=0.20 PAPERAUDIT_CONCURRENCY=5 PAPERAUDIT_MAX_RETRIES=2 \
-  PYTHONPATH=src python src/main.py --collection ./collection --out outputs/run
-```
 
 El modo web solicita y valida la clave al entrar y la exige para iniciar. El pipeline usa `OPENAI_API_KEY`; no copies claves al código, a GitHub ni al Writeup.
 
